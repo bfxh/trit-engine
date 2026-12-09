@@ -1,0 +1,48 @@
+TRIT M0 headless: frames + zones
+
+== frames ==
+id=frame:1 parent=- kind=universe name=Universe local=(0,0,0)mm world=(0,0,0)mm
+id=frame:2 parent=frame:1 kind=star-system name=Sol local=(0,0,0)mm world=(0,0,0)mm
+id=frame:3 parent=frame:2 kind=planet name=Terra local=(149597870700000,0,0)mm world=(149597870700000,0,0)mm
+id=frame:4 parent=frame:3 kind=surface name=Terra.Surface local=(0,6371000000,0)mm world=(149595987940763,6086448772,0)mm
+id=frame:5 parent=frame:4 kind=landing-zone name=Terra.Landing local=(0,0,0)mm world=(149595987940763,6086448772,0)mm
+id=frame:6 parent=frame:5 kind=local-grid name=Ship.Grid local=(10000,0,0)mm world=(149595987950316,6086451727,0)mm
+id=frame:7 parent=frame:6 kind=part name=Ship.Part local=(500,500,500)mm world=(149595987950582,6086452382,500)mm
+
+== frame paths ==
+Universe: Universe
+Sol: Universe > Sol
+Terra: Universe > Sol > Terra
+Terra.Surface: Universe > Sol > Terra > Terra.Surface
+Terra.Landing: Universe > Sol > Terra > Terra.Surface > Terra.Landing
+Ship.Grid: Universe > Sol > Terra > Terra.Surface > Terra.Landing > Ship.Grid
+Ship.Part: Universe > Sol > Terra > Terra.Surface > Terra.Landing > Ship.Grid > Ship.Part
+
+== world positions ==
+orbit: frame=frame:2 local=(130000000000000,0,0)mm world=(130000000000000,0,0)mm depth=2
+surface: frame=frame:4 local=(100,0,0)mm world=(149595987940859,6086448802,0)mm depth=4
+landing: frame=frame:5 local=(10,0,0)mm world=(149595987940773,6086448775,0)mm depth=5
+ship: frame=frame:6 local=(100,0,0)mm world=(149595987950408,6086451766,0)mm depth=6
+part: frame=frame:7 local=(0,0,0)mm world=(149595987950582,6086452382,500)mm depth=7
+
+== zone lookup ==
+orbit -> zone=zone:1 name=system depth=0 volume=340282366920938463463374607431768211455 path=system
+surface -> zone=zone:3 name=surface depth=2 volume=8000000000000000000000000000 path=system > planet > surface
+landing -> zone=zone:4 name=landing depth=3 volume=8000000000000000 path=system > planet > surface > landing
+ship -> zone=zone:6 name=ship.cabin depth=5 volume=1000000000 path=system > planet > surface > landing > ship > ship.cabin
+
+== zone transition ==
+from=surface to=landing path=system > planet > surface > landing
+
+== origin rebase ==
+frame=frame:4 old=(0,6371000000,0)mm new=(4000000,6371000000,0)mm delta=(4000000,0,0)mm
+landing world before=(149595987940763,6086448772,0)mm after=(149595987940763,6086448772,0)mm preserved=true
+landing local after rebase=(-4000000,0,0)mm
+
+== render relative ==
+camera=frame:5 point=frame:7 -> [9.819000, 3.610000, 0.500000] m
+
+== time ==
+tick=tick:3 tick_hz=60 seconds=0.050000
+
+M0 OK

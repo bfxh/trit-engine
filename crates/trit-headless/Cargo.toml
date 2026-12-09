@@ -1,0 +1,11 @@
+[package]
+name = "trit-headless"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "M0 headless coordinate/zone demo."
+
+[dependencies]
+trit-kernel.workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "trit-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "M0 kernel: hierarchical frames, world coordinates, zones."
+
+[lib]
+name = "trit_kernel"
+path = "src/lib.rs"

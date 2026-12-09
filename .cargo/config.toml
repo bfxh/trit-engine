@@ -1,0 +1,3 @@
+# 本工程编译输出只放 SSD。F: 是机械存储盘，禁止用于 cargo build/test/bench。
+[build]
+target-dir = "D:/cargo-target/trit-engine"

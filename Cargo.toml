@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/trit-kernel",
+    "crates/trit-headless",
+    "crates/trit-store",
+    "crates/trit-view-adapter",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.89"
+authors = ["bfxh"]
+
+[workspace.dependencies]
+trit-kernel = { path = "crates/trit-kernel" }
+trit-store = { path = "crates/trit-store" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

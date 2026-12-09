@@ -1,0 +1,53 @@
+# trit-store CommitCoordinator benchmark raw runs
+host: 白凤修鹤; date: 2026-12-01T10:30:44.5782318+08:00
+## run 1
+commit / tight / single: records=20000 batch=1 payload=128 B total=202.297 ms throughput=98864.3 rec/s 12.1 MiB/s
+  calls=20000 p50=3.10 us p99=23.00 us p999=1777.70 us max=6695.90 us
+  flush: durable=lsn:20000 written=lsn:20000 wall=2.523 ms
+  replay_after_flush: records=20000
+commit / default / single: records=20000 batch=1 payload=128 B total=172.340 ms throughput=116049.5 rec/s 14.2 MiB/s
+  calls=20000 p50=3.00 us p99=26.40 us p999=81.30 us max=7000.30 us
+  flush: durable=lsn:20000 written=lsn:20000 wall=4.639 ms
+  replay_after_flush: records=20000
+commit / default / batch=1000: records=20000 batch=1000 payload=128 B total=18.250 ms throughput=1095860.4 rec/s 133.8 MiB/s
+  calls=20 p50=339.50 us p99=5428.10 us p999=5428.10 us max=5428.10 us
+  flush: durable=lsn:20000 written=lsn:20000 wall=6.972 ms
+  replay_after_flush: records=20000
+commit / tick / batch=1000: records=20000 batch=1000 payload=128 B total=20.645 ms throughput=968743.5 rec/s 118.3 MiB/s
+  calls=20 p50=337.00 us p99=7553.60 us p999=7553.60 us max=7553.60 us
+  flush: durable=lsn:20000 written=lsn:20000 wall=4.009 ms
+  replay_after_flush: records=20000
+## run 2
+commit / tight / single: records=20000 batch=1 payload=128 B total=228.297 ms throughput=87605.3 rec/s 10.7 MiB/s
+  calls=20000 p50=3.00 us p99=26.60 us p999=2393.60 us max=9081.00 us
+  flush: durable=lsn:20000 written=lsn:20000 wall=4.025 ms
+  replay_after_flush: records=20000
+commit / default / single: records=20000 batch=1 payload=128 B total=177.297 ms throughput=112804.7 rec/s 13.8 MiB/s
+  calls=20000 p50=3.10 us p99=25.10 us p999=88.90 us max=7879.30 us
+  flush: durable=lsn:20000 written=lsn:20000 wall=5.500 ms
+  replay_after_flush: records=20000
+commit / default / batch=1000: records=20000 batch=1000 payload=128 B total=24.534 ms throughput=815208.5 rec/s 99.5 MiB/s
+  calls=20 p50=395.60 us p99=6946.30 us p999=6946.30 us max=6946.30 us
+  flush: durable=lsn:20000 written=lsn:20000 wall=6.442 ms
+  replay_after_flush: records=20000
+commit / tick / batch=1000: records=20000 batch=1000 payload=128 B total=26.851 ms throughput=744840.1 rec/s 90.9 MiB/s
+  calls=20 p50=338.00 us p99=9579.00 us p999=9579.00 us max=9579.00 us
+  flush: durable=lsn:20000 written=lsn:20000 wall=2.742 ms
+  replay_after_flush: records=20000
+## run 3
+commit / tight / single: records=20000 batch=1 payload=128 B total=215.909 ms throughput=92631.5 rec/s 11.3 MiB/s
+  calls=20000 p50=3.40 us p99=24.90 us p999=1826.80 us max=8318.30 us
+  flush: durable=lsn:20000 written=lsn:20000 wall=2.508 ms
+  replay_after_flush: records=20000
+commit / default / single: records=20000 batch=1 payload=128 B total=167.581 ms throughput=119345.1 rec/s 14.6 MiB/s
+  calls=20000 p50=2.80 us p99=23.20 us p999=74.90 us max=7620.00 us
+  flush: durable=lsn:20000 written=lsn:20000 wall=4.312 ms
+  replay_after_flush: records=20000
+commit / default / batch=1000: records=20000 batch=1000 payload=128 B total=23.451 ms throughput=852853.0 rec/s 104.1 MiB/s
+  calls=20 p50=416.60 us p99=6041.50 us p999=6041.50 us max=6041.50 us
+  flush: durable=lsn:20000 written=lsn:20000 wall=13.063 ms
+  replay_after_flush: records=20000
+commit / tick / batch=1000: records=20000 batch=1000 payload=128 B total=19.316 ms throughput=1035389.6 rec/s 126.4 MiB/s
+  calls=20 p50=334.60 us p99=6595.30 us p999=6595.30 us max=6595.30 us
+  flush: durable=lsn:20000 written=lsn:20000 wall=2.038 ms
+  replay_after_flush: records=20000

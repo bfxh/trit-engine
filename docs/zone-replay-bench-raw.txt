@@ -1,0 +1,21 @@
+zone replay bench: zones=8 total_records=1000000 per_zone=125000 batch=1000 payload=128 B segment=64 MiB
+write phase: records=1000000 wall=919.225 ms aggregate=1087872.7 rec/s 132.8 MiB/s
+  batch latency: calls=1000 p50=439.50 us p99=41882.30 us p999=46610.80 us max=47909.90 us
+  zone 1000: records=125000 append_wall=862.905 ms flush=20.230 ms durable=lsn:125000 syncs=27
+  zone 1001: records=125000 append_wall=801.297 ms flush=48.132 ms durable=lsn:125000 syncs=26
+  zone 1002: records=125000 append_wall=871.142 ms flush=17.918 ms durable=lsn:125000 syncs=27
+  zone 1003: records=125000 append_wall=820.755 ms flush=40.718 ms durable=lsn:125000 syncs=26
+  zone 1004: records=125000 append_wall=859.648 ms flush=38.032 ms durable=lsn:125000 syncs=26
+  zone 1005: records=125000 append_wall=854.750 ms flush=23.806 ms durable=lsn:125000 syncs=26
+  zone 1006: records=125000 append_wall=835.105 ms flush=15.177 ms durable=lsn:125000 syncs=26
+  zone 1007: records=125000 append_wall=818.741 ms flush=17.715 ms durable=lsn:125000 syncs=27
+replay phase: records=1000000 wall=71.070 ms aggregate=14070654.4 rec/s 1717.6 MiB/s
+  per-zone replay: p50=44.823 ms max=49.069 ms
+  zone 1000: records=125000 lsn=lsn:1..=lsn:125000 replay=45.451 ms
+  zone 1001: records=125000 lsn=lsn:1..=lsn:125000 replay=44.823 ms
+  zone 1002: records=125000 lsn=lsn:1..=lsn:125000 replay=44.182 ms
+  zone 1003: records=125000 lsn=lsn:1..=lsn:125000 replay=44.919 ms
+  zone 1004: records=125000 lsn=lsn:1..=lsn:125000 replay=43.414 ms
+  zone 1005: records=125000 lsn=lsn:1..=lsn:125000 replay=43.439 ms
+  zone 1006: records=125000 lsn=lsn:1..=lsn:125000 replay=43.600 ms
+  zone 1007: records=125000 lsn=lsn:1..=lsn:125000 replay=49.069 ms

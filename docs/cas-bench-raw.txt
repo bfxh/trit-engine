@@ -1,0 +1,20 @@
+# cas_bench release, 2026-12-01 (Windows, local PC)
+# payload = 4 MiB, snapshots = 8, chunk = 64 KiB, GC retain = 2
+
+run 1
+put_total_ms=767.218 put_per_snapshot_ms=95.902
+get_total_ms=188.928 get_per_snapshot_ms=23.616 checksum=33554432
+gc_plan_ms=16.378 planned_manifests=6 planned_chunks=6 planned_bytes=393216
+gc_apply_ms=3.730 removed_manifests=6 removed_chunks=6 removed_bytes=393216
+
+run 2
+put_total_ms=872.913 put_per_snapshot_ms=109.114
+get_total_ms=171.118 get_per_snapshot_ms=21.390 checksum=33554432
+gc_plan_ms=11.257 planned_manifests=6 planned_chunks=6 planned_bytes=393216
+gc_apply_ms=2.521 removed_manifests=6 removed_chunks=6 removed_bytes=393216
+
+run 3
+put_total_ms=720.687 put_per_snapshot_ms=90.086
+get_total_ms=187.684 get_per_snapshot_ms=23.460 checksum=33554432
+gc_plan_ms=11.709 planned_manifests=6 planned_chunks=6 planned_bytes=393216
+gc_apply_ms=2.750 removed_manifests=6 removed_chunks=6 removed_bytes=393216

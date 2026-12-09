@@ -1,0 +1,6 @@
+name = "trit_engine_lean"
+version = "0.1.0"
+defaultTargets = ["TritEngine"]
+
+[[lean_lib]]
+name = "TritEngine"

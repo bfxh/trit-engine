@@ -1,0 +1,15 @@
+[package]
+name = "trit-view-adapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "D-03 view adapter: engine -> LSSMJ lssmj-view contract and golden harness"
+
+[dependencies]
+trit-kernel = { workspace = true }
+# Pinned to tag lssmj-view-v0.1.0 (release commit 9423e0a). Tag is mutable;
+# rev is the immutable pin. Do not replace with a machine-local path.
+lssmj-view = { git = "ssh://git@github.com/bfxh/LSSMJ.git", rev = "9423e0a8ae39621c97929fbaccb41bb1aff01f2d" }

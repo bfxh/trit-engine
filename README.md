@@ -1,0 +1,232 @@
+# TRIT Engine · M0 + M1.14
+
+TRIT 不是“另一个 UE5”。目标品类是 **连续宇宙 + 工程沙盒 + 标准化模组**：同一颗行星从轨道可看、可穿大气、可落地，飞船内部、行星表面和太空不切场景；建造、电力、物流、损伤和持久化由规则层定义，而不是写死在渲染器里。
+
+M0 只做这件事的**地基**：把“坐标、帧、区域、时间”做成可测试、可验证、可被后续前端/服务器/模组依赖的内核。它不是渲染器，也不是物理引擎；渲染与前端由 LSSMJ 层提供。
+
+## M0 已实现
+
+- `trit-kernel`：`Vec3Mm`（i64 毫米）、`Quat`、`FrameTransform`、`FrameGraph`、`WorldPos`、`ZoneGraph`、`WorldTime`、统一错误。
+- 分层帧：`Universe → StarSystem → Planet → Surface → LandingZone → LocalGrid → Part`。
+- 权威世界坐标：`i64` 毫米；局部物理可用 `f64` 米；渲染用 `f32` 相机相对向量。
+- 原点重基：移动帧原点属于**表示变换**，不改变世界；直接子帧反向补偿，后代自动跟随。
+- 嵌套区域：同一帧内最深区域优先；同深度取体积更小；再按 `ZoneId` 稳定排序。
+- 无头演示：1 AU 外解析世界坐标、区域命中、区域迁移、重基、相机相对渲染、固定 tick。
+- Lean 模型：整数平移结合律、零元、逆元；区域树深度严格递增。
+- Rust 单测 29 个 + 演示回归测试 1 个；`fmt`、`clippy -D warnings`、`cargo test` 全绿。
+
+## M1.5 已实现（存储地基）
+
+- `crates/trit-store`：`JournalStore` / `SnapshotStore` 契约，不依赖任何数据库 crate。
+- `MemoryJournal`：测试、回放、无盘服务器；`MemorySnapshotStore`：快照契约的内存占位。
+- `SegmentJournal`：按 Zone 分目录、append-only、LSN 单调、CRC32、段轮转、重开回放、torn tail 截断；完整记录 CRC 错误是硬错误。
+- `SyncPolicy` 显式区分 `Buffered` 与 `Data`（每批一次 `sync_data` 的组提交边界），不把 fsync 偷塞进每条 append。
+- release 基准与崩溃边界见 [`docs/STORAGE-M1.5.md`](docs/STORAGE-M1.5.md)，原始输出见 [`docs/journal-bench-raw.txt`](docs/journal-bench-raw.txt)。
+- 结论：热写先按 Zone 分片 + 批量 `Buffered`；fsync 不能同步塞进 60Hz tick，M1.6 用独立 `CommitCoordinator` 与 `durable_lsn` 水位解决。
+
+## M1.6 已实现（CommitCoordinator）
+
+- `crates/trit-store/src/commit.rs`：writer + syncer 双线程；writer 只写 `Buffered`，syncer 做组提交。
+- `CommitCoordinator::append_batch(&[&[u8]])`：tick/Zone actor 只入队拿连续 LSN，不阻塞在 fsync 上。
+- `durable_lsn()`：单调耐久水位；`flush()`：显式等待此前所有 append 落盘。
+- syncer 按 `max_batch_records` 阈值 + `max_delay` 定时轮询；`sync_once` 先捕获 target LSN 再 fsync，避免把 fsync 期间的新数据误标为 durable。
+- 协调器集成测试当前 11 个；默认 `CommitOptions` 为 4096 条 / 8 ms / 队列 1024 / 单批 8 MiB。
+- release 基准：单条 append 88k–119k rec/s（p50 2.8–3.4 µs）；1000 条/批 745k–1.10M rec/s（p50 335–417 µs/批）；1,000 条/tick 的 p50 远低于 16.7 ms 预算。
+- 设计与基准见 [`docs/STORAGE-M1.5.md`](docs/STORAGE-M1.5.md)，原始输出见 [`docs/commit-bench-raw.txt`](docs/commit-bench-raw.txt)。
+
+## M1.7 已实现（Zone lock + 文件 Snapshot）
+
+- `ZoneLock`：`SegmentJournal::open` 自动拿 `<root>/zone-<id>/writer.lock`；第二个 writer 返回 `ZoneLocked`，不是文档约定。OS 文件锁，进程退出自动释放。
+- `JournalReader`：共享锁 reader，可在 writer 不活着时在线 `replay` / `latest_lsn`，多个 reader 并存；writer 和 reader 不能同时进入。
+- `FileSnapshotStore`：`<root>/snapshots/zone-<id>/<id:020>.snap`，v3 64 B `TRSP` header + `durable_lsn` + segment manifest（含 prefix CRC）+ CRC32；`.tmp → sync_data → rename`，拒绝坏 CRC/trailing bytes；v1/v2 只读兼容。
+- 快照默认 1 GiB 上限；`with_limit` 可调；id 全局递增，`list` 按 id 升序。
+- 当前 15 个 Journal / lock / reader / GC 集成测试、5 个文件 Snapshot 集成测试、11 个协调器集成测试。
+- 设计见 [`docs/ZONE-LOCK.md`](docs/ZONE-LOCK.md) 与 [`docs/SNAPSHOTS.md`](docs/SNAPSHOTS.md)。注意：`FileSnapshotStore` 仍是 id 寻址；内容寻址在独立的 `CasSnapshotStore` 层。
+
+## M1.8 已实现（Snapshot manifest + CAS/GC）
+
+- `SnapshotMeta { durable_lsn, segments: Vec<SegmentSpan> }`：v3 snapshot 现在 pin 住 journal 位置、段范围和段前缀 CRC。
+- `JournalReader::snapshot_meta(durable_lsn)`：只读扫描当前段，生成 `first_lsn / last_lsn / file_len` manifest；`validate_snapshot_meta` 对照磁盘。
+- `FileSnapshotStore::put_with_meta` / `get_with_meta`：写入/读出完整 envelope；`put` 仍可用，等价于空 meta 的 v2。
+- 只读路径不再截断 torn tail：`JournalReader::latest_lsn` 遇到坏尾部返回 `InvalidRecord`，文件长度不变。
+- 新增 `file_snapshot_manifest_roundtrip`、`journal_reader_builds_and_validates_snapshot_manifest`、`read_only_latest_lsn_never_truncates_torn_tail` 等测试。
+
+## M1.8c 已实现（CAS 分块 + GC）
+
+- `CasSnapshotStore`：`<root>/cas/chunks/<hash前2>/<sha256>.chunk` + `<root>/cas/manifests/zone-<id>/<id:020>.snapman`；同内容 chunk 去重，读取时逐块校验 SHA-256。
+- manifest 记录 `durable_lsn`、journal segment spans、有序 chunk 列表；CRC 覆盖 header + body。
+- `gc_zone(zone, retain)` 删除旧 manifest + 无引用 chunk；`gc_unreferenced_chunks` 先校验所有 manifest，坏 manifest 会中止 GC。
+- `SegmentJournal::gc_sealed_until(durable_lsn)` 删除已封存且被 durable snapshot 覆盖的段；当前段永远保留。
+- 无外部 hash 依赖：`src/hash.rs` 内置 SHA-256，NIST 向量测试通过。
+- 新增 `tests/cas.rs` 5 个测试和 `gc_removes_sealed_segments_covered_by_durable_lsn`；设计见 [`docs/CAS-GC.md`](docs/CAS-GC.md)。
+
+## M1.9 已实现（在线快照 / GC 编排 / prefix hash / metrics）
+
+- `CommitCoordinator::snapshot_meta()`：writer 仍持有独占锁时，由 writer 线程生成一致的 `durable_lsn + journal manifest`；不需要停写，也不需要第二个 reader。
+- `CommitCoordinator::gc_sealed_until(durable_lsn)`：writer 活着时回收已封存段；当前段永远保留。
+- `SegmentSpan` 增加 `prefix_crc32`：`FileSnapshotStore` v3 / `CasSnapshotStore` manifest v2 写入并校验段文件前缀 CRC；段被截断到记录边界后重写会被拒绝。v2/v1 仍可读。
+- `CasSnapshotStore::gc_plan_zone` / `plan_unreferenced_chunks`：GC dry-run；`apply_zone_plan` 只执行计划内删除；`chunk_reference_counts` 显式给引用计数。
+- `CommitMetrics`：批次、记录、字节、sync 次数/耗时、队列命令深度、syncer 存活状态；`CommitOptions::max_batch_bytes` 限制单批字节预算；`fail_sync_at` 注入 syncer 失败。
+- CAS/GC release 基准：4 MiB × 8 snapshots、64 KiB chunk、retain=2；put 90–109 ms/snapshot，get 21–24 ms/snapshot，GC plan 11–16 ms，apply 2.5–3.7 ms。原始输出见 [`docs/cas-bench-raw.txt`](docs/cas-bench-raw.txt)。
+- 当时全 workspace 88 个默认测试；`fmt`、`clippy -D warnings`、`cargo test` 全绿。冷层 SQLite catalog 走可选 `sqlite` feature，另加 3 个测试（`cargo test -p trit-store --features sqlite --test cold`），共 91；默认热层构建仍不依赖任何 DB crate。PostgreSQL 当时未接；DuckDB 在 M1.14 接入。
+
+## M1.9c 已实现（冷层 SQLite catalog）
+
+- `ColdCatalog` 契约：`record_snapshot` / `list_snapshots` / `record_journal_gc`，只做 catalog/analytics，不在 tick 热路径调用。
+- `SqliteColdCatalog`（`--features sqlite`）：`snapshots` + `journal_gc` 两张表，WAL + `synchronous=NORMAL`；按 `durable_lsn DESC` 查询；2 个测试覆盖写入、重开、空 backend 拒绝。
+- PostgreSQL 仍未接；DuckDB 在 M1.14 接同一语义。
+
+## M1.10 已实现（跨层 GC 编排 + 冷层异步队列）
+
+- `plan_zone_gc` / `apply_zone_gc`：一次生成 snapshot manifest/chunk 与 journal 段的联合计划；没有快照时不删日志，当前段永远拒绝。
+- `plan_online_zone_gc` / `apply_online_zone_gc`：writer 存活时生成并精确执行同一套联合计划；`CommitCoordinator::gc_plan_sealed_until` + `gc_apply_plan` 让 journal GC 不再要求停写。
+- `SegmentJournal::apply_gc_plan(plan, covered_through)`：精确执行 journal 计划，执行前再次确认段已封存且不高于快照水位。
+- `ColdCatalogQueue`：tick 侧非阻塞入队，满队列返回 `Full`；独立 worker 写 SQLite/catalog，`flush()` 上浮错误，`metrics()` 给出 enqueued/written/failed/dropped/pending。
+- 测试：默认 85 个，SQLite feature 88 个（M1.10 收尾时）；`fmt`、`clippy`、`cargo test` 全绿。
+- 设计见 [`docs/CAS-GC.md`](docs/CAS-GC.md) 与 [`docs/COLD-DB.md`](docs/COLD-DB.md)。
+
+## M1.11 已实现（GC 触发策略 + 后台调度）
+
+- `JournalUsage` + `CommitCoordinator::journal_usage()`：writer 线程内统计段数、总字节、已封存字节、当前段字节。
+- `GcSchedulePolicy`：`interval`、快照数水位、journal 字节水位、最小回收量、`apply` 干跑开关；`GcScheduler::poll` 前台限速执行。
+- `GcSchedulerHandle::spawn`：后台线程版本，CAS 走 `Arc<Mutex<_>>`；`stop()`、`metrics()`、`last_report()`、`last_error()` 可观测。
+- 测试：3 个 `tests/gc_scheduler.rs`；默认总数 88，SQLite feature 91。
+
+## M1.12 已实现（冷层批量事务 + 队列攒批）
+
+- `ColdBatch`：一次提交多个 `ColdSnapshot` / `ColdJournalGc`；`ColdCatalog::record_batch` 默认顺序执行，SQLite 后端改为单事务、先校验再写入。
+- `SqliteColdCatalog::record_batch`：快照 `INSERT OR REPLACE` 与 journal GC 追加在同一事务中；任意一条非法记录在开启事务前拒绝，批内不会留下半写记录。
+- `ColdQueueOptions { capacity, max_batch_records, max_delay }`；`ColdCatalogQueue::spawn_with_options` 按记录数或时间阈值攒批，`flush`/关闭时强制落批。
+- `ColdCatalogQueue::spawn` 保持原语义（batch=1，立即写），现有调用方不需要迁移。
+- 测试：默认总数 90，SQLite feature 95（新增批事务、批前校验、队列攒批与定时落批测试）。
+
+## M1.14 已实现（DuckDB 冷层 catalog）
+
+- `DuckdbColdCatalog`（`--features duckdb`）：`snapshots` + `journal_gc` 两张表；单条写入 `INSERT OR REPLACE`，批量写入走 DuckDB 事务，批前先校验整批 `backend`，任意一条非法记录不会留下半写状态。
+- `list_snapshots` 按 `durable_lsn DESC, snapshot_id DESC` 返回；同时提供 `snapshot_count()` / `journal_gc_count()`，方便验收和运维核对。
+- `ColdCatalogQueue` 可以直接承载 DuckDB catalog：tick 侧只入队，worker 线程批量写；默认热层构建仍然零 DB 依赖。
+- 5 个 `tests/cold_duckdb.rs` 测试：重开持久化、批量写入、批前拒绝空 backend、单条拒绝空 backend、通过队列离线程写入。
+- Windows 本机验收：DuckDB feature 5/5；默认 workspace 91/91；SQLite workspace 96/96；默认、SQLite、DuckDB clippy 与 `fmt --check` 全通过。
+- 构建注意：`libduckdb-sys` 的 bundled C++ 构建启用 `cc` parallel，cargo 默认会按逻辑核数起 `cc1plus`。16 GiB 机器必须用 `-j 2` 并把 `TMP/TEMP` 指到目标盘，否则会内存暴涨甚至整机重启。
+
+## M1.13 已实现（多 Zone / 1M 回放基准）
+
+- 新增 `examples/zone_replay_bench.rs`：8 个 Zone 各自一个 `CommitCoordinator` 并行写 125,000 条，合计 1,000,000 条；停写后 8 个 `JournalReader` 并行回放并校验 Zone / LSN。
+- 新增 `tests/multi_zone.rs`：两个 Zone 独立 LSN、独立记录、共享 reader 同时回放，证明 journal 不会串 Zone。
+- 本机 release 采样：写入 919.225 ms（1,087,872.7 rec/s，132.8 MiB/s）；回放 71.070 ms（14,070,654.4 rec/s，1,717.6 MiB/s）；每 Zone LSN 1..=125000，1M 条全部校验通过。
+- 回放在同一台机器刚写完后执行，页缓存可能参与；这是热缓存上限，不是 Linux NVMe 冷盘恢复时间。详见 [`docs/MULTI-ZONE-BENCH.md`](docs/MULTI-ZONE-BENCH.md) 与 [`docs/zone-replay-bench-raw.txt`](docs/zone-replay-bench-raw.txt)。
+- 测试：默认总数 91，SQLite feature 96。
+
+## D-03 v0 视图契约适配器
+
+- 新 crate `trit-view-adapter`：把 `trit-kernel` 的 `WorldPos` 转成相机相对 `InstanceView`，输出 `ViewSnapshot` / `SceneFrame`。
+- `ViewBackend` trait + `HashBackend` 假后端，用于 golden case：同一 `SceneFrame` 两次提交 hash 一致、命中表一致。
+- 5 个测试：相机相对位置（含帧合成）、frame id 递增 + alpha 插值、确定性 + 命中表、非法 alpha 拒绝、`drain_input` 一次取空。
+- LSSMJ 侧已接 v0 无头后端：`lssmj-view-cpu`（像素参考）+ `lssmj-view-wgpu`（wgpu 30 离屏回读）；同一 `SceneFrame` 的 `pixels_hash`/`hits` 已对齐，tag `lssmj-view-backend-v0.1.0`。`lssmj-surface` 显示面 v0（surface/swapchain/resize/present + winit 示例）已接，tag `lssmj-surface-v0.1.0`；`lssmj-input` 输入路由 v0 已接 `push_input`/`drain_input`，tag `lssmj-input-v0.1.0`；本适配器暂不依赖显示面，只通过 `ViewBackend::drain_input` 消费输入批次。
+- **归属**：LSSMJ 正本 `crates/lssmj-view`（v0 类型 + `ViewBackend` + 4 个测试，零依赖）已发布 tag `lssmj-view-v0.1.0`（release commit `9423e0a`）；本 crate 通过 git 固定 rev `9423e0a` 依赖并 `pub use` 其类型，不再有第二份定义。跨仓拉取需要 SSH 权限（或 `CARGO_NET_GIT_FETCH_WITH_CLI=true`）；engine 仓 CI 需配置 LSSMJ 的只读 deploy key，否则拉不到依赖。
+
+## 明确不在 M0
+
+- 渲染器、D3D12/Vulkan、GPU 资源、材质、LOD、大气散射——这些归 LSSMJ，本仓不实现。
+- 物理、碰撞、broadphase、CCD、BVH。
+- 网络、复制层、ZoneServer、权威租约。
+- 资产管线、模组加载、WASM、持久化。
+- `trit-scan` 的穿透/隧穿/轨迹/信号能力；它保持独立仓库，后续以依赖/服务方式接入。
+
+> M1.5 只补了日志/内存存储边界；渲染、物理、网络、DB adapter 仍然不在本仓。M1.7/M1.8 只做本地文件 Journal/Snapshot 与视图契约，不建第二套前端/RHI。
+
+## 目录
+
+```text
+trit-engine/
+├─ Cargo.toml
+├─ crates/
+│  ├─ trit-kernel/        # 无渲染、无 IO 的纯内核
+│  ├─ trit-store/         # Journal + 协调器 + 共享 reader + Snapshot v3 + CAS/GC + 冷层 catalog + 基准
+│  ├─ trit-view-adapter/  # D-03 v0：引擎→视图契约适配器 + HashBackend golden case
+│  └─ trit-headless/      # 坐标/区域验收演示 + 回归测试
+├─ lean/                  # Lean 4 模型与证明
+├─ docs/
+│  ├─ M0.md               # 验收记录、失败修复、边界
+│  ├─ STORAGE-M1.5.md     # Journal / CommitCoordinator 总设计
+│  ├─ ZONE-LOCK.md        # writer.lock + 共享 reader
+│  ├─ SNAPSHOTS.md        # 文件快照格式（v1/v2 兼容 / v3 envelope）
+│  ├─ CAS-GC.md           # CAS 分块、manifest、dry-run GC 与基准
+│  ├─ COLD-DB.md          # 冷层 SQLite / DuckDB catalog 与 DB adapter 边界
+│  ├─ MULTI-ZONE-BENCH.md # 多 Zone / 1M 回放基准
+│  ├─ journal-bench-raw.txt
+│  ├─ commit-bench-raw.txt
+│  ├─ cas-bench-raw.txt
+│  └─ zone-replay-bench-raw.txt
+└─ .github/workflows/ci.yml
+```
+
+## 运行
+
+Windows PowerShell（在 `code/` 这个仓根目录执行）：
+
+```powershell
+cargo test --workspace
+cargo test --workspace --features trit-store/sqlite
+cargo test -p trit-store --features duckdb --test cold_duckdb
+cargo run  -p trit-headless
+cargo run  -p trit-store --release --example journal_bench
+cargo run  -p trit-store --release --example commit_bench
+cargo run  -p trit-store --release --example cas_bench
+cargo run  -p trit-store --release --example zone_replay_bench
+```
+
+> bundled DuckDB 会编译大量 C++ 源。16 GiB 内存的 Windows 机器请使用 `cargo test -j 2 ...`，并把 `TMP`/`TEMP` 指到有空间的 SSD；不要用默认 24 并发。
+
+Lean：
+
+```powershell
+$env:Path = "C:\Users\<you>\.elan\bin;" + $env:Path
+Push-Location .\lean
+lake build
+Pop-Location
+```
+
+## 演示中的关键结果
+
+```text
+Terra 世界位置                 149597870700000 mm（1 AU）
+Terra.Surface 世界近似         (149595987940763, 6086448772, 0) mm
+ship 点 (100,0,0)              -> zone:6 ship.cabin（同帧更深区域胜出）
+origin rebase                  landing 世界坐标 before == after，preserved=true
+相机相对渲染                   [9.819, 3.610, 0.500] m
+3 ticks @ 60 Hz                0.050000 s
+```
+
+## 内核不变量
+
+1. **世界是整数毫米。** 权威位置不做 `f32` 累加；跨 1 AU、跨行星、跨星系都不丢精度。
+2. **局部可以浮点。** 物理/动画在自己帧内用 `f64` 米，离开帧边界必须回到权威坐标。
+3. **渲染是相机相对。** 先做 `i64` 减法，再转 `f32` 米；不是把世界坐标直接塞进 `f32`。
+4. **重基不是移动世界。** `rebase_origin(delta)` 的 `delta` 在父帧坐标中；直接子帧补偿 `-R_frame⁻¹ · delta`，后代通过帧树自动保持世界位置。
+5. **区域是模拟/权威范围。** 区域不是加载画面；`Active / Background / Dormant / Abstract` 是模拟等级，不是渲染开关。
+6. **时间是 tick。** `WorldTime` 不读墙钟；同样 tick 序列得到同样时间。
+7. **错误显式。** 帧/区域不存在、循环、溢出、非有限变换都返回 `KernelError`，不静默修正。
+
+## 验收
+
+- `cargo test --workspace`：91 项通过（32 内核单测 + 1 无头演示回归 + 4 store 单测 + 5 CAS/GC + 6 cold queue + 11 CommitCoordinator + 15 Journal/lock/reader/GC + 1 multi-zone + 5 Snapshot + 2 zone GC + 1 online GC + 3 GC scheduler + 5 view-adapter）。
+- `cargo test --workspace --features trit-store/sqlite`：96 项通过（默认 91 + 5 个 `cold.rs` SQLite 冷层测试）。
+- `cargo test -p trit-store --features duckdb --test cold_duckdb`：5 项通过（DuckDB 冷层 catalog）。
+- `cargo clippy --workspace --all-targets -- -D warnings`：通过。
+- `cargo clippy -p trit-store --features sqlite --all-targets -- -D warnings`：通过。
+- `cargo clippy -p trit-store --features duckdb --test cold_duckdb -- -D warnings`：通过。
+- `cargo fmt --all -- --check`：通过。
+- `lake build`：通过。
+- 演示输出包含 `M0 OK`、`preserved=true`、`zone:6 ship.cabin`、`seconds=0.050000`。
+- `trit-store` Journal / Commit 基准可复跑；数字与边界见 [`docs/STORAGE-M1.5.md`](docs/STORAGE-M1.5.md)。
+
+详细验收记录见 [`docs/M0.md`](docs/M0.md)，完整演示输出见 [`docs/m0-demo-output.txt`](docs/m0-demo-output.txt)，存储基准见 [`docs/STORAGE-M1.5.md`](docs/STORAGE-M1.5.md)。
+
+## 下一步
+
+M0 之后才进入 M1：把 `FrameGraph` / `ZoneGraph` 接到 LSSMJ 提供的原生前端/渲染接口（窗口、交换链、相机、一个行星级网格），本仓不再自建 `trit-view` / `trit-gfx`，只保留适配层；同时保持“渲染不是权威”的边界。`trit-scan` 仍不搬进本仓库；需要穿透/隧穿/轨迹/信号时，以独立依赖或服务接入。
+
+存储侧已过 M1.6–M1.14：独立 `CommitCoordinator` + `durable_lsn`、Zone 独占写锁 + 共享 reader、在线 `snapshot_meta`/段 GC、writer 存活时的联合 zone GC、Snapshot v3 envelope + prefix CRC、CAS 分块与 dry-run GC、跨层 zone GC、GC 触发水位/后台调度、冷层异步队列、冷层批量事务与队列攒批、协调器 metrics/故障注入、CAS 基准、8 Zone / 1M 条回放基准，以及 SQLite / DuckDB 两种冷层 catalog 均已完成（默认 91 个测试、SQLite 96、DuckDB feature 5）。下一批是 PostgreSQL 冷层 catalog、Parquet analytics、Linux NVMe 复跑和更大规模的多 Zone 回放；不要先做 DB adapter，再回来补 tick 热路径。
+
+存储与 GPU 的下一层设计见 [`../design/00-主线/trit-engine-v0.5-存储与GPU路线.md`](../design/00-主线/trit-engine-v0.5-存储与GPU路线.md)：热层 Journal + Snapshot、冷层可插拔数据库、LSSMJ 提供的原生渲染接口，以及 `trit-gpu` 只做 lab/金标的边界。

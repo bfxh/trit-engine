@@ -1,0 +1,25 @@
+[package]
+name = "trit-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "M1.14 hot-path storage: segmented journal, commit coordinator, online snapshots, online zone GC, GC scheduler, CAS/GC, cold queue, cold batch transactions, SQLite/DuckDB cold catalogs, multi-zone replay benchmark"
+
+[features]
+default = []
+sqlite = ["dep:rusqlite"]
+duckdb = ["dep:duckdb", "duckdb/bundled"]
+
+[dependencies]
+trit-kernel.workspace = true
+rusqlite = { version = "0.37", features = ["bundled"], optional = true }
+duckdb = { version = "1.20001", default-features = false, optional = true }
+
+[[example]]
+name = "journal_bench"
+
+[lib]
+name = "trit_store"
+path = "src/lib.rs"

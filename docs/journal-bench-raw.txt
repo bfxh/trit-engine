@@ -1,0 +1,38 @@
+# trit-store journal benchmark raw runs
+host: 白凤修鹤; date: 2026-12-01T10:16:44.2917869+08:00
+## run 1
+segment / single append / buffered: records=20000 payload=128 B total=32.384 ms throughput=617592.7 rec/s 75.4 MiB/s
+  p50=1.40 us p99=3.90 us p999=21.30 us max=854.30 us
+segment / replay: records=20000 total=8.118 ms throughput=2463630.7 rec/s
+segment / group append / fsync / group=1: records=256 payload=128 B total=843.977 ms throughput=303.3 rec/s 0.0 MiB/s
+  p50=2633.90 us p99=8888.60 us p999=12593.60 us max=12593.60 us
+segment / group append / fsync / group=64: records=16384 payload=128 B total=1378.780 ms throughput=11883.0 rec/s 1.5 MiB/s
+  p50=4799.50 us p99=13408.70 us p999=17694.90 us max=17694.90 us
+segment / group append / fsync / group=1024: records=32768 payload=128 B total=141.242 ms throughput=231998.3 rec/s 28.3 MiB/s
+  p50=3575.10 us p99=11162.50 us p999=11162.50 us max=11162.50 us
+memory / single append / buffered: records=20000 payload=128 B total=2.499 ms throughput=8003841.8 rec/s 977.0 MiB/s
+  p50=0.00 us p99=0.20 us p999=1.10 us max=210.70 us
+## run 2
+segment / single append / buffered: records=20000 payload=128 B total=33.298 ms throughput=600643.9 rec/s 73.3 MiB/s
+  p50=1.40 us p99=3.10 us p999=20.00 us max=1946.50 us
+segment / replay: records=20000 total=6.108 ms throughput=3274179.8 rec/s
+segment / group append / fsync / group=1: records=256 payload=128 B total=888.419 ms throughput=288.2 rec/s 0.0 MiB/s
+  p50=2581.10 us p99=11012.40 us p999=22277.30 us max=22277.30 us
+segment / group append / fsync / group=64: records=16384 payload=128 B total=967.712 ms throughput=16930.7 rec/s 2.1 MiB/s
+  p50=2832.30 us p99=12168.50 us p999=15913.90 us max=15913.90 us
+segment / group append / fsync / group=1024: records=32768 payload=128 B total=253.651 ms throughput=129185.1 rec/s 15.8 MiB/s
+  p50=8196.20 us p99=14442.60 us p999=14442.60 us max=14442.60 us
+memory / single append / buffered: records=20000 payload=128 B total=2.410 ms throughput=8299788.4 rec/s 1013.2 MiB/s
+  p50=0.00 us p99=0.20 us p999=1.80 us max=191.70 us
+## run 3
+segment / single append / buffered: records=20000 payload=128 B total=35.947 ms throughput=556382.4 rec/s 67.9 MiB/s
+  p50=1.40 us p99=2.30 us p999=24.10 us max=2499.70 us
+segment / replay: records=20000 total=6.279 ms throughput=3185271.3 rec/s
+segment / group append / fsync / group=1: records=256 payload=128 B total=1506.232 ms throughput=170.0 rec/s 0.0 MiB/s
+  p50=4686.10 us p99=17791.20 us p999=41035.80 us max=41035.80 us
+segment / group append / fsync / group=64: records=16384 payload=128 B total=1615.820 ms throughput=10139.7 rec/s 1.2 MiB/s
+  p50=4456.60 us p99=48084.00 us p999=51826.50 us max=51826.50 us
+segment / group append / fsync / group=1024: records=32768 payload=128 B total=118.464 ms throughput=276606.5 rec/s 33.8 MiB/s
+  p50=3411.70 us p99=7813.70 us p999=7813.70 us max=7813.70 us
+memory / single append / buffered: records=20000 payload=128 B total=2.350 ms throughput=8511000.5 rec/s 1038.9 MiB/s
+  p50=0.00 us p99=0.20 us p999=1.80 us max=203.60 us
