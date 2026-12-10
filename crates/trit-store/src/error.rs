@@ -60,6 +60,11 @@ pub enum StoreError {
     InvalidManifest(&'static str),
     InvalidGcPlan(&'static str),
     SnapshotNotFound(SnapshotId),
+    /// The newest snapshot claims a journal state that is not on disk.
+    SnapshotAheadOfJournal {
+        snapshot: Lsn,
+        journal: Lsn,
+    },
     ZoneMismatch {
         expected: ZoneId,
         actual: ZoneId,
@@ -119,6 +124,10 @@ impl fmt::Display for StoreError {
             Self::InvalidManifest(reason) => write!(f, "invalid snapshot manifest: {reason}"),
             Self::InvalidGcPlan(reason) => write!(f, "invalid GC plan: {reason}"),
             Self::SnapshotNotFound(id) => write!(f, "snapshot not found: {id}"),
+            Self::SnapshotAheadOfJournal { snapshot, journal } => write!(
+                f,
+                "snapshot durable LSN {snapshot} is ahead of journal {journal}"
+            ),
             Self::ZoneMismatch { expected, actual } => {
                 write!(f, "zone mismatch: expected {expected}, got {actual}")
             }

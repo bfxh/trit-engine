@@ -21,6 +21,7 @@
 mod cas;
 mod cold;
 mod cold_queue;
+mod cold_start;
 mod commit;
 mod crc;
 mod error;
@@ -43,6 +44,7 @@ pub use cold::PostgresColdCatalog;
 pub use cold::SqliteColdCatalog;
 pub use cold::{ColdBatch, ColdCatalog, ColdError, ColdJournalGc, ColdSnapshot};
 pub use cold_queue::{ColdCatalogQueue, ColdQueueError, ColdQueueMetrics, ColdQueueOptions};
+pub use cold_start::{cold_start_zone, cold_start_zones, ColdStart};
 pub use commit::{CommitCoordinator, CommitMetrics, CommitOptions};
 pub use error::StoreError;
 pub use file_snapshot::FileSnapshotStore;
