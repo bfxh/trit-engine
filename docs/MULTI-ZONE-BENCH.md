@@ -361,6 +361,52 @@ Windows 侧 `put` 变慢（40 → 300 ms/Zone，45 MiB/s）是这台机当时的
 `clippy --all-targets -D warnings` 在默认与 `crc-soft` 两种下都是 0。测试计数不变，因为这个改动只换实现、
 不换行为 —— `matches_the_bytewise_oracle_on_a_megabyte` 在两个配置下都跑，值逐位相同。
 
+## 4.10 多 Zone 冷启动进库：`cold_open_zones`（M1.30）
+
+§4.5 的单遍 `cold_manifest` 和 §4.6 的线程封顶都只解决了“一个 Zone 多快”和“bench 别把核打满”。
+库侧一直只有逐 Zone 的 `JournalReader`，调用方想并行就得自己写一套线程管理 —— 于是同一段代码在
+bench、示例、未来的启动器里各写一遍，还没人保证顺序和错误可复现。M1.30 把它收进库：
+
+```rust
+pub struct ColdZone { pub zone: ZoneId, pub meta: SnapshotMeta }
+pub fn cold_open_threads(zones: usize, requested: usize) -> usize;   // 0 => min(zones, cores)
+pub fn cold_open_zones(root, zones: &[ZoneId], options, threads) -> Result<Vec<ColdZone>, StoreError>;
+```
+
+实现是 `AtomicUsize` 取号 + `thread::scope` 固定池，没有任何 `unsafe`。三条契约是故意钉死的：
+重复 Zone 去重、结果按 Zone 排序、失败时按 Zone 序返回第一个错误 —— 前两条让调用方不必再排序，
+第三条让“哪个 Zone 坏了”与线程交错无关，冷启动的报错在 CI 里可复现。
+`cold_open_threads` 单独公开，是因为调用方常要在开线程之前就知道会开几个（日志、限流、线程命名）。
+
+`cold_open_bench` 的默认路径改用它，`TRIT_COLD_PATH=legacy` 仍是串行三趟，作为“旧代价”对照。
+
+Linux（2 vCPU，8 Zone × 125k × 128 B，两个 target 分别构建）：
+
+| 路径 | wall | mean/Zone | 吞吐 |
+|---|---|---|---|
+| legacy 三趟（串行） | 430.1 ms | 53.8 ms | 298 MB/s |
+| `cold_open_zones` 1 线程 | 155.8 ms | 19.47 ms | 822 MB/s |
+| `cold_open_zones` 2 线程（默认 = min(8,2)） | **77.6 ms** | 9.70 ms | 1649 MB/s |
+
+Windows（24 核，同参数）：
+
+| 路径 | wall | mean/Zone |
+|---|---|---|
+| legacy 三趟（串行） | 390.5 ms | 48.8 ms |
+| `cold_open_zones` 2 线程（手动） | 63.6 ms | 7.95 ms |
+| `cold_open_zones` 8 线程（默认） | **23.8 ms** | 2.98 ms |
+
+两件事值得记：1 → 2 线程在 2 vCPU 上是干净的 2.0×（155.8 → 77.6），说明这一层没有锁竞争；
+24 核上 2 → 8 是 2.7×（63.6 → 23.8），不是 4×，因为 8 个 Zone 已经喂不满 24 核 —— 封顶本来就该是
+`min(zones, cores)`，再往上加线程只会把同一批页缓存读切得更碎。
+
+测试 `cold_open_zones_matches_per_zone_manifests` 用 4 Zone × 40 条做逐 Zone 全等比较（不是只比长度），
+并钉住三条边界：`cold_open_threads(1, 8) == 1`（不超过 Zone 数）、`(8, 0) == min(8, cores)`、
+空 Zone 列表返回空而不是开 0 个 worker 崩掉。
+
+没做：回放阶段的池子仍只在 `zone_replay_bench` 里（`replay_visit` 的多 Zone 入口还没有库侧版本），
+下一步把它按同样形状收进库，冷启动和回放就共用一套「取号 + 固定池 + 按 Zone 排序」的实现。
+
 ## 5. 解释与限制
 
 - 1M 条记录约 128 MiB payload，落盘约 160 MiB（含 32 B 记录头）；8 个 64 MiB segment 都没有触发轮转（每 Zone 约 19 MiB）。
