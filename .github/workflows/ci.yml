@@ -14,7 +14,7 @@ jobs:
       # 同时也让 clippy 与 test 共享同一份缓存。
       CARGO_TARGET_DIR: target
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # lssmj-view 的 git 依赖走 https：LSSMJ 是公开仓库，匿名可拉，CI 不需要 deploy key 或 Secret。
       # 本仓 .cargo/config.toml 固定了 [net] git-fetch-with-cli = true，cargo 用系统 git，url.insteadOf 与凭据助手都会生效。
       - uses: dtolnay/rust-toolchain@stable
@@ -31,7 +31,7 @@ jobs:
     name: Lean model
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: leanprover/lean-action@v1
         with:
           lake-package-directory: lean
