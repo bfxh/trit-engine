@@ -14,7 +14,7 @@
 //! the gesture was defined on. Lower rates are the same hand motion reported in
 //! coarser steps, not a quieter hand.
 
-use trit_view_adapter::{evaluate_feel, input_age_ms, Filter, Trace};
+use trit_view_adapter::{evaluate_feel, input_age_ms, tracking_lag_ms, Filter, Trace};
 
 fn main() {
     let rates: Vec<u32> = std::env::var("TRIT_INPUT_HZ")
@@ -64,6 +64,23 @@ fn sweep(sample_hz: u32) {
             println!("{}", report.row(&filter.name()));
         }
     }
+    // Per-frame alpha, so this table does not depend on the pointer sample rate.
+    println!("\n-- steady-state tracking lag at 120 Hz (target moving ~22 deg/s) --");
+    for filter in [
+        Filter::Raw,
+        Filter::Ema { alpha: 0.7 },
+        Filter::Ema { alpha: 0.5 },
+        Filter::Ema { alpha: 0.3 },
+        Filter::Ema { alpha: 0.15 },
+        Filter::Ema { alpha: 0.08 },
+    ] {
+        println!("{:<18} {:>7.1} ms", filter.name(), tracking_lag_ms(filter));
+    }
+    println!("    lag = how far the shown pose trails a target moving at constant speed;");
+    println!(
+        "    a first-order filter pays (1 - alpha) / alpha frames, which settle time cannot see."
+    );
+
     println!("\nsettle = ms from hand-stop until the pose stays within 0.5 deg of the target");
     println!("cut    = share of the raw tremor removed over the last 500 ms");
     println!("drift  = final pose error vs the target (residual tremor + any lag left over); read it against raw");

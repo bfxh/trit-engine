@@ -283,6 +283,30 @@ fn pose_series(trace: &Trace, filter: Filter) -> Vec<f32> {
     posed
 }
 
+/// Steady-state lag of `filter` against a target moving at constant speed.
+///
+/// Settling time cannot see this: the synthetic flick ends at zero velocity, so a
+/// first-order filter has nothing left to lag once the hand stops. The case that
+/// matters in play is *tracking* — strafing an enemy, leading a moving target.
+/// A first-order smoother trails a ramp by `(1 - alpha) / alpha` frames, which at
+/// 120 Hz is 47 ms for `alpha = 0.15`; that is latency the aim actually eats.
+pub fn tracking_lag_ms(filter: Filter) -> f32 {
+    // 1 px per 1 ms = 1000 px/s ≈ 22 deg/s, a normal tracking speed. Long enough
+    // (500 ms ≈ 10 time constants at alpha 0.15) for the filter to settle into
+    // its steady state before the error is read.
+    let trace = Trace {
+        deltas: vec![1.0_f32; 500],
+        hold_start: 500,
+        target_deg: 500.0 * DEFAULT_SENSITIVITY_DEG_PER_PX,
+        hand_overshoot_deg: 0.0,
+        sample_ns: SAMPLE_PERIOD_NS,
+    };
+    let posed = pose_series(&trace, filter);
+    let shown = posed.last().copied().unwrap_or(0.0);
+    let velocity_deg_per_ms = DEFAULT_SENSITIVITY_DEG_PER_PX;
+    (trace.target_deg - shown).max(0.0) / velocity_deg_per_ms
+}
+
 /// How stale the freshest pointer sample is at the moment a frame latches it.
 ///
 /// This is the part of input latency a sampler owns: a filter cannot undo it,
@@ -414,6 +438,21 @@ mod tests {
         );
         // Same hand, same wall time: the reported steps are just bigger.
         assert!(coarse.deltas[0].abs() > fine.deltas[0].abs());
+    }
+
+    #[test]
+    fn smoothing_lags_a_moving_target_by_the_textbook_amount() {
+        // First-order EMA trails a ramp by (1 - a) / a frames.
+        let frame_ms = FRAME_PERIOD_NS as f32 / 1e6;
+        for alpha in [0.7_f32, 0.5, 0.3, 0.15] {
+            let expected = (1.0 - alpha) / alpha * frame_ms;
+            let measured = tracking_lag_ms(Filter::Ema { alpha });
+            assert!(
+                (measured - expected).abs() < 1.0,
+                "alpha {alpha}: lag {measured} ms, textbook {expected} ms"
+            );
+        }
+        assert_eq!(tracking_lag_ms(Filter::Raw), 0.0);
     }
 
     #[test]

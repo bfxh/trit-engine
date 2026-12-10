@@ -23,7 +23,7 @@ use std::fmt;
 use trit_kernel::prelude::*;
 
 pub use camera_feel::{
-    evaluate as evaluate_feel, input_age_ms, FeelReport, Filter, InputAge, Trace,
+    evaluate as evaluate_feel, input_age_ms, tracking_lag_ms, FeelReport, Filter, InputAge, Trace,
     DEFAULT_SENSITIVITY_DEG_PER_PX,
 };
 pub use lssmj_view::{
