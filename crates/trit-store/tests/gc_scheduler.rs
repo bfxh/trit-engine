@@ -246,7 +246,9 @@ fn background_scheduler_reclaims_without_stopping_the_writer() {
     )
     .expect("spawn scheduler");
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    // CI runs several cargo builds at once; under that load the scheduler thread
+    // can be starved for seconds even though the GC itself takes milliseconds.
+    let deadline = Instant::now() + Duration::from_secs(15);
     while scheduler.metrics().applied == 0 && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
     }

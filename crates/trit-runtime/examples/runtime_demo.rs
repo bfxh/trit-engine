@@ -21,7 +21,8 @@ use trit_kernel::prelude::*;
 use trit_latency::{Percentiles, Stage};
 use trit_runtime::{coalesce_pointer, Runtime};
 use trit_view_adapter::{
-    FrameOutput, HashBackend, InstanceSpec, PointerSample, SceneFrame, ViewBackend, ViewError,
+    FrameOutput, HashBackend, InputEvent, InputKind, InstanceSpec, PointerSample, SceneFrame,
+    ViewBackend, ViewError,
 };
 
 const SENSITIVITY_DEG_PER_PX: f32 = 0.022;
@@ -38,6 +39,8 @@ struct MouseBackend {
     inner: HashBackend,
     /// The fold of every report since the last frame: what the loop consumes.
     pointer: Option<PointerSample>,
+    /// Discrete events queued since the last frame.
+    events: Vec<InputEvent>,
 }
 
 impl MouseBackend {
@@ -45,7 +48,17 @@ impl MouseBackend {
         Self {
             inner: HashBackend::default(),
             pointer: None,
+            events: Vec::new(),
         }
+    }
+
+    fn key(&mut self, frame_id: u64, text: &str) {
+        self.events.push(InputEvent {
+            frame_id,
+            kind: InputKind::Key,
+            hit: None,
+            text: Some(text.to_string()),
+        });
     }
 
     /// One device report. A frame consumes a single sample, so everything that
@@ -62,6 +75,10 @@ impl ViewBackend for MouseBackend {
 
     fn latest_pointer(&self) -> Option<PointerSample> {
         self.pointer
+    }
+
+    fn drain_input(&mut self) -> Vec<InputEvent> {
+        std::mem::take(&mut self.events)
     }
 }
 
@@ -254,6 +271,8 @@ fn run(
     let start = Instant::now();
     let mut late = 0usize;
     let mut steps_run = 0u64;
+    let mut pushed = 0u64;
+    let mut applied = 0u64;
     for frame in 0..frames {
         let deadline = start + Duration::from_nanos(frame * frame_ns);
         while Instant::now() < deadline {
@@ -261,6 +280,10 @@ fn run(
         }
         let now = runtime.host_ns_now();
         backend.pointer = None;
+        if frame % 30 == 0 {
+            backend.key(frame, "Space");
+            pushed += 1;
+        }
         let step_px = per_frame_px / reports as f32;
         let mut late_frame = false;
         for i in 0..reports {
@@ -295,6 +318,7 @@ fn run(
                     // camera for the length of the sim stage, and its speed comes
                     // from the step length, not from the frame rate.
                     spin(sim_step_ns);
+                    applied += step.events.len() as u64;
                     let metres = (STEP_MM as f64 * step.dt_ns as f64 / 1e6).round() as i64;
                     camera.local_mm = Vec3Mm::new(camera.local_mm.x + metres.max(1), 0, 0);
                 },
@@ -350,6 +374,9 @@ fn run(
         drive.yaw_target_deg(),
         drive.yaw_deg(),
         lag_ms
+    );
+    println!(
+        "events: {pushed} key presses pushed, {applied} applied (a multi-step frame must not replay them)"
     );
     println!("--- {label} ---\n");
 

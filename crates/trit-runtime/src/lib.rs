@@ -40,8 +40,8 @@ use std::fmt;
 use trit_kernel::prelude::*;
 use trit_latency::{FrameClock, FrameTrace, LatencyReport, Marker, PresentPolicy, TraceRing};
 use trit_view_adapter::{
-    CameraDrive, CameraPose, FrameOutput, InstanceSpec, PointerSample, SceneFrame, ViewAdapter,
-    ViewBackend,
+    CameraDrive, CameraPose, FrameOutput, InputEvent, InstanceSpec, PointerSample, SceneFrame,
+    ViewAdapter, ViewBackend,
 };
 
 /// How many frames the report keeps.
@@ -64,12 +64,19 @@ pub const DEFAULT_MAX_STEPS: u32 = 8;
 
 /// One simulation step handed to the game's tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Step {
+pub struct Step<'a> {
     /// Simulation tick this step runs. Monotonic, and independent of frames.
     pub tick: Tick,
     /// Length of this step. Constant in fixed-step mode, the frame delta in
     /// variable-step mode.
     pub dt_ns: u64,
+    /// Discrete input drained at the start of this frame.
+    ///
+    /// Only the **first** step of a frame gets the events; later steps of the
+    /// same frame get an empty slice, because a key press must be applied once,
+    /// not once per step. Pointer deltas are not here — they are late-latched
+    /// through [`ViewBackend::latest_pointer`] after the tick.
+    pub events: &'a [InputEvent],
 }
 
 /// What one [`Runtime::run_frame`] produced.
@@ -272,7 +279,7 @@ impl Runtime {
     /// belong there. Doing that work *after* `run_frame` returns would put it
     /// outside the `sim` stage and, worse, after the snapshot was taken, so the
     /// frame would render last tick's camera.
-    pub fn run_frame_with<B: ViewBackend, S: FnMut(&mut WorldPos, Step)>(
+    pub fn run_frame_with<B: ViewBackend, S: FnMut(&mut WorldPos, Step<'_>)>(
         &mut self,
         backend: &mut B,
         instances: &[InstanceSpec],
@@ -289,7 +296,7 @@ impl Runtime {
     /// deterministic test, a server tick); `run_frame_with` measures the delta on
     /// the loop's own clock instead. The delta only decides how many fixed steps
     /// this frame owes; it never changes the step length.
-    pub fn run_frame_with_dt<B: ViewBackend, S: FnMut(&mut WorldPos, Step)>(
+    pub fn run_frame_with_dt<B: ViewBackend, S: FnMut(&mut WorldPos, Step<'_>)>(
         &mut self,
         backend: &mut B,
         instances: &[InstanceSpec],
@@ -302,6 +309,10 @@ impl Runtime {
         self.clock.frame(frame_id);
 
         self.clock.mark(Marker::SimStart);
+        // Discrete input is drained once per frame and handed to the first step:
+        // it is part of the tick, so its cost belongs to `sim`, and a key press
+        // must not be replayed by every step of a multi-step frame.
+        let events = self.adapter.drain_input(backend);
         let mut steps = 0u32;
         match self.step_ns {
             None => {
@@ -312,6 +323,7 @@ impl Runtime {
                     Step {
                         tick: Tick(tick),
                         dt_ns,
+                        events: &events,
                     },
                 );
                 steps = 1;
@@ -327,6 +339,7 @@ impl Runtime {
                         Step {
                             tick: Tick(tick),
                             dt_ns: step_ns,
+                            events: if steps == 0 { &events } else { &[] },
                         },
                     );
                     steps += 1;
@@ -496,7 +509,7 @@ impl Runtime {
 mod tests {
     use super::*;
     use trit_latency::{Stage, TraceError};
-    use trit_view_adapter::{HashBackend, PointerSample};
+    use trit_view_adapter::{HashBackend, InputKind, PointerSample};
 
     fn graph() -> FrameGraph {
         let mut frames = FrameGraph::new();
@@ -542,6 +555,78 @@ mod tests {
         Vec::new()
     }
 
+    fn key_event(frame_id: u64, text: &str) -> trit_view_adapter::InputEvent {
+        trit_view_adapter::InputEvent {
+            frame_id,
+            kind: InputKind::Key,
+            hit: None,
+            text: Some(text.to_string()),
+        }
+    }
+
+    #[test]
+    fn input_events_reach_the_first_step_and_are_drained_once() {
+        let frames = graph();
+        let camera = camera_pos(&frames);
+        let mut runtime = Runtime::new(frames, camera, 0.022, 89.0).with_fixed_step_ns(10_000_000);
+        let mut backend = HashBackend::with_inputs(vec![key_event(0, "Space"), key_event(0, "W")]);
+        let mut per_step: Vec<usize> = Vec::new();
+
+        let outcome = runtime
+            .run_frame_with_dt(
+                &mut backend,
+                &[],
+                [0.0, 0.0, 0.0, 1.0],
+                20_000_000,
+                |_, step| {
+                    per_step.push(step.events.len());
+                },
+            )
+            .expect("frame");
+        // Two steps in the frame, but the key press belongs to the first only.
+        assert_eq!(outcome.steps, 2);
+        assert_eq!(per_step, vec![2, 0]);
+
+        // Drained: the next frame sees nothing, even though it runs a step.
+        runtime
+            .run_frame_with_dt(
+                &mut backend,
+                &[],
+                [0.0, 0.0, 0.0, 1.0],
+                10_000_000,
+                |_, step| {
+                    per_step.push(step.events.len());
+                },
+            )
+            .expect("frame");
+        assert_eq!(per_step, vec![2, 0, 0]);
+        assert!(backend.drain_input().is_empty());
+    }
+
+    #[test]
+    fn variable_step_delivers_the_frame_events() {
+        let frames = graph();
+        let camera = camera_pos(&frames);
+        let mut runtime = Runtime::new(frames, camera, 0.022, 89.0);
+        let mut backend = HashBackend::with_inputs(vec![key_event(3, "E")]);
+        let mut seen: Vec<(u64, Option<String>)> = Vec::new();
+
+        runtime
+            .run_frame_with_dt(
+                &mut backend,
+                &[],
+                [0.0, 0.0, 0.0, 1.0],
+                7_000_000,
+                |_, step| {
+                    for event in step.events {
+                        seen.push((event.frame_id, event.text.clone()));
+                    }
+                },
+            )
+            .expect("frame");
+        assert_eq!(seen, vec![(3, Some("E".to_string()))]);
+    }
+
     #[test]
     fn fixed_step_runs_one_step_per_step_interval() {
         let frames = graph();
@@ -558,7 +643,7 @@ mod tests {
                     [0.0, 0.0, 0.0, 1.0],
                     10_000_000,
                     |_, step| {
-                        seen.push(step);
+                        seen.push((step.tick, step.dt_ns));
                     },
                 )
                 .expect("frame");
@@ -566,8 +651,7 @@ mod tests {
             assert!(outcome.alpha < 1e-6);
         }
         assert_eq!(seen.len(), 5);
-        assert_eq!(seen[4].tick, Tick(4));
-        assert_eq!(seen[4].dt_ns, 10_000_000);
+        assert_eq!(seen[4], (Tick(4), 10_000_000));
         assert_eq!(runtime.tick_count(), 5);
     }
 
@@ -649,14 +733,13 @@ mod tests {
                 [0.0, 0.0, 0.0, 1.0],
                 7_000_000,
                 |_, step| {
-                    seen.push(step);
+                    seen.push((step.tick, step.dt_ns));
                 },
             )
             .expect("frame");
         assert_eq!(outcome.steps, 1);
         assert_eq!(outcome.alpha, 0.0);
-        assert_eq!(seen[0].dt_ns, 7_000_000);
-        assert_eq!(seen[0].tick, Tick(0));
+        assert_eq!(seen[0], (Tick(0), 7_000_000));
         assert_eq!(runtime.step_ns(), None);
     }
 
