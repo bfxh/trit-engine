@@ -244,6 +244,17 @@ impl FrameTrace {
         (input > sim_start).then(|| input - sim_start)
     }
 
+    /// How old the consumed sample is when the frame is handed off.
+    ///
+    /// [`Stage::InputAge`] measures staleness at tick start and reads zero for
+    /// late-latched samples by design. This is the number the loop actually
+    /// pays: from the sample's own timestamp to `submit start`, covering both a
+    /// stale sample and a late-latch lead.
+    pub fn latch_age(&self) -> Ns {
+        self.at(Marker::SubmitStart)
+            .saturating_sub(self.at(Marker::Input))
+    }
+
     /// Checks marker order, allowing the sample to arrive after the tick.
     ///
     /// Every marker from `sim start` to `present end` must be non-decreasing.
@@ -415,6 +426,9 @@ impl LatencyReport {
                 "late latch: {}/{} frames sampled after tick start (input age reads 0 there by design)\n",
                 self.late_latch_frames, self.frames
             ));
+            out.push_str(
+                "  shares are of the frame (tick start to photon); end to end counts from the sample,\n  so it is shorter than the frame by however late the sample arrived\n",
+            );
         }
         if let Some(policy) = policy {
             out.push_str(&format!(
@@ -435,7 +449,9 @@ impl LatencyReport {
             "{:<11}{:>10}{:>10}{:>10}{:>10}{:>11}\n",
             "stage", "p50", "p90", "p99", "max", "p50 share"
         ));
-        let total = self.end_to_end.p50.max(1) as f64;
+        // Share of the frame, not of `end to end`: with a late latch the sample
+        // arrives mid-frame, so stage durations legitimately sum past it.
+        let total = self.rows.iter().map(|row| row.stats.p50).sum::<Ns>().max(1) as f64;
         for row in &self.rows {
             out.push_str(&format!(
                 "{:<11}{:>10.2}{:>10.2}{:>10.2}{:>10.2}{:>10.1}%\n",
@@ -454,7 +470,11 @@ impl LatencyReport {
             ms(self.end_to_end.p90),
             ms(self.end_to_end.p99),
             ms(self.end_to_end.max),
-            "100.0%"
+            if self.late_latch_frames > 0 {
+                "—"
+            } else {
+                "100.0%"
+            }
         ));
         out
     }
@@ -763,6 +783,21 @@ mod tests {
         assert_eq!(frame.stage(Stage::Present), 100);
         let sum: Ns = Stage::ALL.into_iter().map(|s| frame.stage(s)).sum();
         assert_eq!(sum, frame.end_to_end());
+    }
+
+    #[test]
+    fn latch_age_covers_stale_samples_and_late_latch_leads() {
+        // Stale sample: it predates the tick and is already old at submit.
+        let frame = trace(1, [900, 1_000, 1_500, 1_800, 2_000, 2_000, 3_000]);
+        assert_eq!(frame.stage(Stage::InputAge), 100);
+        assert_eq!(frame.latch_age(), 900);
+
+        // Late latch: the sample arrives after the tick started, so `input age`
+        // reads zero by design, but submit still pays the lead.
+        let frame = trace(2, [1_200, 1_000, 1_500, 1_800, 2_000, 2_000, 3_000]);
+        assert_eq!(frame.stage(Stage::InputAge), 0);
+        assert_eq!(frame.input_lead(), Some(200));
+        assert_eq!(frame.latch_age(), 600);
     }
 
     #[test]

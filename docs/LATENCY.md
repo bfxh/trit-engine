@@ -624,6 +624,8 @@ input age（毫秒）。
    （46.9 → 51.3）。想压在一帧以内，`alpha` 得取到 0.6 左右（9.1 ms），0.5 已经是 12 ms。
 3. **运行时实测落在连续化那一列**（低 0.5 ms，是 1 ms 采样离散化的残差），不是理想列。
    所以预算延迟时用连续列，别用 §5.12 的模型列；两列都已进 bench，不会再混。
+   **这条在 §5.14 被更正**：它只对"每个报点都 `apply` 一次"成立。真正的帧循环每帧只 `apply`
+   一次（折叠后的样本），落在的是每帧一步那一列。
 
 ### 验证
 
@@ -637,6 +639,127 @@ input age（毫秒）。
 没做的：真实人手轨迹；把"是否开平滑"做成 `poll_camera` 的策略参数（现在默认关，由调用方在
 建 `CameraDrive` 时决定）；以及用 §5.8 的预测器抵掉一部分 `tau`（预测能补匀速滞后，但补不了抖动，
 两者在同一根轴上会互相抵消，要先测）。
+
+## 5.14 M1.36 落地情况（游戏运行时：一帧到底怎么跑）
+
+前十三节都是库里的零件：适配层会构帧、`CameraDrive` 会把像素变成姿态、`FrameClock` 会打点。
+没有一处在回答"一帧到底谁先谁后"。这一节新建 `crates/trit-runtime`，把顺序钉死，并且第一次用
+真实的 120 Hz 节奏去量它，而不是用合成时间轴。
+
+### 帧顺序
+
+```text
+begin frame                       Marker::Input 先填成帧起点（没有样本时的兜底）
+  sim start
+    游戏 tick                     玩家移动 / 物理 / 动画，改的是 camera: WorldPos
+    build snapshot                实例按相机位置转成相机相对视图
+  sim end
+  poll pointer（tick 之后）         → Marker::Input = 样本自己的时间戳
+  submit start
+    build frame
+    latch camera rotation         把最新姿态写进这一帧
+  submit end
+  present start → backend submit → present end
+```
+
+两条性质由测试钉住，不是注释里的承诺：
+
+- **锁存的是 tick 之后采到的姿态。** 把样本重新盖成 `Instant::now()` 是让 `input age` 永远读 0
+  的经典做法；循环只允许用样本自带的时间戳打点（`mark_sample`）。
+- **平滑只改锁存的那个姿态，不改管线。** 开平滑与不开平滑的帧数、policy、阶段划分完全一致，
+  代价只出现在追踪滞后上，所以两个数必须一起报（§5.13）。
+
+### 改了什么
+
+- 新 crate `trit-runtime`：`Runtime::{new, with_smoothing, with_policy, with_interpolation,
+  run_frame, run_frame_with, report, traces, drive, policy, camera, host_ns_now}`；
+  `FrameOutcome { output, pose, sample, trace }`；`RuntimeError { Adapter, Trace }`。
+- `run_frame_with(backend, instances, clear, simulate)`：`simulate` 在 sim start/end 之间跑，
+  拿到 `&mut WorldPos`。这才是"游戏运行时"和"库"的区别——tick 必须在快照之前跑，否则这一帧
+  渲染的是上一帧的相机。`run_frame` 就是空 tick 的它。
+- `coalesce_pointer(pending, report)` + 写进 `run_frame_with` 文档的**指针契约**：
+  `latest_pointer()` 只交一个样本，所以比帧更快的设备（120 Hz 循环 + 1 kHz 鼠标）必须把这一帧
+  之间所有报点的 `d*` 加起来、时间戳取最新的那个。只交最后一次报点的增量会静默丢掉 7/8 的位移。
+- `trit-latency`：新增 `FrameTrace::latch_age()`（`SubmitStart - Input`）。`Stage::InputAge` 在
+  late-latch 帧里按设计读 0，所以"样本进帧时到底多老"这个数以前根本没人报；同时把报告的
+  `p50 share` 分母从 `end to end` 改成帧内各段之和——late latch 时样本是在帧中间到的，
+  各段加起来会合理地超过 `end to end`（此时那一行显示 `—`，并打一行说明）。
+
+### 数字（Linux，240 帧，真实 120 Hz 节拍，2.0 ms tick，8 实例，1 kHz 鼠标＝每帧 8 个报点）
+
+| 采样时机 | input age p50 | sim p50 | end to end（样本→光子） | 样本进帧时年龄 | late-latch 帧 |
+| --- | --- | --- | --- | --- | --- |
+| tick 之后轮询（late latch） | 0.00 ms | 2.06 ms | **1.08 ms** | 1.07 ms | 240/240 |
+| tick 起点轮询（旧写法） | 0.50 ms | 2.06 ms | **2.57 ms** | 2.57 ms | 0/240 |
+
+同一台机器、同一段运动、同样 2 ms tick：把轮询挪到 tick 之后，样本进帧时年轻了 **1.49 ms**
+（2.57 → 1.08）。这就是 §5.4 那个设计的全部收益，也是对"运行时到底省了什么"的第一次实测。
+Windows 复跑同一 example：2.55 → 1.05（省 1.50 ms），循环自身 0.049 ms/帧——两个平台在
+0.02 ms 内一致。
+
+另外两个数值得单独看：
+
+- **循环自己（tick 之外）每帧只花 0.069 ms**——`sim` 段 2.06 ms 里 1.99 ms 是游戏 tick，
+  构快照、锁存、提交加起来不到 0.1 ms。所以在这个循环里，延迟的钱不在引擎，而在采样率、
+  tick 时长和显示端；优化循环本身是错的方向。
+- 注意 `end to end` **变短不等于变好**：它的起点是样本时间戳，late latch 时样本是帧中间才到的，
+  所以它天然比帧短。要跟玩家感知对齐，得加上"设备报点到被读走"的那一段（`latch age` 之外
+  还有设备自身延迟），这也是为什么两个数现在都打。
+
+### 更正 §5.13 第 3 条：平滑的账取决于 apply 的节奏
+
+§5.13 说"运行时实测落在连续化那一列"，那是拿 `CameraDrive` 按 1 kHz 逐个喂样本量出来的。
+帧循环不是那样：它每帧只 `apply` 一次（折叠后的一个样本）。实测（同样 120 Hz、同样匀速 0.25 px/ms）：
+
+| alpha | §5.12 每帧一步 | §5.13 连续化（1 kHz 喂） | §5.14 循环内实测（每帧一次） |
+| --- | --- | --- | --- |
+| 0.700 | 3.5 ms | 6.4 ms | **3.6 ms** |
+| 0.500 | 8.1 ms | 11.5 ms | **8.3 ms** |
+| 0.300 | 19.2 ms | 22.9 ms | **19.4 ms** |
+| 0.150 | 46.9 ms | 50.8 ms | **47.2 ms** |
+
+循环内那一列和"每帧一步"的理论列对得上（0.1–0.3 ms 的差是 tick 与帧边界的抖动），因为
+`alpha` 的定义就是"每参考帧收敛多少"，而循环正好每帧走一步。所以：
+
+1. **预算用哪一列，取决于 `apply` 的节奏，不是取决于实现"连不连续"。** 每帧一次 → 每帧列；
+   每个报点一次 → 连续列。`alpha = 0.5` 在循环里是 8.3 ms（约一帧），不是 11.5 ms。
+2. 这也解释了 §5.13 的 44% 差价：那不是连续化本身的开销，是把 8 个报点都迭代一遍、让滤波
+   吃满 8 次小步长的结果。折叠成一个样本反而更便宜，而且显示端本来也只有 120 Hz。
+3. 代价是亚帧信息被丢掉了：折叠后相机每 8.33 ms 走一步。对 120 Hz 显示没有区别，但如果以后
+   要做 240 Hz 或 VR，就得按报点迭代（那时用连续列）。
+
+### 验证
+
+- `trit-runtime` 6 个测试：一帧产出合法 trace 并推进 tick；Input marker 用样本时间戳而不是
+  轮询时刻（5 ms 前的样本必须读出年龄）；平滑只改锁存姿态不改管线（第一帧 10 px、`alpha = 0.5`
+  必须锁存一半：0.11°，瞄准 0.22°）；tick 在快照之前跑（改相机后这一帧就用新位置）；
+  `coalesce_pointer` 累加增量、取最新时间戳（含乱序）；微秒级设备时钟超前被夹住、毫秒级失步
+  仍然报错（见下）。
+- `trit-latency` 新增 1 个测试：`latch_age` 同时覆盖"样本偏旧"和"late-latch 超前"两种帧。
+- `cargo test --workspace` **183**（原 176 + 6 + 1），`sqlite` **188**，`crc-soft` **183**；
+  `clippy --workspace --all-targets` 无警告，`fmt --check` 干净（Linux 与 Windows 各一遍）。
+
+### 一个只在 Windows 上炸的坑：设备时间戳比循环轴快几十微秒
+
+同一个测试在 Linux 上是绿的，到 Windows 上第一帧就 `SampleAfterSubmit { input: 172400,
+submit: 142100 }`——样本比"提交开始"还新 30 µs。原因是设备用自己的时钟盖时间戳，而循环的
+`TimeBase` 是另一条轴，Windows 上两条轴的量化误差能到几十微秒，于是一帧被判定"样本来自未来"。
+
+处理不是放宽校验，而是**只夹住这一段**：`MAX_SAMPLE_SKEW_NS = 100 µs`，样本超前在窗口内就
+按"现在"打点（这一帧本来就已经消费掉它了），超过窗口仍按 `SampleAfterSubmit` 硬失败——真失步
+（设备时钟差 1 ms 以上）必须炸，不然 `input age` 会变成假的 0。测试两种都钉住。
+
+附带一条工程结论：这个测试原来靠"墙钟会往前走"来造样本时间戳，在 Windows 的粗粒度时钟上
+连跑 60 帧只走 200 µs，59 帧因为时间戳重复被 `apply` 当重放丢掉，"平滑应该滞后"的断言因此
+失效。现在改成**不依赖墙钟**：第一帧没有前驱样本，`dt` 取一个参考帧，`alpha = 0.5` 就必然是
+一半。跨平台测试不能拿真实时钟当输入。
+- 复跑：`cargo run -p trit-runtime --example runtime_demo`
+  （`TRIT_RUNTIME_FRAMES`、`TRIT_RUNTIME_SIM_MS`、`TRIT_RUNTIME_COMPARE=0`、`TRIT_RUNTIME_SMOOTH=0.5`）。
+
+没做的：真实的 LSSMJ 后端 / 交换链（这里仍是 `HashBackend` 校验提交）、渲染线程与主线程分离、
+固定时间步累加器（现在 `Tick` 跟着帧走，帧率变了模拟速度就变）、`drain_input` 的事件流没有
+进循环（按键/UI 还没有消费者），以及把指针队列做成 LSSMJ 侧契约（现在靠后端折叠，见上文契约）。
+
 
 ## 6. 依据
 

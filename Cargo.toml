@@ -6,6 +6,7 @@ members = [
     "crates/trit-store",
     "crates/trit-view-adapter",
     "crates/trit-latency",
+    "crates/trit-runtime",
 ]
 
 [workspace.package]

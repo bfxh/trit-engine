@@ -1371,6 +1371,15 @@ name = "trit-latency"
 version = "0.1.0"
 
 [[package]]
+name = "trit-runtime"
+version = "0.1.0"
+dependencies = [
+ "trit-kernel",
+ "trit-latency",
+ "trit-view-adapter",
+]
+
+[[package]]
 name = "trit-store"
 version = "0.1.0"
 dependencies = [

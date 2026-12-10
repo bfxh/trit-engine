@@ -1,0 +1,14 @@
+[package]
+name = "trit-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Engine runtime: one frame of the game loop, with late-latched camera and latency markers"
+
+[dependencies]
+trit-kernel = { workspace = true }
+trit-view-adapter = { path = "../trit-view-adapter" }
+trit-latency = { path = "../trit-latency" }
