@@ -182,6 +182,43 @@ Windows 本机同一条命令：1 Zone 回放 p50 44.823 ms → 27.7–31.0 ms�
 没做：把 `Record` 改成 arena 借用（会改动公开类型）；`replay_visit` 目前是同步回调，
 异步消费还要一层适配。
 
+## 4.5 冷启动单遍证明（M1.26）：两遍读 + 三次走 → 一遍，~3×
+
+一次冷启动要回答三件事：尾部 LSN 是多少、磁盘上的字节是否都能验证、快照 manifest 还对不对得上。
+M1.25 之后这三件事仍然贵在两处：`snapshot_meta` 为每个 segment 读**两遍**（扫记录一遍，再整文件读一遍
+算 prefix CRC，而且第二遍会把整个文件读进一个 `Vec`）；`latest_lsn` + `snapshot_meta` +
+`validate_snapshot_meta` 又把同一批 segment 走了**三遍**。
+
+现在 `scan_segment_read_only` 一遍同时给出尾部 LSN、精确字节数和**同一批字节的 CRC**（`Crc32`
+增量喂入：段头用 `segment_header_bytes` 重新生成，记录头用 scan 返回的 checksum 经
+`record_header_bytes` 重建），`JournalReader::cold_manifest()` 一遍扫完全部 segment，直接返回以尾部
+LSN 为 durable 的 manifest——等价于那三个调用，但只读一遍。
+
+Windows 同一二进制 A/B（`TRIT_COLD_PATH=legacy` 走旧三调用，默认走 `cold_manifest`，两轮）：
+
+| 场景 | legacy 三调用 | `cold_manifest` | 倍数 |
+|---|---|---|---|
+| 1 Zone 125k p50 | 61.5 / 66.4 ms | **19.4 / 20.3 ms** | 3.2× |
+| 8 Zone 125k 每 Zone p50 | 75.8 / 57.2 ms | **23.1 / 22.7 ms** | 2.5–3.3× |
+| 8 Zone 合计 | 600.5 / 457.3 ms | **190.8 / 185.5 ms** | 2.4–3.1× |
+| 8 Zone 载荷吞吐 | 213 / 280 MB/s | **671 / 690 MB/s** | 2.4× |
+
+再往前一版（`snapshot_meta` 还整文件读第二遍）在 1 Zone 上是 91.3 / 95.3 ms，所以「两遍读 + 三遍走」
+到「一遍」合起来是 **4.7×**。
+
+三条备注：
+
+1. `validate_snapshot_meta` 的报错收紧了：被改写的 payload 字节现在先被记录 CRC 抓住
+   （`CrcMismatch`），不再一律报 `InvalidManifest`。两条路都拒绝，测试两种都接受；manifest 的
+   prefix CRC 本身另有一条测试（篡改 `prefix_crc32` 字段 → `InvalidManifest`）。
+2. 只有 segment 在 manifest 之后又长过时，才回落到「读前缀算 CRC」的老路——prefix CRC 必须只覆盖
+   manifest 记的那段长度。
+3. 段头与记录头是确定性重建的，CRC 与整文件读一遍逐位相同；
+   `manifest_crc_is_the_byte_prefix_crc_after_the_segment_grows` 拿这条当断言。
+
+跑法：`cargo run -p trit-store --release --example cold_open_bench`，环境变量 `TRIT_COLD_ZONES` /
+`TRIT_COLD_RECORDS` / `TRIT_COLD_PAYLOAD` / `TRIT_COLD_SEGMENT_MIB`，加 `TRIT_COLD_PATH=legacy` 走旧路径。
+
 ## 5. 解释与限制
 
 - 1M 条记录约 128 MiB payload，落盘约 160 MiB（含 32 B 记录头）；8 个 64 MiB segment 都没有触发轮转（每 Zone 约 19 MiB）。
@@ -190,4 +227,5 @@ Windows 本机同一条命令：1 Zone 回放 p50 44.823 ms → 27.7–31.0 ms�
 - 基准在成功后删除临时目录；失败会保留目录以便排查。
 - 没有做 Linux NVMe 重复；Linux 上只在容器 overlay 盘跑过（见 §4.1），NVMe 直通仍未测。
 - §4.1 里"回放慢 7 倍原因没查到"那句已经作废，正确解释见 §4.2：线程数超过核数 + 逐字节 CRC。
-- CRC 换实现（§4.2 推论 2）已完成，见 §4.3；每记录分配已在 §4.4 用 `replay_visit` 去掉；读线程数的上限（推论 1）仍未写进代码，属于下一批工作。
+- CRC 换实现（§4.2 推论 2）已完成，见 §4.3；每记录分配已在 §4.4 用 `replay_visit` 去掉；冷启动的
+  「两遍读 + 三次走」已在 §4.5 收成一遍；读线程数的上限（推论 1）仍未写进代码，属于下一批工作。

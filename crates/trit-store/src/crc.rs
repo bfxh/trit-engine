@@ -95,6 +95,26 @@ pub(crate) fn record_crc(lsn: u64, len: u32, payload: &[u8]) -> u32 {
     crc ^ 0xFFFF_FFFF
 }
 
+/// Incremental CRC32 for one-pass readers: feed bytes as they are read, close
+/// once with [`Crc32::finish`]. Same polynomial/init/final-xor as [`crc32_parts`],
+/// so a hasher fed the whole file in chunks equals a CRC of the file prefix.
+#[derive(Clone, Copy)]
+pub(crate) struct Crc32(u32);
+
+impl Crc32 {
+    pub(crate) fn new() -> Self {
+        Self(0xFFFF_FFFF)
+    }
+
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        self.0 = update(self.0, bytes);
+    }
+
+    pub(crate) fn finish(self) -> u32 {
+        self.0 ^ 0xFFFF_FFFF
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

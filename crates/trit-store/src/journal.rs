@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use trit_kernel::ZoneId;
 
-use crate::crc::{crc32, crc32_parts, record_crc};
+use crate::crc::{crc32, crc32_parts, record_crc, Crc32};
 use crate::lock::ZoneLock;
 use crate::snapshot::{SegmentSpan, SnapshotMeta};
 use crate::{Lsn, StoreError};
@@ -156,6 +156,14 @@ impl JournalReader {
         latest_lsn_read_only(&self.root, self.zone, self.options)
     }
 
+    /// Latest LSN plus a manifest that proves every byte up to it, in one pass
+    /// per segment. This is what a cold start actually needs: the three-call
+    /// sequence `latest_lsn` + `snapshot_meta(latest)` + `validate_snapshot_meta`
+    /// reads each segment three times, and `meta.durable_lsn` is the latest LSN.
+    pub fn cold_manifest(&self) -> Result<SnapshotMeta, StoreError> {
+        snapshot_manifest_from_disk(&self.root, self.zone, self.options)
+    }
+
     /// Build a manifest of the segments currently visible under the shared
     /// lock. The caller's `durable_lsn` must be covered by this journal.
     pub fn snapshot_meta(&self, durable_lsn: Lsn) -> Result<SnapshotMeta, StoreError> {
@@ -170,25 +178,27 @@ impl JournalReader {
         let zone_root = zone_directory(&self.root, self.zone);
         for span in &meta.segments {
             let path = segment_path(&zone_root, span.first_lsn);
-            let metadata = fs::metadata(&path).map_err(|source| StoreError::Io {
-                path: path.clone(),
-                source,
-            })?;
-            if metadata.len() < span.file_len {
+            // One pass: the scan already proves the records and hashes the bytes.
+            let scan = scan_segment_read_only(&path, self.zone, self.options, span.first_lsn)?;
+            if scan.file_len < span.file_len {
                 return Err(StoreError::InvalidManifest(
                     "segment is shorter than the snapshot manifest",
                 ));
             }
-            if span.prefix_crc_valid
-                && crc32_file_prefix(&path, span.file_len)? != span.prefix_crc32
-            {
-                return Err(StoreError::InvalidManifest(
-                    "segment prefix CRC does not match the snapshot manifest",
-                ));
+            if span.prefix_crc_valid {
+                let crc = if scan.file_len == span.file_len {
+                    scan.prefix_crc32
+                } else {
+                    // The segment grew since the manifest, which covers a prefix.
+                    crc32_file_prefix(&path, span.file_len)?
+                };
+                if crc != span.prefix_crc32 {
+                    return Err(StoreError::InvalidManifest(
+                        "segment prefix CRC does not match the snapshot manifest",
+                    ));
+                }
             }
-            let (last_lsn, _) =
-                scan_segment_read_only(&path, self.zone, self.options, span.first_lsn)?;
-            match last_lsn {
+            match scan.last {
                 Some(last) if last >= span.last_lsn => {}
                 _ => {
                     return Err(StoreError::InvalidManifest(
@@ -472,17 +482,16 @@ impl SegmentJournal {
         let mut plan = JournalGcPlan::default();
         for first in sealed {
             let path = segment_path(&zone_root, *first);
-            let (last_lsn, file_len) =
-                scan_segment_read_only(&path, self.zone, self.options, *first)?;
-            match last_lsn {
+            let scan = scan_segment_read_only(&path, self.zone, self.options, *first)?;
+            match scan.last {
                 Some(last) if last <= durable_lsn => {
                     plan.segments.push(*first);
-                    plan.bytes = plan.bytes.saturating_add(file_len);
+                    plan.bytes = plan.bytes.saturating_add(scan.file_len);
                 }
                 Some(_) => break,
                 None => {
                     plan.segments.push(*first);
-                    plan.bytes = plan.bytes.saturating_add(file_len);
+                    plan.bytes = plan.bytes.saturating_add(scan.file_len);
                 }
             }
         }
@@ -548,8 +557,8 @@ impl SegmentJournal {
                 ));
             }
             let path = segment_path(&zone_root, *first);
-            let (last_lsn, _) = scan_segment_read_only(&path, self.zone, self.options, *first)?;
-            if let Some(last) = last_lsn {
+            let scan = scan_segment_read_only(&path, self.zone, self.options, *first)?;
+            if let Some(last) = scan.last {
                 if last > covered_through {
                     return Err(StoreError::InvalidGcPlan(
                         "journal GC plan deletes a segment above the covered durable LSN",
@@ -633,7 +642,7 @@ where
 
         let mut previous = None;
         let mut offset = SEGMENT_HEADER_LEN;
-        while let Some((lsn, len)) = read_next_record_into(
+        while let Some((lsn, len, _)) = read_next_record_into(
             &mut reader,
             &path,
             options.max_record_bytes,
@@ -676,8 +685,8 @@ fn latest_lsn_read_only(
     let segments = list_segments(&zone_root)?;
     for first in segments.iter().rev() {
         let path = segment_path(&zone_root, *first);
-        let (last_lsn, _) = scan_segment_read_only(&path, zone, options, *first)?;
-        if let Some(last_lsn) = last_lsn {
+        let scan = scan_segment_read_only(&path, zone, options, *first)?;
+        if let Some(last_lsn) = scan.last {
             return Ok(last_lsn);
         }
     }
@@ -690,6 +699,24 @@ fn snapshot_meta_from_disk(
     options: JournalOptions,
     durable_lsn: Lsn,
 ) -> Result<SnapshotMeta, StoreError> {
+    let manifest = snapshot_manifest_from_disk(root, zone, options)?;
+    if durable_lsn > manifest.durable_lsn {
+        return Err(StoreError::InvalidManifest(
+            "durable_lsn is beyond the visible journal",
+        ));
+    }
+    // Spans stay as scanned; only the durable point moves back.
+    let meta = SnapshotMeta::new(durable_lsn, manifest.segments);
+    meta.validate()?;
+    Ok(meta)
+}
+
+/// Latest LSN plus the manifest that proves it, from one pass per segment.
+fn snapshot_manifest_from_disk(
+    root: &Path,
+    zone: ZoneId,
+    options: JournalOptions,
+) -> Result<SnapshotMeta, StoreError> {
     let zone_root = zone_directory(root, zone);
     let segments = list_segments(&zone_root)?;
     let mut spans = Vec::new();
@@ -697,26 +724,21 @@ fn snapshot_meta_from_disk(
 
     for first in segments {
         let path = segment_path(&zone_root, first);
-        let (last_lsn, file_len) = scan_segment_read_only(&path, zone, options, first)?;
-        if let Some(last_lsn) = last_lsn {
-            let prefix_crc32 = crc32_file_prefix(&path, file_len)?;
+        let scan = scan_segment_read_only(&path, zone, options, first)?;
+        if let Some(last_lsn) = scan.last {
             spans.push(SegmentSpan {
                 first_lsn: first,
                 last_lsn,
-                file_len,
-                prefix_crc32,
+                file_len: scan.file_len,
+                // Hashed while the records were verified, not by a second read.
+                prefix_crc32: scan.prefix_crc32,
                 prefix_crc_valid: true,
             });
             max_lsn = last_lsn;
         }
     }
 
-    if durable_lsn > max_lsn {
-        return Err(StoreError::InvalidManifest(
-            "durable_lsn is beyond the visible journal",
-        ));
-    }
-    let meta = SnapshotMeta::new(durable_lsn, spans);
+    let meta = SnapshotMeta::new(max_lsn, spans);
     meta.validate()?;
     Ok(meta)
 }
@@ -741,12 +763,22 @@ fn crc32_file_prefix(path: &Path, len: u64) -> Result<u32, StoreError> {
     Ok(crc32_parts(&[&prefix]))
 }
 
+/// What one pass over a segment produces: the tail LSN, the exact byte length,
+/// and the CRC of those bytes. Callers that need a manifest used to read the
+/// file twice for this (once to scan, once to hash); now it is one read.
+#[derive(Clone, Copy, Debug)]
+struct SegmentScan {
+    last: Option<Lsn>,
+    file_len: u64,
+    prefix_crc32: u32,
+}
+
 fn scan_segment_read_only(
     path: &Path,
     zone: ZoneId,
     options: JournalOptions,
     expected_first: Lsn,
-) -> Result<(Option<Lsn>, u64), StoreError> {
+) -> Result<SegmentScan, StoreError> {
     let file = File::open(path).map_err(|e| io_error(path, e))?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let header = read_segment_header_from_file(&mut reader, path, zone)?;
@@ -757,11 +789,16 @@ fn scan_segment_read_only(
         });
     }
 
+    // The header bytes are deterministic, so they can be re-derived instead of
+    // kept: the file is written by `segment_header_bytes`.
+    let mut crc = Crc32::new();
+    crc.update(&segment_header_bytes(zone, expected_first));
+
     let mut offset = SEGMENT_HEADER_LEN;
     let mut previous = None;
     let mut last = None;
     let mut scratch: Vec<u8> = Vec::new();
-    while let Some((lsn, len)) = read_next_record_into(
+    while let Some((lsn, len, checksum)) = read_next_record_into(
         &mut reader,
         path,
         options.max_record_bytes,
@@ -771,6 +808,8 @@ fn scan_segment_read_only(
         offset = offset.saturating_add(RECORD_HEADER_LEN + u64::from(len));
         previous = Some(lsn);
         last = Some(lsn);
+        crc.update(&record_header_bytes(lsn, len, checksum));
+        crc.update(&scratch[..len as usize]);
     }
     let file_len = reader
         .get_ref()
@@ -783,7 +822,11 @@ fn scan_segment_read_only(
             reason: "torn tail in sealed segment",
         });
     }
-    Ok((last, file_len))
+    Ok(SegmentScan {
+        last,
+        file_len,
+        prefix_crc32: crc.finish(),
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -938,7 +981,7 @@ fn recover_last_segment(
             previous,
             &mut scratch,
         )? {
-            Some((lsn, len)) => {
+            Some((lsn, len, _)) => {
                 offset = offset.saturating_add(RECORD_HEADER_LEN + u64::from(len));
                 previous = Some(lsn);
                 last = Some(lsn);
@@ -964,15 +1007,17 @@ fn recover_last_segment(
 
 /// Reads the next record into `payload`, verifying its header and CRC.
 ///
-/// Returns `(lsn, len)` and leaves the bytes in `payload[..len]`; `None` means a
-/// clean end of file (or a torn tail, which the caller checks with file length).
+/// Returns `(lsn, len, checksum)` and leaves the bytes in `payload[..len]`;
+/// `None` means a clean end of file (or a torn tail, which the caller checks
+/// with file length). The checksum comes back so a one-pass caller can re-derive
+/// the record header bytes for hashing without recomputing the CRC.
 fn read_next_record_into<R: Read>(
     file: &mut R,
     path: &Path,
     max_record_bytes: u64,
     previous: Option<Lsn>,
     payload: &mut Vec<u8>,
-) -> Result<Option<(Lsn, u32)>, StoreError> {
+) -> Result<Option<(Lsn, u32, u32)>, StoreError> {
     let mut header = [0_u8; RECORD_HEADER_LEN as usize];
     if !read_exact_optional(file, &mut header, path)? {
         return Ok(None);
@@ -1046,7 +1091,7 @@ fn read_next_record_into<R: Read>(
         });
     }
 
-    Ok(Some((lsn, len)))
+    Ok(Some((lsn, len, expected_crc)))
 }
 
 fn read_exact_optional<R: Read>(

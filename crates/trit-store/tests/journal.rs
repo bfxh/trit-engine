@@ -339,6 +339,32 @@ fn journal_manifest_rejects_rewritten_segment_prefix() {
     std::fs::write(&segment, &bytes).expect("rewrite segment prefix");
 
     let reader = JournalReader::open(&temp.path, zone, options).expect("reader after rewrite");
+    // A flipped payload byte is caught by the record CRC while the segment is
+    // scanned; either way the manifest no longer describes what is on disk.
+    assert!(matches!(
+        reader.validate_snapshot_meta(&meta),
+        Err(StoreError::InvalidManifest(_)) | Err(StoreError::CrcMismatch { .. })
+    ));
+}
+
+#[test]
+fn journal_manifest_rejects_a_wrong_prefix_crc() {
+    let temp = TempDir::new("prefix-crc-field");
+    let zone = ZoneId::new(15);
+    let options = JournalOptions {
+        segment_bytes: 256,
+        ..JournalOptions::default()
+    };
+    {
+        let mut writer = SegmentJournal::open(&temp.path, zone, options).expect("writer");
+        writer
+            .append_batch(&[b"stable-prefix".as_slice()], SyncPolicy::Data)
+            .expect("append");
+    }
+
+    let reader = JournalReader::open(&temp.path, zone, options).expect("reader");
+    let mut meta = reader.cold_manifest().expect("cold manifest");
+    meta.segments[0].prefix_crc32 ^= 1;
     assert!(matches!(
         reader.validate_snapshot_meta(&meta),
         Err(StoreError::InvalidManifest(_))
@@ -601,4 +627,80 @@ fn replay_visit_stops_when_the_visitor_fails() {
         StoreError::InvalidManifest("visitor said stop")
     ));
     assert_eq!(seen, 10, "the walk must stop where the visitor failed");
+}
+
+fn small_segments() -> JournalOptions {
+    JournalOptions {
+        segment_bytes: 256,
+        ..JournalOptions::default()
+    }
+}
+
+#[test]
+fn cold_manifest_matches_the_three_separate_calls() {
+    let temp = TempDir::new("cold-manifest");
+    let zone = ZoneId::new(9);
+    let options = small_segments();
+    let payloads: Vec<Vec<u8>> = (0..40).map(|i| vec![(i % 97) as u8; 64]).collect();
+    {
+        // A batch only rolls once, so several batches are what makes several
+        // segments (see `append_batch`).
+        let mut journal = SegmentJournal::open(&temp.path, zone, options).expect("open");
+        for chunk in payloads.chunks(5) {
+            let refs: Vec<&[u8]> = chunk.iter().map(|p| p.as_slice()).collect();
+            journal
+                .append_batch(&refs, SyncPolicy::Data)
+                .expect("append");
+        }
+    }
+
+    let reader = JournalReader::open(&temp.path, zone, options).expect("reader");
+    let cold = reader.cold_manifest().expect("cold manifest");
+    assert!(
+        cold.segments.len() > 1,
+        "the point is several segments, got {}",
+        cold.segments.len()
+    );
+
+    let latest = reader.latest_lsn().expect("latest");
+    let three = reader.snapshot_meta(latest).expect("meta");
+    reader.validate_snapshot_meta(&three).expect("validate");
+
+    assert_eq!(cold.durable_lsn, latest);
+    assert_eq!(cold.segments, three.segments);
+}
+
+#[test]
+fn manifest_crc_is_the_byte_prefix_crc_after_the_segment_grows() {
+    let temp = TempDir::new("cold-grow");
+    let zone = ZoneId::new(10);
+    let options = small_segments();
+    let payloads: Vec<Vec<u8>> = (0..10).map(|i| vec![(i % 5) as u8; 32]).collect();
+    let refs: Vec<&[u8]> = payloads.iter().map(|p| p.as_slice()).collect();
+    {
+        let mut journal = SegmentJournal::open(&temp.path, zone, options).expect("open");
+        journal
+            .append_batch(&refs, SyncPolicy::Data)
+            .expect("append");
+    }
+
+    let reader = JournalReader::open(&temp.path, zone, options).expect("reader");
+    let before = reader.cold_manifest().expect("manifest");
+    drop(reader);
+
+    {
+        let mut journal = SegmentJournal::open(&temp.path, zone, options).expect("reopen");
+        journal
+            .append_batch(&[b"later".as_slice()], SyncPolicy::Data)
+            .expect("append later");
+    }
+
+    // The stored CRC was hashed during the scan; this run compares it against a
+    // plain read of the same prefix bytes, so a wrong one-pass fold shows up here.
+    let reader = JournalReader::open(&temp.path, zone, options).expect("reader");
+    reader
+        .validate_snapshot_meta(&before)
+        .expect("growth must not invalidate the manifest prefix");
+    let after = reader.cold_manifest().expect("manifest after growth");
+    assert_eq!(after.durable_lsn, Lsn::new(11));
 }
