@@ -208,6 +208,7 @@ CREATE INDEX IF NOT EXISTS journal_gc_through ON journal_gc (zone_id, through_ls
 - **批处理差 33 倍不代表 PostgreSQL 差 33 倍。** `record_batch` 是「一个事务里逐条 `execute`」，PG 每条都要解析+规划；SQLite 在进程内几乎零开销。真要灌历史，PG 的正确工具是 `COPY`，不是把 batch 调大——这一步没做，也没测。
 - **loopback 是最好情况。** 跨机部署时每条 round trip 变成 0.1–1 ms 量级，单条写入会掉到几百 rows/s，那时「批量」才从优化项变成必需品。
 - 这台机器是 overlay 文件系统上的 2 vCPU 容器，不是 NVMe；数字只用于同机对比，不当绝对性能承诺。
+- 两轮复跑的抖动：PG 单条 3 654 / 3 934 rows/s，SQLite 26 420 / 30 129 rows/s；批处理两轮几乎不变（PG 7.50k / 7.52k，SQLite 249.9k / 252.4k）。表里用第一轮数字，量级稳定。
 
 ## 5. 边界
 
