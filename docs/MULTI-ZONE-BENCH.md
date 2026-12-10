@@ -300,8 +300,42 @@ Linux（2 vCPU，overlay）：
 `Vec::with_capacity` + `Take::read_to_end`（想省掉一次 memset），结果 `get` 反而 16.2 → 18.8 ms ——
 `read_to_end` 的分块读比一次大 `read` 慢，代码已回退，只在源码里留下这条注释。
 
-没做（下一步）：把 `Snapshot::payload` 从 `Arc<[u8]>` 换成 `Arc<Vec<u8>>`（`Arc::new(Vec)` 零拷贝，
-解引用用法不变），加载路径就只剩一次分配；这会动公开类型，和 §4.4 里 `Record` 的 arena 借用是同一类决定。
+这条留在 §4.8 做掉了：`Snapshot::payload` 换成 `Arc<Vec<u8>>`，加载路径只剩一次分配。
+
+## 4.8 快照加载去掉那次拷贝（M1.28）：Linux 上差 5 倍，CRC 又变回大头
+
+`Snapshot::payload` 从 `Arc<[u8]>` 换成 `Arc<Vec<u8>>`（`SnapshotStore::get` 同型，memory / CAS /
+file 三个后端一起改）。`Arc<[u8]>` 需要单独的 DST 头，不能接管已有 `Vec` 的缓冲，只能新分配再整块拷；
+`Arc::new(Vec)` 是 O(1)。解引用用法、磁盘格式、CRC 值都不变，另加
+`memory_store_hands_out_the_same_allocation_on_every_get`（`Arc::ptr_eq`）钉住「get 不再复制」。
+
+Linux（2 vCPU，8 Zone × 16 MiB，同一台机、两个 target 分别构建）：
+
+| get p50/Zone | M1.27（`Arc<[u8]>`） | M1.28（`Arc<Vec<u8>>`） |
+|---|---|---|
+| software CRC | 76.9–80.4 ms | **14.9–15.1 ms** |
+| `crc-hw` | 65.0–68.5 ms | **4.37 ms** |
+| `raw`（`fs::read`） | 3.2–3.7 ms | 3.0–3.6 ms |
+
+Windows（24 核）：
+
+| get p50/Zone | M1.27 | M1.28 |
+|---|---|---|
+| software CRC | 17.4–19.0 ms | **12.5 ms**（1176 MiB/s） |
+| `crc-hw` | 10.8–11.3 ms | **8.6 ms**（1490 MiB/s） |
+| `raw` | 5.1–5.3 ms | 5.0–5.7 ms |
+
+要更正 §4.7 里的一句话。那里写「`get - raw` 的差里 CRC 占七到九成」，这个归因是错的：
+差值里同时装着 CRC **和** `Arc::from` 的整块拷贝，而两者都没法靠 `get - raw` 分开。
+拷贝去掉之后才看清分布 —— Linux 上 software CRC 是 15.0 − 3.0 ≈ 12 ms，`crc-hw` 只剩 4.37 − 3.0 ≈ 1.4 ms，
+也就是说 M1.27 那 65 ms 的「CRC 收益」里，真正属于 CRC 的只有十来毫秒，剩下都是那次拷贝本来就该省的钱。
+顺序反过来做（先换 payload 再加 `crc-hw`）会得到同一组数字，但会少一次误判。
+
+现在的账很干净：Linux `crc-hw` 加载 16 MiB = raw 3.0 + CRC 1.4 + header/manifest ≈ 4.4 ms，
+已经贴着文件系统读的下限；software 还差 10 ms，这是「默认关 `crc-hw`」的代价。
+Windows 侧 `put` 变慢（40 → 300 ms/Zone，45 MiB/s）是这台机当时的磁盘负载，不是本次改动 —— 同一份代码在
+负载低时是 267–298 MiB/s，`fsync` 段（临时文件 + `sync_data` + rename）对宿主 I/O 极敏感，
+跨时段比较 put 数字没有意义，只能同一次会话内比。
 
 ## 5. 解释与限制
 
