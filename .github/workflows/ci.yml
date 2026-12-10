@@ -8,6 +8,11 @@ jobs:
   rust:
     name: Rust kernel + headless demo
     runs-on: ubuntu-latest
+    env:
+      # 仓库里 .cargo/config.toml 的 target-dir 是 Windows 盘符（D:/...）：在 Linux 上会被当成
+      # 相对路径，且段内冒号会让 LD_LIBRARY_PATH 拼接直接报错。CI 用环境变量覆盖成常规 ./target，
+      # 同时也让 clippy 与 test 共享同一份缓存。
+      CARGO_TARGET_DIR: target
     steps:
       - uses: actions/checkout@v4
       # lssmj-view 的 git 依赖走 https：LSSMJ 是公开仓库，匿名可拉，CI 不需要 deploy key 或 Secret。
