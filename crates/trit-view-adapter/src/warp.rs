@@ -246,12 +246,33 @@ impl DepthWarp {
         self.delta_m.iter().all(|d| d.abs() <= eps_m)
     }
 
+    /// The opposite warp, for hole classification and parity checks.
+    pub fn reversed(&self) -> Self {
+        Self::between(
+            self.new,
+            self.old,
+            [-self.delta_m[0], -self.delta_m[1], -self.delta_m[2]],
+        )
+    }
+
     /// Reprojects one old-frame pixel to the new camera's NDC.
     ///
     /// `depth_m` is the **linear** depth along the old camera's `+Z` axis (not
     /// `z_ndc`, not 1/w). Returns `None` for a non-positive or non-finite depth,
     /// or when the point ends up behind the new camera.
     pub fn reproject(&self, old_ndc: [f32; 2], depth_m: f32) -> Option<[f32; 2]> {
+        self.reproject_with_depth(old_ndc, depth_m)
+            .map(|(ndc, _)| ndc)
+    }
+
+    /// Reprojects one old-frame pixel and also returns its depth in the **new**
+    /// camera's space.
+    ///
+    /// The second value is what a forward rasterizer needs for its depth test:
+    /// two source pixels can land on the same destination pixel, and the one
+    /// that is nearer *to the new camera* must win — which is not the same order
+    /// as the old depth once the camera moved.
+    pub fn reproject_with_depth(&self, old_ndc: [f32; 2], depth_m: f32) -> Option<([f32; 2], f32)> {
         if !depth_m.is_finite() || depth_m <= 0.0 {
             return None;
         }
@@ -271,7 +292,7 @@ impl DepthWarp {
             return None;
         }
         let ndc = [projected[0] / projected[2], projected[1] / projected[2]];
-        (ndc[0].is_finite() && ndc[1].is_finite()).then_some(ndc)
+        (ndc[0].is_finite() && ndc[1].is_finite()).then_some((ndc, x_new[2]))
     }
 
     /// NDC displacement of the screen centre at `depth_m`.

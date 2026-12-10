@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 mod warp;
+mod warp_cpu;
 
 use std::error::Error;
 use std::fmt;
@@ -24,6 +25,7 @@ pub use lssmj_view::{
     VIEW_API_VERSION,
 };
 pub use warp::{DepthWarp, WarpPlan, WarpSource};
+pub use warp_cpu::{warp_frame, DepthFrame, FrameError, Hole, WarpedFrame};
 
 /// Camera rotation and lens, sampled on its own clock instead of the world tick.
 ///
