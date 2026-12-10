@@ -9,6 +9,7 @@
 //!   TRIT_BENCH_BATCH          append batch size per call (default 1000)
 //!   TRIT_BENCH_PAYLOAD        payload bytes per record (default 128)
 //!   TRIT_BENCH_SEGMENT_MIB    segment size per zone (default 64)
+//!   TRIT_BENCH_REPLAY_THREADS reader threads (default min(zones, cores))
 //!
 //! The default run is 8 zones x 125_000 records = 1_000_000 records. Each zone
 //! has an independent `CommitCoordinator` and writer thread. After all writers
@@ -18,6 +19,7 @@ use std::env;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -132,18 +134,54 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     print_write_summary(&config, write_wall, &write_results, &all_batch_latencies);
 
+    // Replay thread count: one per zone is not free once zones outnumber cores
+    // (see docs/MULTI-ZONE-BENCH.md §4.2), so the default is min(zones, cores).
+    let threads = match env_usize("TRIT_BENCH_REPLAY_THREADS", 0) {
+        0 => config
+            .zones
+            .min(thread::available_parallelism().map_or(1, |n| n.get())),
+        asked => asked.min(config.zones).max(1),
+    };
+    println!(
+        "replay phase: zones={} threads={} (0 = min(zones, cores))",
+        config.zones, threads
+    );
+
     let replay_start = Instant::now();
-    let mut readers = Vec::with_capacity(config.zones);
-    for index in 0..config.zones {
+    let next_zone = Arc::new(Mutex::new(0_usize));
+    let mut readers = Vec::with_capacity(threads);
+    for _ in 0..threads {
         let root = root.clone();
-        let zone = ZoneId::new(1000 + index as u64);
-        readers.push(thread::spawn(move || replay_zone(&root, zone, config)));
+        let next_zone = Arc::clone(&next_zone);
+        readers.push(thread::spawn(
+            move || -> Result<Vec<ReplayResult>, StoreError> {
+                let mut done = Vec::new();
+                loop {
+                    let index = {
+                        let mut cursor = next_zone.lock().expect("replay queue poisoned");
+                        if *cursor >= config.zones {
+                            break;
+                        }
+                        let index = *cursor;
+                        *cursor += 1;
+                        index
+                    };
+                    done.push(replay_zone(
+                        &root,
+                        ZoneId::new(1000 + index as u64),
+                        config,
+                    )?);
+                }
+                Ok(done)
+            },
+        ));
     }
 
     let mut replay_results = Vec::with_capacity(config.zones);
     for reader in readers {
-        replay_results.push(reader.join().expect("zone reader panicked")?);
+        replay_results.extend(reader.join().expect("zone reader panicked")?);
     }
+    replay_results.sort_by_key(|result| result.zone);
     let replay_wall = replay_start.elapsed();
 
     let replay_records: usize = replay_results.iter().map(|result| result.records).sum();
