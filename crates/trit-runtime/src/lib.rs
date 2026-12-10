@@ -56,6 +56,14 @@ pub const DEFAULT_TRACE_RING: usize = 600;
 /// `SampleAfterSubmit`.
 pub const MAX_SAMPLE_SKEW_NS: u64 = 100_000;
 
+/// Ceiling on discrete input held for a frame that runs no step.
+///
+/// Events drain once per frame but can only be applied by a step, so a run of
+/// frames shorter than one step queues them. The cap keeps a stalled clock from
+/// growing the queue without bound; past it the oldest events are dropped and
+/// counted by [`Runtime::dropped_events`].
+pub const MAX_PENDING_EVENTS: usize = 1024;
+
 /// Default ceiling on simulation steps per frame in fixed-step mode.
 ///
 /// Eight covers a 120 Hz step at 15 fps; beyond that the loop drops the backlog
@@ -96,6 +104,12 @@ pub struct FrameOutcome {
     /// Leftover fraction of a step (`0.0..1.0`), the alpha a renderer wants for
     /// interpolating between the last two states. Zero in variable-step mode.
     pub alpha: f32,
+    /// Camera position the snapshot was built from.
+    ///
+    /// In fixed-step mode this sits between the last two step positions, at the
+    /// same `alpha` the instances are interpolated with — see
+    /// [`Runtime::with_position_interpolation`].
+    pub render_camera: WorldPos,
 }
 
 /// Runtime failure: the adapter or the trace rejected the frame.
@@ -156,6 +170,13 @@ pub struct Runtime {
     next_tick: u64,
     last_frame_ns: Option<u64>,
     last_pose: CameraPose,
+    /// Input drained on a frame that ran no step, waiting for the next one.
+    pending_events: Vec<InputEvent>,
+    dropped_events: u64,
+    /// Camera position before the step the world is currently sitting on; the
+    /// other end of the render interpolation.
+    prev_camera: WorldPos,
+    position_interpolation: bool,
 }
 
 impl Runtime {
@@ -186,6 +207,10 @@ impl Runtime {
             next_tick: 0,
             last_frame_ns: None,
             last_pose: CameraPose::DEFAULT,
+            pending_events: Vec::new(),
+            dropped_events: 0,
+            prev_camera: camera,
+            position_interpolation: true,
         }
     }
 
@@ -209,6 +234,23 @@ impl Runtime {
     /// correct alpha for a fixed step.
     pub fn with_interpolation(mut self, alpha: f32) -> Self {
         self.interpolation_alpha = alpha;
+        self
+    }
+
+    /// Build the snapshot from the interpolated camera position. On by default.
+    ///
+    /// The camera *position* moves with the tick, so above the step rate a raw
+    /// camera jumps a whole step between frames while the instances around it are
+    /// interpolated — the world lurches because the origin moves discretely.
+    /// Lifting the camera onto the same alpha the instances use puts both on one
+    /// timeline and costs nothing extra: no extra state, no extra latency beyond
+    /// the one step the instances already pay.
+    ///
+    /// Camera *rotation* is not interpolated, by design: it comes from the raw
+    /// pointer stream and is latched late (`docs/LATENCY.md` §5.4, §5.16). Turning
+    /// this off reproduces the pre-M1.39 stepped camera, for measurement only.
+    pub fn with_position_interpolation(mut self, enabled: bool) -> Self {
+        self.position_interpolation = enabled;
         self
     }
 
@@ -312,18 +354,33 @@ impl Runtime {
         // Discrete input is drained once per frame and handed to the first step:
         // it is part of the tick, so its cost belongs to `sim`, and a key press
         // must not be replayed by every step of a multi-step frame.
-        let events = self.adapter.drain_input(backend);
+        // Input can only be *applied* by a step, and above the step rate many
+        // frames run none. Queue instead of dropping: a key press pulled off the
+        // backend on a 0-step frame would otherwise vanish.
+        let drained = self.adapter.drain_input(backend);
+        if !drained.is_empty() {
+            self.pending_events.extend(drained);
+            if self.pending_events.len() > MAX_PENDING_EVENTS {
+                let excess = self.pending_events.len() - MAX_PENDING_EVENTS;
+                self.pending_events.drain(..excess);
+                self.dropped_events = self.dropped_events.saturating_add(excess as u64);
+            }
+        }
         let mut steps = 0u32;
+        // Position before the last step this frame runs: the previous end of the
+        // render interpolation. Frames that run no step keep the old one.
+        let mut prev_camera = self.prev_camera;
         match self.step_ns {
             None => {
                 let tick = self.next_tick;
                 self.next_tick += 1;
+                prev_camera = self.camera;
                 simulate(
                     &mut self.camera,
                     Step {
                         tick: Tick(tick),
                         dt_ns,
-                        events: &events,
+                        events: &self.pending_events,
                     },
                 );
                 steps = 1;
@@ -334,12 +391,17 @@ impl Runtime {
                     self.accumulator_ns -= step_ns;
                     let tick = self.next_tick;
                     self.next_tick += 1;
+                    prev_camera = self.camera;
                     simulate(
                         &mut self.camera,
                         Step {
                             tick: Tick(tick),
                             dt_ns: step_ns,
-                            events: if steps == 0 { &events } else { &[] },
+                            events: if steps == 0 {
+                                &self.pending_events
+                            } else {
+                                &[]
+                            },
                         },
                     );
                     steps += 1;
@@ -353,6 +415,10 @@ impl Runtime {
             }
         }
         let alpha = self.alpha();
+        if steps > 0 {
+            self.prev_camera = prev_camera;
+            self.pending_events.clear();
+        }
         // In fixed-step mode the accumulator fraction is the interpolation alpha;
         // anything else would render a state the world never had.
         let interpolation = if self.step_ns.is_some() {
@@ -361,9 +427,10 @@ impl Runtime {
             self.interpolation_alpha
         };
         let snapshot_tick = Tick(self.next_tick.saturating_sub(1));
+        let render_camera = self.render_camera(alpha);
         let snapshot =
             self.adapter
-                .build_snapshot(snapshot_tick, self.camera, self.last_pose, instances)?;
+                .build_snapshot(snapshot_tick, render_camera, self.last_pose, instances)?;
         self.clock.mark(Marker::SimEnd);
 
         // Late latch: the freshest sample is read after the tick and only then
@@ -404,6 +471,7 @@ impl Runtime {
             trace,
             steps,
             alpha,
+            render_camera,
         })
     }
 
@@ -441,6 +509,19 @@ impl Runtime {
         self.policy
     }
 
+    /// Camera position the snapshot is built from: the last step position moved
+    /// toward the current one by `alpha`.
+    ///
+    /// Frames without a step, a disabled interpolation, variable-step mode, or a
+    /// frame change between the two positions all fall back to the current
+    /// camera — interpolation across a rebase would be meaningless.
+    fn render_camera(&self, alpha: f32) -> WorldPos {
+        if !self.position_interpolation || self.step_ns.is_none() {
+            return self.camera;
+        }
+        lerp_world_pos(self.prev_camera, self.camera, alpha)
+    }
+
     /// Fraction of a step left in the accumulator: the alpha to interpolate
     /// between the last two simulation states. Zero in variable-step mode.
     pub fn alpha(&self) -> f32 {
@@ -459,6 +540,16 @@ impl Runtime {
     /// Steps thrown away by the spiral guard since construction.
     pub fn dropped_steps(&self) -> u64 {
         self.dropped_steps
+    }
+
+    /// Discrete input dropped by the [`MAX_PENDING_EVENTS`] cap.
+    pub fn dropped_events(&self) -> u64 {
+        self.dropped_events
+    }
+
+    /// Input waiting for the next step, drained but not applied yet.
+    pub fn pending_events(&self) -> usize {
+        self.pending_events.len()
     }
 
     /// Steps run so far (equals frames in variable-step mode).
@@ -492,6 +583,34 @@ pub fn coalesce_pointer(pending: Option<PointerSample>, report: PointerSample) -
     }
 }
 
+/// Moves `prev` toward `now` by `alpha`, in millimetre steps.
+///
+/// Same arithmetic the instances get from `lssmj_view::interpolate`, so camera
+/// and world land on one timeline instead of the camera stepping under a
+/// smoothly interpolated world. Frames that differ (an origin rebase between the
+/// two steps) cannot be mixed, so the newer position wins.
+fn lerp_world_pos(prev: WorldPos, now: WorldPos, alpha: f32) -> WorldPos {
+    if prev.frame != now.frame || !alpha.is_finite() || alpha >= 1.0 {
+        return now;
+    }
+    if alpha <= 0.0 {
+        return prev;
+    }
+    let mix = |a: i64, b: i64| -> i64 {
+        let delta = b as i128 - a as i128;
+        let moved = (delta as f64 * alpha as f64).round() as i128;
+        (a as i128 + moved).clamp(i64::MIN as i128, i64::MAX as i128) as i64
+    };
+    WorldPos::new(
+        now.frame,
+        Vec3Mm::new(
+            mix(prev.local_mm.x, now.local_mm.x),
+            mix(prev.local_mm.y, now.local_mm.y),
+            mix(prev.local_mm.z, now.local_mm.z),
+        ),
+    )
+}
+
 fn paste_pose(frame: &mut SceneFrame, pose: CameraPose) -> Result<(), RuntimeError> {
     ViewAdapter::latch_camera_rotation(frame, pose)?;
     Ok(())
@@ -509,7 +628,7 @@ impl Runtime {
 mod tests {
     use super::*;
     use trit_latency::{Stage, TraceError};
-    use trit_view_adapter::{HashBackend, InputKind, PointerSample};
+    use trit_view_adapter::{HashBackend, InputKind, PointerSample, SceneFrame, ViewError};
 
     fn graph() -> FrameGraph {
         let mut frames = FrameGraph::new();
@@ -894,5 +1013,209 @@ mod tests {
             .expect("frame");
         assert!((fresh.drive().yaw_target_deg() - 0.22).abs() < 1e-4);
         assert!((outcome.pose.yaw_deg - 0.11).abs() < 1e-4);
+    }
+
+    /// Backend that keeps the last submitted frame, for tests that need to see
+    /// what the renderer would have received.
+    #[derive(Debug, Default)]
+    struct Recording {
+        last: Option<SceneFrame>,
+    }
+
+    impl ViewBackend for Recording {
+        fn submit(&mut self, frame: &SceneFrame) -> Result<FrameOutput, ViewError> {
+            self.last = Some(frame.clone());
+            Ok(FrameOutput {
+                frame_id: frame.frame_id,
+                width: 1,
+                height: 1,
+                pixels_hash: 0,
+                hits: Vec::new(),
+            })
+        }
+    }
+
+    fn spec_at(position: WorldPos) -> InstanceSpec {
+        InstanceSpec {
+            id: 7,
+            asset: 9,
+            position,
+            prev_position: None,
+            flags: 0,
+        }
+    }
+
+    /// Runs `frames` frames of `dt_ns` against a `step_ns` world where every step
+    /// walks the camera `walk_mm` along x, and returns the last outcome.
+    fn walk(
+        step_ns: u64,
+        dt_ns: u64,
+        frames: usize,
+        walk_mm: i64,
+        tween: bool,
+    ) -> (FrameOutcome, Option<SceneFrame>) {
+        let graph = graph();
+        let camera = camera_pos(&graph); // Terra.Landing, x = 10_000 mm
+                                         // Static instance standing where the camera starts: its camera-relative
+                                         // transform is then exactly minus the camera offset.
+        let instance = spec_at(camera);
+        let mut runtime = Runtime::new(graph, camera, 0.022, 89.0)
+            .with_fixed_step_ns(step_ns)
+            .with_position_interpolation(tween);
+        let mut backend = Recording::default();
+        let mut outcome = None;
+        for _ in 0..frames {
+            outcome = Some(
+                runtime
+                    .run_frame_with_dt(
+                        &mut backend,
+                        std::slice::from_ref(&instance),
+                        [0.0, 0.0, 0.0, 1.0],
+                        dt_ns,
+                        |camera, _| camera.local_mm.x += walk_mm,
+                    )
+                    .expect("frame"),
+            );
+        }
+        (outcome.expect("at least one frame"), backend.last)
+    }
+
+    #[test]
+    fn camera_position_follows_the_render_alpha() {
+        // 50 ms frames against a 100 ms step: frame 1 runs no step (alpha 0.5),
+        // frame 2 runs one (alpha 0.0), frame 3 sits at alpha 0.5 between the two
+        // step positions.
+        let (outcome, frame) = walk(100_000_000, 50_000_000, 3, 12_000, true);
+        assert!((outcome.alpha - 0.5).abs() < 1e-6);
+        assert_eq!(outcome.steps, 0);
+        assert_eq!(outcome.render_camera.local_mm.x, 16_000);
+        // The instance did not move: what the renderer sees is exactly the
+        // interpolated camera offset, so the world does not slide under it.
+        let frame = frame.expect("frame");
+        let relative = frame.snapshot.instances[0].transform_m[0];
+        assert!((relative + 6.0).abs() < 1e-6, "relative {relative}");
+    }
+
+    #[test]
+    fn stepped_camera_is_the_reference_without_interpolation() {
+        let (outcome, frame) = walk(100_000_000, 50_000_000, 3, 12_000, false);
+        assert_eq!(outcome.render_camera.local_mm.x, 22_000);
+        let relative = frame.expect("frame").snapshot.instances[0].transform_m[0];
+        assert!((relative + 12.0).abs() < 1e-6, "relative {relative}");
+    }
+
+    #[test]
+    fn multi_step_frame_interpolates_from_the_step_before_the_last() {
+        // 100 ms frame, 50 ms step: two steps, alpha 0. The other end of the
+        // interpolation is the position after the first step, not the frame start.
+        let (outcome, _) = walk(50_000_000, 100_000_000, 1, 1_000, true);
+        assert_eq!(outcome.steps, 2);
+        assert!(outcome.alpha < 1e-6);
+        assert_eq!(outcome.render_camera.local_mm.x, 11_000);
+    }
+
+    #[test]
+    fn a_frame_without_a_step_keeps_moving_toward_the_last_step() {
+        let graph = graph();
+        let camera = camera_pos(&graph);
+        let mut runtime = Runtime::new(graph, camera, 0.022, 89.0).with_fixed_step_ns(50_000_000);
+        let mut backend = Recording::default();
+        let mut run = |dt_ns: u64| {
+            runtime
+                .run_frame_with_dt(
+                    &mut backend,
+                    &[],
+                    [0.0, 0.0, 0.0, 1.0],
+                    dt_ns,
+                    |camera, _| camera.local_mm.x += 1_000,
+                )
+                .expect("frame")
+        };
+        let first = run(50_000_000);
+        assert_eq!(first.steps, 1);
+        assert_eq!(first.render_camera.local_mm.x, 10_000);
+        let second = run(20_000_000);
+        assert_eq!(second.steps, 0);
+        assert!((second.alpha - 0.4).abs() < 1e-6);
+        assert_eq!(second.render_camera.local_mm.x, 10_400);
+    }
+
+    #[test]
+    fn events_wait_for_a_step_instead_of_dropping() {
+        let frames = graph();
+        let camera = camera_pos(&frames);
+        // 50 ms frames against a 100 ms step: the first frame runs no step.
+        let mut runtime = Runtime::new(frames, camera, 0.022, 89.0).with_fixed_step_ns(100_000_000);
+        let mut backend = HashBackend::with_inputs(vec![key_event(0, "Space")]);
+        let mut applied: Vec<String> = Vec::new();
+        let first = runtime
+            .run_frame_with_dt(&mut backend, &[], [0.0; 4], 50_000_000, |_, step| {
+                applied.extend(step.events.iter().filter_map(|event| event.text.clone()));
+            })
+            .expect("frame");
+        assert_eq!(first.steps, 0);
+        assert!(applied.is_empty(), "no step ran, nothing could be applied");
+        assert_eq!(runtime.pending_events(), 1, "the press is queued, not lost");
+        assert_eq!(runtime.dropped_events(), 0);
+
+        let second = runtime
+            .run_frame_with_dt(&mut backend, &[], [0.0; 4], 50_000_000, |_, step| {
+                applied.extend(step.events.iter().filter_map(|event| event.text.clone()));
+            })
+            .expect("frame");
+        assert_eq!(second.steps, 1);
+        assert_eq!(applied, vec!["Space".to_string()]);
+        assert_eq!(
+            runtime.pending_events(),
+            0,
+            "handed over once, then cleared"
+        );
+
+        // Later steps of the same frame, and later frames, must not see it again.
+        runtime
+            .run_frame_with_dt(&mut backend, &[], [0.0; 4], 50_000_000, |_, step| {
+                applied.extend(step.events.iter().filter_map(|event| event.text.clone()));
+            })
+            .expect("frame");
+        assert_eq!(applied.len(), 1);
+    }
+
+    #[test]
+    fn queued_events_are_capped_and_counted() {
+        let frames = graph();
+        let camera = camera_pos(&frames);
+        let mut runtime = Runtime::new(frames, camera, 0.022, 89.0).with_fixed_step_ns(100_000_000);
+        let input: Vec<trit_view_adapter::InputEvent> = (0..MAX_PENDING_EVENTS + 10)
+            .map(|_| key_event(0, "W"))
+            .collect();
+        let mut backend = HashBackend::with_inputs(input);
+        let outcome = runtime
+            .run_frame_with_dt(&mut backend, &[], [0.0; 4], 50_000_000, |_, _| {})
+            .expect("frame");
+        assert_eq!(outcome.steps, 0);
+        assert_eq!(runtime.pending_events(), MAX_PENDING_EVENTS);
+        assert_eq!(runtime.dropped_events(), 10);
+    }
+
+    #[test]
+    fn lerp_world_pos_respects_frames_and_alpha() {
+        let graph = graph();
+        let landing = graph
+            .iter()
+            .find(|frame| frame.name() == "Terra.Landing")
+            .expect("landing")
+            .id();
+        let start = WorldPos::new(landing, Vec3Mm::new(0, 0, 0));
+        let end = WorldPos::new(landing, Vec3Mm::new(1_000, -1_000, 3));
+        assert_eq!(lerp_world_pos(start, end, 0.0).local_mm, start.local_mm);
+        assert_eq!(lerp_world_pos(start, end, 1.0).local_mm, end.local_mm);
+        assert_eq!(
+            lerp_world_pos(start, end, 0.5).local_mm,
+            Vec3Mm::new(500, -500, 2)
+        );
+        // Rebasing the origin between the two steps makes them incomparable.
+        let rebased = WorldPos::new(FrameId::new(99), end.local_mm);
+        assert_eq!(lerp_world_pos(start, rebased, 0.5), rebased);
+        assert_eq!(lerp_world_pos(start, end, f32::NAN), end);
     }
 }

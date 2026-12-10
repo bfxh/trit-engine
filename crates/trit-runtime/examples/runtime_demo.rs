@@ -3,6 +3,7 @@
 //! ```text
 //! cargo run -p trit-runtime --example runtime_demo
 //! TRIT_RUNTIME_SMOOTH=0.5 TRIT_RUNTIME_HZ=60 cargo run -p trit-runtime --example runtime_demo
+//! TRIT_RUNTIME_HZ=120 TRIT_RUNTIME_STEP_HZ=60 TRIT_RUNTIME_TWEEN=0 cargo run -p trit-runtime --example runtime_demo
 //! ```
 //!
 //! Not a model: the loop is paced for real (busy-wait to the frame deadline), the
@@ -13,7 +14,10 @@
 //! - the loop's own cost outside the tick;
 //! - frame-rate independence: the same two seconds of wall time at 120 Hz and at
 //!   60 Hz must move the camera and the aim the same distance, because the world
-//!   runs on a fixed 120 Hz step rather than once per frame.
+//!   runs on a fixed 120 Hz step rather than once per frame;
+//! - camera position interpolation: with more frames than steps the raw camera
+//!   jumps a whole step every other frame while the shown camera moves every
+//!   frame. `TRIT_RUNTIME_TWEEN=0` turns the interpolation off to see the jump.
 
 use std::time::{Duration, Instant};
 
@@ -32,6 +36,9 @@ const VELOCITY_PX_PER_MS: f32 = 0.25;
 const DEVICE_NS: u64 = 1_000_000;
 /// How far the fake player moves per simulation step.
 const STEP_MM: i64 = 3;
+/// The loop's own spiral guard; mirrored here so the device model knows which
+/// frames will run a tick.
+const MAX_STEPS: u64 = 8;
 
 /// Pointer channel on top of the hashing backend: submission stays the same, the
 /// device just reports a new sample every frame.
@@ -172,6 +179,8 @@ fn main() {
     let step_hz = env_u64("TRIT_RUNTIME_STEP_HZ", 120);
     let compare = env_u64("TRIT_RUNTIME_COMPARE", 1) != 0;
     let compare_rates = env_u64("TRIT_RUNTIME_COMPARE_RATES", 1) != 0;
+    let tween = env_u64("TRIT_RUNTIME_TWEEN", 1) != 0;
+    let compare_tween = env_u64("TRIT_RUNTIME_COMPARE_TWEEN", 1) != 0;
     let smoothing = std::env::var("TRIT_RUNTIME_SMOOTH")
         .ok()
         .and_then(|value| value.parse::<f32>().ok());
@@ -188,6 +197,7 @@ fn main() {
         hz,
         step_hz,
         None,
+        tween,
     );
     if compare {
         run(
@@ -198,6 +208,7 @@ fn main() {
             hz,
             step_hz,
             None,
+            tween,
         );
     }
     if let Some(alpha) = smoothing {
@@ -209,6 +220,7 @@ fn main() {
             hz,
             step_hz,
             Some(alpha),
+            tween,
         );
     }
     if compare_rates {
@@ -224,17 +236,83 @@ fn main() {
             slow_hz,
             step_hz,
             None,
+            tween,
         );
         println!(
             "  {hz} Hz: {} mm, {:.2} deg, {} steps | {slow_hz} Hz: {} mm, {:.2} deg, {} steps",
             late.distance_mm, late.yaw_deg, late.steps, slow.distance_mm, slow.yaw_deg, slow.steps
         );
         println!(
-            "  diff: {} mm, {:.3} deg\n",
+            "  diff: {} mm, {:.3} deg",
             slow.distance_mm - late.distance_mm,
             slow.yaw_deg - late.yaw_deg
         );
     }
+    if compare_tween {
+        println!("camera position interpolation: 120 Hz frames on a 60 Hz step, 120 frames");
+        for tweened in [true, false] {
+            let (stepped, shown_min, shown_max, walked) = tween_compare(tweened);
+            println!(
+                "  tween {:3}: shown moves {shown_min}..{shown_max} mm/frame (stutter {}), stepped jumps {stepped}, camera walked {walked} mm",
+                if tweened { "on" } else { "off" },
+                shown_max - shown_min
+            );
+        }
+        println!();
+    }
+}
+
+/// Per-frame camera movement with the position interpolation on and off.
+///
+/// A camera walking at constant speed should move the same distance every frame.
+/// Stepped per 60 Hz step on a 120 Hz loop, it moves 50 mm every other frame and
+/// nothing in between — and because instances are camera-relative, a *static*
+/// object inherits exactly that stutter. The tween flattens it; the walked
+/// distance must not change. No pacing and no pointer: only the path matters.
+fn tween_compare(tween: bool) -> (i64, i64, i64, i64) {
+    let frame_ns = 1_000_000_000 / 120;
+    let step_ns = 1_000_000_000 / 60;
+    let start_mm = 10_000;
+    let base = graph();
+    let landing = landing(&base);
+    let visible = instances(&base);
+    let mut runtime = Runtime::new(
+        base,
+        WorldPos::new(landing, Vec3Mm::new(start_mm, 0, 0)),
+        SENSITIVITY_DEG_PER_PX,
+        89.0,
+    )
+    .with_fixed_step_ns(step_ns)
+    .with_position_interpolation(tween);
+    let mut backend = MouseBackend::new();
+    let (mut stepped_prev, mut shown_prev) = (start_mm, start_mm);
+    let (mut stepped_jump, mut shown_min, mut shown_max) = (0i64, i64::MAX, 0i64);
+    // Steady state only: the first two frames run before the first step lands.
+    for frame in 0..120u32 {
+        let outcome = runtime
+            .run_frame_with_dt(
+                &mut backend,
+                &visible,
+                [0.0, 0.0, 0.0, 1.0],
+                frame_ns,
+                |camera, step| {
+                    let metres = (STEP_MM as f64 * step.dt_ns as f64 / 1e6).round() as i64;
+                    camera.local_mm = Vec3Mm::new(camera.local_mm.x + metres.max(1), 0, 0);
+                },
+            )
+            .expect("frame");
+        let stepped = runtime.camera().local_mm.x;
+        let shown = outcome.render_camera.local_mm.x;
+        stepped_jump = stepped_jump.max((stepped - stepped_prev).abs());
+        if frame >= 2 {
+            let moved = (shown - shown_prev).abs();
+            shown_min = shown_min.min(moved);
+            shown_max = shown_max.max(moved);
+        }
+        stepped_prev = stepped;
+        shown_prev = shown;
+    }
+    (stepped_jump, shown_min, shown_max, stepped_prev - start_mm)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -246,6 +324,7 @@ fn run(
     hz: u64,
     step_hz: u64,
     smooth: Option<f32>,
+    tween: bool,
 ) -> Summary {
     let frame_ns = 1_000_000_000 / hz;
     let base = graph();
@@ -258,7 +337,8 @@ fn run(
         SENSITIVITY_DEG_PER_PX,
         89.0,
     )
-    .with_fixed_step_ns(1_000_000_000 / step_hz);
+    .with_fixed_step_ns(1_000_000_000 / step_hz)
+    .with_position_interpolation(tween);
     if let Some(alpha) = smooth {
         runtime = runtime.with_smoothing(alpha);
     }
@@ -273,6 +353,15 @@ fn run(
     let mut steps_run = 0u64;
     let mut pushed = 0u64;
     let mut applied = 0u64;
+    // Mirrors the loop's accumulator: the synthetic device only claims reports
+    // inside a tick that will actually run. A 0-step frame has no tick to report
+    // into, and stamping the future there would be a desync by construction.
+    let step_len_ns = 1_000_000_000 / step_hz;
+    let mut predicted_acc_ns = 0u64;
+    let mut stepped_prev_x = start_mm;
+    let mut shown_prev_x = start_mm;
+    let mut stepped_jump = 0i64;
+    let mut shown_jump = 0i64;
     for frame in 0..frames {
         let deadline = start + Duration::from_nanos(frame * frame_ns);
         while Instant::now() < deadline {
@@ -284,6 +373,18 @@ fn run(
             backend.key(frame, "Space");
             pushed += 1;
         }
+        predicted_acc_ns = predicted_acc_ns.saturating_add(frame_ns);
+        let mut predicted_steps = 0u64;
+        while predicted_acc_ns >= step_len_ns && predicted_steps < MAX_STEPS {
+            predicted_acc_ns -= step_len_ns;
+            predicted_steps += 1;
+        }
+        predicted_acc_ns %= step_len_ns;
+        let ahead_ns = if predicted_steps > 0 {
+            sim_step_ns / 2
+        } else {
+            0
+        };
         let step_px = per_frame_px / reports as f32;
         let mut late_frame = false;
         for i in 0..reports {
@@ -291,7 +392,7 @@ fn run(
                 // The device keeps reporting into the tick; the last report lands
                 // inside it, and the loop reads it after the tick: a late latch.
                 SampleWhen::AfterTick => {
-                    (now + sim_step_ns / 2).saturating_sub((reports - 1 - i) * (frame_ns / reports))
+                    (now + ahead_ns).saturating_sub((reports - 1 - i) * (frame_ns / reports))
                 }
                 // Reports stop before the tick: the freshest one is half a device
                 // period old when the tick starts.
@@ -325,6 +426,12 @@ fn run(
             )
             .expect("frame");
         steps_run += u64::from(outcome.steps);
+        let stepped_x = runtime.camera().local_mm.x;
+        let shown_x = outcome.render_camera.local_mm.x;
+        stepped_jump = stepped_jump.max((stepped_x - stepped_prev_x).abs());
+        shown_jump = shown_jump.max((shown_x - shown_prev_x).abs());
+        stepped_prev_x = stepped_x;
+        shown_prev_x = shown_x;
     }
     let wall = start.elapsed();
     let report = runtime.report();
@@ -365,6 +472,10 @@ fn run(
         runtime.alpha(),
         sim_p50,
         own_ms
+    );
+    println!(
+        "camera x: largest jump per frame {stepped_jump} mm stepped, {shown_jump} mm shown (tween {})",
+        if tween { "on" } else { "off" }
     );
     let drive = runtime.drive();
     let lag_ms =
