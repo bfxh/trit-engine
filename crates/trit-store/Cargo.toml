@@ -11,11 +11,13 @@ description = "M1.14 hot-path storage: segmented journal, commit coordinator, on
 default = []
 sqlite = ["dep:rusqlite"]
 duckdb = ["dep:duckdb", "duckdb/bundled"]
+postgres = ["dep:postgres"]
 
 [dependencies]
 trit-kernel.workspace = true
 rusqlite = { version = "0.37", features = ["bundled"], optional = true }
 duckdb = { version = "1.20001", default-features = false, optional = true }
+postgres = { version = "0.19", optional = true }
 
 [[example]]
 name = "journal_bench"

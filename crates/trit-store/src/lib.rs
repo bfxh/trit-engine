@@ -37,6 +37,8 @@ mod zone_gc;
 pub use cas::{CasSnapshotStore, GcPlan, GcReport};
 #[cfg(feature = "duckdb")]
 pub use cold::DuckdbColdCatalog;
+#[cfg(feature = "postgres")]
+pub use cold::PostgresColdCatalog;
 #[cfg(feature = "sqlite")]
 pub use cold::SqliteColdCatalog;
 pub use cold::{ColdBatch, ColdCatalog, ColdError, ColdJournalGc, ColdSnapshot};
