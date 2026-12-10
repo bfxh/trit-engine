@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+mod predict;
 mod warp;
 mod warp_cpu;
 
@@ -24,6 +25,7 @@ pub use lssmj_view::{
     InstanceView, PointerSample, SceneFrame, UiItem, ViewBackend, ViewError, ViewSnapshot,
     VIEW_API_VERSION,
 };
+pub use predict::{PosePredictor, PoseSample, PredictionPolicy};
 pub use warp::{DepthWarp, WarpPlan, WarpSource};
 pub use warp_cpu::{warp_frame, DepthFrame, FrameError, Hole, WarpedFrame};
 

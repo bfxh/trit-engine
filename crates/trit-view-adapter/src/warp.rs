@@ -337,7 +337,7 @@ impl DepthWarp {
 }
 
 /// Shortest signed difference `to - from` in degrees, in `(-180, 180]`.
-fn shortest_delta_deg(from: f32, to: f32) -> f32 {
+pub(crate) fn shortest_delta_deg(from: f32, to: f32) -> f32 {
     let delta = (to - from + 180.0).rem_euclid(360.0) - 180.0;
     if delta == -180.0 {
         180.0
