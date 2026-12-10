@@ -14,7 +14,10 @@
 //! the gesture was defined on. Lower rates are the same hand motion reported in
 //! coarser steps, not a quieter hand.
 
-use trit_view_adapter::{evaluate_feel, input_age_ms, tracking_lag_ms, Filter, Trace};
+use trit_view_adapter::{
+    evaluate_feel, input_age_ms, tracking_lag_continuous_ms, tracking_lag_ms, CameraDrive, Filter,
+    PointerSample, Trace, DEFAULT_SENSITIVITY_DEG_PER_PX,
+};
 
 fn main() {
     let rates: Vec<u32> = std::env::var("TRIT_INPUT_HZ")
@@ -80,6 +83,41 @@ fn sweep(sample_hz: u32) {
     println!(
         "    a first-order filter pays (1 - alpha) / alpha frames, which settle time cannot see."
     );
+
+    // The model above prices a filter that steps once per frame; the runtime steps
+    // by dt, which is a different (slower) filter at the same alpha.
+    println!("\n-- same ramp through the runtime path (CameraDrive::with_smoothing) --");
+    println!(
+        "{:<18} {:>10} {:>12} {:>10}",
+        "filter", "per-frame", "continuous", "runtime"
+    );
+    for filter in [
+        Filter::Raw,
+        Filter::Ema { alpha: 0.7 },
+        Filter::Ema { alpha: 0.5 },
+        Filter::Ema { alpha: 0.3 },
+        Filter::Ema { alpha: 0.15 },
+    ] {
+        let mut drive = CameraDrive::new(DEFAULT_SENSITIVITY_DEG_PER_PX, 89.0);
+        drive = match filter {
+            Filter::Raw => drive,
+            Filter::Ema { alpha } => drive.with_smoothing(alpha),
+        };
+        for step in 1..=500 {
+            drive.apply(PointerSample::new(step * 1_000_000, 1.0, 0.0));
+        }
+        let runtime_ms =
+            (drive.yaw_target_deg() - drive.yaw_deg()) / DEFAULT_SENSITIVITY_DEG_PER_PX;
+        println!(
+            "{:<18} {:>7.1} ms {:>9.1} ms {:>7.1} ms",
+            filter.name(),
+            tracking_lag_ms(filter),
+            tracking_lag_continuous_ms(filter),
+            runtime_ms
+        );
+    }
+    println!("    runtime = CameraDrive fed 1 px/ms samples at 1 kHz, measured the same way;");
+    println!("    it matches the continuous column, not the per-frame one - budget that number.");
 
     println!("\nsettle = ms from hand-stop until the pose stays within 0.5 deg of the target");
     println!("cut    = share of the raw tremor removed over the last 500 ms");

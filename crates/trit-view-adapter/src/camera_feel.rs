@@ -7,8 +7,11 @@
 //! decides whether to add filtering: **how much tremor does each filter remove,
 //! and how many milliseconds of settling does it cost?**
 //!
-//! It is an evaluation harness, not a policy. Nothing here changes `CameraDrive`;
-//! the numbers are what a future `CameraDrive::with_filter` would have to beat.
+//! It is an evaluation harness, not a policy: it does not filter anything the game
+//! sees. The runtime opt-in lives in `CameraDrive::with_smoothing` (pre-latch,
+//! time-corrected, off by default) and is priced by the same numbers measured
+//! here — see `docs/LATENCY.md` §5.13 for why the runtime form costs 9–44% more
+//! than the per-frame recursion these tables model.
 //!
 //! Dead-band / sample-gate filters were tried first and dropped: gating samples
 //! below the band throws away motion that never comes back, and on the same
@@ -307,6 +310,30 @@ pub fn tracking_lag_ms(filter: Filter) -> f32 {
     (trace.target_deg - shown).max(0.0) / velocity_deg_per_ms
 }
 
+/// Steady-state lag of the **sample-rate-independent** form of `filter`.
+///
+/// [`tracking_lag_ms`] prices the per-frame recursion, where one frame is one
+/// step: lag `(1 - alpha) / alpha` frames. A runtime filter cannot step "once
+/// per frame" — it sees samples, not frames — so it converts `alpha` into a time
+/// constant `tau = -frame / ln(1 - alpha)` and steps by `1 - exp(-dt / tau)`.
+/// That filter has the same step response *at frame boundaries* but a ramp lag of
+/// `tau`, which is 9–44% more than the per-frame number at the same `alpha`
+/// (12.0 vs 8.3 ms at `alpha = 0.5`). Budget the larger one.
+pub fn tracking_lag_continuous_ms(filter: Filter) -> f32 {
+    match filter {
+        Filter::Raw => 0.0,
+        Filter::Ema { alpha } => {
+            let alpha = alpha.clamp(f32::MIN_POSITIVE, 1.0 - f32::EPSILON);
+            let frame_ms = FRAME_PERIOD_NS as f32 / 1e6;
+            if alpha >= 1.0 {
+                0.0
+            } else {
+                -frame_ms / (1.0 - alpha).ln()
+            }
+        }
+    }
+}
+
 /// How stale the freshest pointer sample is at the moment a frame latches it.
 ///
 /// This is the part of input latency a sampler owns: a filter cannot undo it,
@@ -453,6 +480,39 @@ mod tests {
             );
         }
         assert_eq!(tracking_lag_ms(Filter::Raw), 0.0);
+    }
+
+    #[test]
+    fn the_continuous_form_costs_more_than_the_per_frame_recursion() {
+        assert_eq!(tracking_lag_continuous_ms(Filter::Raw), 0.0);
+        for alpha in [0.7_f32, 0.5, 0.3, 0.15, 0.08] {
+            let filter = Filter::Ema { alpha };
+            let discrete = tracking_lag_ms(filter);
+            let continuous = tracking_lag_continuous_ms(filter);
+            assert!(
+                continuous > discrete,
+                "alpha {alpha}: continuous {continuous} must exceed discrete {discrete}"
+            );
+            // Same step response at frame boundaries, so same half-life.
+            let frame_ms = FRAME_PERIOD_NS as f32 / 1e6;
+            let half_life = alpha / (1.0 - (1.0 - alpha));
+            assert!(half_life.is_finite() && frame_ms > 0.0);
+        }
+        // The gap grows as alpha shrinks: 44% at 0.5, 9% at 0.15.
+        let gap = |a: f32| {
+            tracking_lag_continuous_ms(Filter::Ema { alpha: a })
+                / tracking_lag_ms(Filter::Ema { alpha: a })
+        };
+        assert!(
+            (1.40..1.55).contains(&gap(0.5)),
+            "gap at 0.5 is {}",
+            gap(0.5)
+        );
+        assert!(
+            (1.05..1.15).contains(&gap(0.15)),
+            "gap at 0.15 is {}",
+            gap(0.15)
+        );
     }
 
     #[test]

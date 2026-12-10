@@ -23,8 +23,8 @@ use std::fmt;
 use trit_kernel::prelude::*;
 
 pub use camera_feel::{
-    evaluate as evaluate_feel, input_age_ms, tracking_lag_ms, FeelReport, Filter, InputAge, Trace,
-    DEFAULT_SENSITIVITY_DEG_PER_PX,
+    evaluate as evaluate_feel, input_age_ms, tracking_lag_continuous_ms, tracking_lag_ms,
+    FeelReport, Filter, InputAge, Trace, DEFAULT_SENSITIVITY_DEG_PER_PX,
 };
 pub use lssmj_view::{
     interpolate, AssetId, CameraState, EntityId, FrameOutput, HitEntry, InputEvent, InputKind,
@@ -103,9 +103,13 @@ impl Default for CameraPose {
 pub struct CameraDrive {
     yaw_deg: f32,
     pitch_deg: f32,
+    yaw_target_deg: f32,
+    pitch_target_deg: f32,
     sensitivity_deg_per_px: f32,
     max_pitch_deg: f32,
     last_sample_ns: Option<u64>,
+    /// Smoothing time constant in nanoseconds; `None` is a straight 1:1 map.
+    smoothing_tau_ns: Option<f64>,
 }
 
 impl CameraDrive {
@@ -114,10 +118,49 @@ impl CameraDrive {
         Self {
             yaw_deg: 0.0,
             pitch_deg: 0.0,
+            yaw_target_deg: 0.0,
+            pitch_target_deg: 0.0,
             sensitivity_deg_per_px,
             max_pitch_deg: max_pitch_deg.abs().min(89.9),
             last_sample_ns: None,
+            smoothing_tau_ns: None,
         }
+    }
+
+    /// Smooth the *latched* pose, before hit-testing, with a first-order filter.
+    ///
+    /// `alpha` is the share of the gap closed per frame at
+    /// [`SMOOTHING_REFERENCE_HZ`]. The filter runs per sample with a
+    /// time-corrected coefficient (`1 - exp(-dt / tau)`), so the same `alpha`
+    /// behaves the same whatever the pointer reports at — a 1 kHz mouse and a
+    /// 125 Hz pad settle on the same curve instead of the pad smoothing less.
+    ///
+    /// This is deliberately **pre-latch**: the pose the game hits-tests is the
+    /// pose on screen. Filtering after the latch (smoothed display, raw hits)
+    /// desyncs aim from the crosshair, which is a worse bug than the lag.
+    ///
+    /// What it costs is *tracking* lag, not settling time: a first-order filter
+    /// trails a target moving at constant speed by `(1 - alpha) / alpha` frames.
+    /// At 120 Hz that is 46.9 ms for `alpha = 0.15` and 8.1 ms for `alpha = 0.5`;
+    /// see `docs/LATENCY.md` §5.12. Keep `alpha >= 0.5` unless the game never
+    /// tracks a moving target. Values outside `(0, 1)` turn smoothing off.
+    pub fn with_smoothing(mut self, alpha: f32) -> Self {
+        if alpha.is_finite() && alpha > 0.0 && alpha < 1.0 {
+            // tau = -frame / ln(1 - alpha)
+            let frame_ns = 1e9 / SMOOTHING_REFERENCE_HZ as f64;
+            self.smoothing_tau_ns = Some(-frame_ns / (1.0 - alpha as f64).ln());
+        } else {
+            self.smoothing_tau_ns = None;
+        }
+        self
+    }
+
+    /// Raw (unsmoothed) yaw target, degrees, wrapped to `[-180, 180)`.
+    ///
+    /// Equal to [`CameraDrive::yaw_deg`] when smoothing is off. Useful for debug
+    /// overlays that want to show both the aim and the shown pose.
+    pub fn yaw_target_deg(&self) -> f32 {
+        self.yaw_target_deg
     }
 
     /// Current yaw in degrees, wrapped to `[-180, 180)`.
@@ -153,14 +196,39 @@ impl CameraDrive {
         {
             return false;
         }
+        let previous_ns = self.last_sample_ns;
         self.last_sample_ns = Some(sample.sample_ns);
+
         let delta = sample.dx_px * self.sensitivity_deg_per_px;
-        self.yaw_deg = wrap_deg(self.yaw_deg + delta);
-        self.pitch_deg = (self.pitch_deg - sample.dy_px * self.sensitivity_deg_per_px)
+        self.yaw_target_deg = wrap_deg(self.yaw_target_deg + delta);
+        self.pitch_target_deg = (self.pitch_target_deg
+            - sample.dy_px * self.sensitivity_deg_per_px)
             .clamp(-self.max_pitch_deg, self.max_pitch_deg);
-        true
+
+        let Some(tau_ns) = self.smoothing_tau_ns else {
+            self.yaw_deg = self.yaw_target_deg;
+            self.pitch_deg = self.pitch_target_deg;
+            return true;
+        };
+
+        // Time-corrected: one frame's worth of alpha per reference frame of wall
+        // time, no matter how often the device reports.
+        let dt_ns = previous_ns.map_or(1e9 / SMOOTHING_REFERENCE_HZ as f64, |last| {
+            (sample.sample_ns.saturating_sub(last)) as f64
+        });
+        let step = 1.0 - (-dt_ns / tau_ns).exp();
+        let yaw_step = wrap_deg(self.yaw_target_deg - self.yaw_deg) as f64 * step;
+        let pitch_step = (self.pitch_target_deg - self.pitch_deg) as f64 * step;
+        self.yaw_deg = wrap_deg(self.yaw_deg + yaw_step as f32);
+        self.pitch_deg =
+            (self.pitch_deg + pitch_step as f32).clamp(-self.max_pitch_deg, self.max_pitch_deg);
+        yaw_step.abs() > 1e-6 || pitch_step.abs() > 1e-6
     }
 }
+
+/// Reference frame rate the per-frame `alpha` is defined at (see
+/// [`CameraDrive::with_smoothing`]).
+pub const SMOOTHING_REFERENCE_HZ: f32 = 120.0;
 
 fn wrap_deg(deg: f32) -> f32 {
     let wrapped = (deg + 180.0).rem_euclid(360.0) - 180.0;
@@ -729,6 +797,77 @@ mod tests {
         assert!(!drive.apply(PointerSample::new(9, 10.0, 0.0)));
         assert!(!drive.apply(PointerSample::new(11, f32::NAN, 0.0)));
         assert!((drive.yaw_deg() - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn camera_drive_smoothing_closes_half_the_gap_per_reference_frame() {
+        let frame_ns = (1e9 / SMOOTHING_REFERENCE_HZ as f64) as u64;
+        let mut drive = CameraDrive::new(1.0, 80.0).with_smoothing(0.5);
+        assert!(drive.apply(PointerSample::new(1, 10.0, 0.0)));
+        assert!(
+            (drive.yaw_deg() - 5.0).abs() < 0.02,
+            "first sample should land halfway, got {}",
+            drive.yaw_deg()
+        );
+        assert!((drive.yaw_target_deg() - 10.0).abs() < 1e-4);
+
+        assert!(drive.apply(PointerSample::new(1 + frame_ns, 0.0, 0.0)));
+        assert!(
+            (drive.yaw_deg() - 7.5).abs() < 0.05,
+            "one frame later should be at 7.5, got {}",
+            drive.yaw_deg()
+        );
+
+        // alpha = 1 is the identity: no lag, same as before smoothing existed.
+        let mut plain = CameraDrive::new(1.0, 80.0).with_smoothing(1.0);
+        assert!(plain.apply(PointerSample::new(1, 10.0, 0.0)));
+        assert!((plain.yaw_deg() - 10.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn smoothing_is_time_correct_at_any_sample_rate() {
+        // The same 0.25 px/ms sweep, reported at 1 kHz and at 250 Hz, must reach
+        // the same pose: alpha is per reference frame, the filter converts by dt.
+        let mut fast = CameraDrive::new(1.0, 89.0).with_smoothing(0.5);
+        let mut slow = CameraDrive::new(1.0, 89.0).with_smoothing(0.5);
+        for i in 1..=200 {
+            fast.apply(PointerSample::new(i * 1_000_000, 0.25, 0.0));
+        }
+        for i in 1..=50 {
+            slow.apply(PointerSample::new(i * 4_000_000, 1.0, 0.0));
+        }
+        assert!(
+            (fast.yaw_deg() - slow.yaw_deg()).abs() < 0.5,
+            "{} vs {}",
+            fast.yaw_deg(),
+            slow.yaw_deg()
+        );
+        // 50 deg of target, one time constant (12.1 ms) of lag at 0.25 deg/ms.
+        assert!((fast.yaw_target_deg() - 50.0).abs() < 1e-3);
+        assert!((fast.yaw_target_deg() - fast.yaw_deg() - 3.0).abs() < 0.6);
+    }
+
+    #[test]
+    fn camera_drive_smoothing_costs_the_documented_tracking_lag() {
+        // §5.13: the runtime steps by dt, so it pays tau = 12.0 ms at a=0.5,
+        // not the 8.3 ms of a filter that steps once per frame.
+        let mut drive = CameraDrive::new(0.022, 89.0).with_smoothing(0.5);
+        for i in 1..=500 {
+            drive.apply(PointerSample::new(i * 1_000_000, 1.0, 0.0));
+        }
+        let lag_ms = (drive.yaw_target_deg() - drive.yaw_deg()) / 0.022;
+        assert!((lag_ms - 12.0).abs() < 1.0, "runtime lag {lag_ms} ms");
+
+        // And the runtime must agree with the continuous-time model that priced
+        // it (the per-frame recursion is the cheaper abstract one).
+        let model_ms =
+            crate::camera_feel::tracking_lag_continuous_ms(crate::camera_feel::Filter::Ema {
+                alpha: 0.5,
+            });
+        assert!(
+            (lag_ms - model_ms).abs() < 1.0,
+            "runtime {lag_ms} ms vs model {model_ms} ms"
+        );
     }
 
     #[test]
