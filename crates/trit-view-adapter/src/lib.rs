@@ -31,7 +31,9 @@ pub use predict_eval::{
     default_motions, degrees_to_px, evaluate, EvalConfig, Motion, MotionReport, Residual,
 };
 pub use warp::{DepthWarp, WarpPlan, WarpSource};
-pub use warp_cpu::{warp_frame, DepthFrame, FrameError, Hole, WarpedFrame};
+pub use warp_cpu::{
+    fill_holes, warp_frame, DepthFrame, FillStats, FrameError, Hole, HoleFill, WarpedFrame,
+};
 
 /// Camera rotation and lens, sampled on its own clock instead of the world tick.
 ///

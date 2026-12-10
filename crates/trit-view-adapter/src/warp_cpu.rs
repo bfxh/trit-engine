@@ -207,6 +207,162 @@ impl WarpedFrame {
             .filter(|h| **h == Hole::Disocclusion)
             .count()
     }
+
+    /// Mutable colour buffer, for [`fill_holes`].
+    pub(crate) fn color_mut(&mut self) -> &mut [[u8; 4]] {
+        &mut self.color
+    }
+
+    /// Colour of pixel `(x, y)`.
+    fn color_at(&self, x: u32, y: u32) -> [u8; 4] {
+        self.color[(y as usize) * self.width as usize + x as usize]
+    }
+
+    /// Whether pixel `(x, y)` still has no content.
+    fn is_hole(&self, x: u32, y: u32) -> bool {
+        self.holes[(y as usize) * self.width as usize + x as usize] != Hole::None
+    }
+}
+
+/// How to fill the holes a warp leaves behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoleFill {
+    /// Replicate the nearest written pixel along the same row ("stretch").
+    ///
+    /// Cheap, no history, no extra memory — and visibly wrong on anything with
+    /// structure: a 20 px hole becomes a 20 px-long smear of the pixel next to
+    /// it. The point of measuring it is to know *how long* the smears are, which
+    /// is what decides whether the trick is usable at a given guard band.
+    RowStretch,
+    /// Copy the previous warped frame at the same pixel.
+    ///
+    /// Costs one frame buffer and one frame of latency in the filled area: what
+    /// goes into the hole is what was on screen one frame ago, which is correct
+    /// for static content and wrong for anything moving.
+    Temporal,
+}
+
+/// What a fill pass did, and how far it had to reach.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FillStats {
+    /// Holes that got content.
+    pub filled: usize,
+    /// Holes that stayed empty (no donor available).
+    pub unfilled: usize,
+    /// Mean horizontal distance to the donor pixel, in pixels.
+    pub donor_mean_px: f32,
+    /// 95th percentile donor distance, pixels.
+    pub donor_p95_px: u32,
+    /// Longest donor distance, pixels.
+    pub donor_max_px: u32,
+    /// Filled pixels whose donor was farther than 8 px — the smears people see.
+    pub long_stretches: usize,
+    /// Filled pixels that came from the previous frame instead of this one.
+    pub from_previous: usize,
+}
+
+/// Fills `frame`'s holes in place and reports how far the fill reached.
+///
+/// `previous` is required for [`HoleFill::Temporal`] and ignored otherwise. It
+/// is the *previous warped frame in current screen space*, not the previous
+/// source frame: filling from a frame that has not been re-projected would put
+/// stale geometry back at the wrong place.
+///
+/// Donor distance counts only [`HoleFill::RowStretch`] donors; a temporal fill is
+/// a different kind of wrong (one frame of history) and is reported separately.
+pub fn fill_holes(
+    frame: &mut WarpedFrame,
+    policy: HoleFill,
+    previous: Option<&WarpedFrame>,
+) -> FillStats {
+    let (width, height) = (frame.width, frame.height);
+    let mut stats = FillStats::default();
+    let mut distances: Vec<u32> = Vec::new();
+
+    for y in 0..height {
+        match policy {
+            HoleFill::RowStretch => {
+                // Two sweeps per row: nearest written pixel to the left and to
+                // the right. Filled pixels never become donors, otherwise a
+                // single source pixel would creep across the whole hole.
+                let mut left: Vec<Option<u32>> = vec![None; width as usize];
+                let mut last = None;
+                for x in 0..width {
+                    left[x as usize] = last;
+                    if !frame.is_hole(x, y) {
+                        last = Some(x);
+                    }
+                }
+                let mut right = None;
+                for x in (0..width).rev() {
+                    let donor = match (left[x as usize], right) {
+                        (Some(l), Some(r)) => {
+                            if x - l <= r - x {
+                                Some(l)
+                            } else {
+                                Some(r)
+                            }
+                        }
+                        (Some(l), None) => Some(l),
+                        (None, Some(r)) => Some(r),
+                        (None, None) => None,
+                    };
+                    if frame.is_hole(x, y) {
+                        match donor {
+                            Some(d) => {
+                                let color = frame.color_at(d, y);
+                                frame.color_mut()[(y as usize) * width as usize + x as usize] =
+                                    color;
+                                let distance = x.abs_diff(d);
+                                distances.push(distance);
+                                stats.filled += 1;
+                                if distance > 8 {
+                                    stats.long_stretches += 1;
+                                }
+                            }
+                            None => stats.unfilled += 1,
+                        }
+                    }
+                    if !frame.is_hole(x, y) && right.is_none() {
+                        right = Some(x);
+                    }
+                }
+            }
+            HoleFill::Temporal => {
+                let Some(previous) = previous else {
+                    stats.unfilled += frame.holes.iter().filter(|h| **h != Hole::None).count();
+                    return stats;
+                };
+                if previous.width != width || previous.height != height {
+                    stats.unfilled += frame.holes.iter().filter(|h| **h != Hole::None).count();
+                    return stats;
+                }
+                for x in 0..width {
+                    if !frame.is_hole(x, y) {
+                        continue;
+                    }
+                    let color = previous.color_at(x, y);
+                    if color == [0, 0, 0, 0] {
+                        stats.unfilled += 1;
+                    } else {
+                        frame.color_mut()[(y as usize) * width as usize + x as usize] = color;
+                        stats.filled += 1;
+                        stats.from_previous += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if !distances.is_empty() {
+        distances.sort_unstable();
+        stats.donor_mean_px =
+            distances.iter().map(|d| *d as f32).sum::<f32>() / distances.len() as f32;
+        stats.donor_max_px = *distances.last().expect("non-empty");
+        stats.donor_p95_px =
+            distances[((distances.len() as f64 * 0.95) as usize).min(distances.len() - 1)];
+    }
+    stats
 }
 
 /// Warps `src` with `warp` by forward-mapping every pixel.
@@ -436,5 +592,104 @@ mod tests {
         );
         let far_marker_visible = out.color().iter().filter(|px| px[0] == 2).count();
         assert_eq!(far_marker_visible, 0, "the far pixel must be overwritten");
+    }
+
+    #[test]
+    fn stretch_fills_every_hole_and_reports_the_reach() {
+        // 0.5 m sideways at 2 m is ~4 px of shift on a flat plane, so the only
+        // holes are a 4 px border strip on one edge.
+        let frame = plane(2.0);
+        let warp = DepthWarp::between(source(), source(), [0.5, 0.0, 0.0]);
+        let mut out = warp_frame(&frame, &warp);
+        let holes = out.hole_count();
+        assert!(holes > 0);
+
+        let stats = fill_holes(&mut out, HoleFill::RowStretch, None);
+
+        assert_eq!(stats.filled, holes, "a row-wise donor exists on every row");
+        assert_eq!(stats.unfilled, 0);
+        assert!(
+            (1..=6).contains(&stats.donor_max_px),
+            "donor max {} px does not match a ~4 px strip",
+            stats.donor_max_px
+        );
+        assert!(stats.donor_mean_px >= 1.0);
+        assert_eq!(stats.long_stretches, 0, "a 4 px strip is not a long smear");
+    }
+
+    #[test]
+    fn stretch_leaves_written_pixels_alone() {
+        let frame = step_edge(2.0, 20.0, 8, 16);
+        let warp = DepthWarp::between(source(), source(), [0.6, 0.0, 0.0]);
+        let before = warp_frame(&frame, &warp);
+        let mut after = before.clone();
+
+        fill_holes(&mut after, HoleFill::RowStretch, None);
+
+        for (i, px) in before.color().iter().enumerate() {
+            if before.holes()[i] == Hole::None {
+                assert_eq!(px, &after.color()[i], "written pixel {i} changed");
+            }
+        }
+        assert_eq!(after.holes(), before.holes(), "classification is preserved");
+    }
+
+    #[test]
+    fn temporal_fills_from_the_previous_frame_only() {
+        let frame = plane(2.0);
+        let now = warp_frame(
+            &frame,
+            &DepthWarp::between(source(), source(), [0.9, 0.0, 0.0]),
+        );
+        let previous = warp_frame(
+            &frame,
+            &DepthWarp::between(source(), source(), [0.4, 0.0, 0.0]),
+        );
+        let holes = now.hole_count();
+        let mut out = now.clone();
+
+        let stats = fill_holes(&mut out, HoleFill::Temporal, Some(&previous));
+
+        assert!(
+            stats.filled > 0,
+            "the smaller shift must cover part of the gap"
+        );
+        assert_eq!(stats.filled + stats.unfilled, holes);
+        assert_eq!(stats.filled, stats.from_previous);
+        for (i, px) in out.color().iter().enumerate() {
+            if now.holes()[i] != Hole::None && px != &[0, 0, 0, 0] {
+                assert_eq!(px, &previous.color()[i], "pixel {i} is not from history");
+            }
+        }
+    }
+
+    #[test]
+    fn temporal_without_history_reports_the_holes_it_could_not_fill() {
+        let frame = plane(2.0);
+        let mut out = warp_frame(
+            &frame,
+            &DepthWarp::between(source(), source(), [0.5, 0.0, 0.0]),
+        );
+        let holes = out.hole_count();
+
+        let stats = fill_holes(&mut out, HoleFill::Temporal, None);
+
+        assert_eq!(stats.filled, 0);
+        assert_eq!(stats.unfilled, holes);
+    }
+
+    #[test]
+    fn a_hole_with_no_donor_on_its_row_stays_empty() {
+        // 50 m of sideways motion at 2 m: every destination pixel is a border
+        // hole, so no row has a single written pixel to stretch from.
+        let frame = plane(2.0);
+        let warp = DepthWarp::between(source(), source(), [50.0, 0.0, 0.0]);
+        let mut out = warp_frame(&frame, &warp);
+        let holes = out.hole_count();
+
+        let stats = fill_holes(&mut out, HoleFill::RowStretch, None);
+
+        assert_eq!(stats.filled, 0);
+        assert_eq!(stats.unfilled, holes);
     }
 }

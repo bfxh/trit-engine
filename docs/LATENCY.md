@@ -398,6 +398,42 @@ jitter +/-0.5 deg on 60 deg/s            -5%        1%       15%       20%
 最不确定的输入，±0.5° 是拍的）。这两件之前，`PredictionPolicy::DEFAULT` 的 50 ms
 地平线只是上限，实际该给多少由第一张表决定，不由拍脑袋。
 
+## 5.9 M1.22 落地情况（洞怎么填，以及填的代价有多大）
+
+§5.6 的整帧金标能把洞分出来（border / disocclusion），但没回答"洞里的颜色从哪来"。
+`warp_cpu::fill_holes` 补上这一环，只做两件可测的事：
+
+- `HoleFill::RowStretch`：同一行里向左右找最近一个**本来就是写过的**像素，取近的那侧复制。
+  便宜、不要历史、不要额外显存；代价是洞有多宽，糊出来的条就有多宽。
+  关键实现细节：被填出来的像素**不能当施主**，否则一个源像素会顺着洞一路爬过去。
+- `HoleFill::Temporal`：拿上一帧**已经 warp 到当前屏幕空间**的帧，同位置取色。
+  静态内容对，动的东西会带回一帧前的几何——这也是为什么必须用 warped 的上一帧，
+  而不是上一帧的原图。
+
+`FillStats` 报的"施主距离"是这个实验的主指标：填充像素的源像素离它多远（p50/p95/max，
+以及 >8 px 的占比）。8 px 这个阈值不是标准，是"一眼能看出拉伸"的量级。
+
+`cargo run -p trit-view-adapter --example hole_fill_demo`（64×24，近板 2 m + 背景 20 m，
+横移 1.2 m）：
+
+```
+warp: covered 1512/1536 px, border 24, disocclusion 264
+row stretch : filled 288, unfilled 0, donor mean 5.6 px, p95 11 px, max 11 px, >8 px 72
+temporal    : filled 144 (144 from the previous frame), unfilled 144
+```
+
+- 11 px 宽的 disocclusion 竖条（264 px = 11×24）就是拉伸的靶子：**RowStretch 把它 100%
+  填满，但 p95 与 max 都顶到 11 px，四分之一的填充像素超过 8 px**。也就是说这条带上
+  出现的不是"背景延续"，而是从左右两侧各糊进来一条纯色，条纹背景会被抹平。
+- Temporal 只填掉一半（144/288），因为它只有上一帧（0.6 m 位移）覆盖到的那部分；
+  剩下 144 px 是 border。真实系统里这两个策略是叠加用的：先 temporal 补历史覆盖到的，
+  再 stretch 兜底，兜底的 stretch 长度才是 guard band 该留多少的依据。
+- 结论不是"stretch 不行"，而是**stretch 的可用性由洞宽决定，而洞宽由 guard band 决定**：
+  §5.8 的预测能把 guard band 收窄，这里就少糊几像素。两条链是接上的。
+
+没做的：颜色域的正确填充（深度感知的横向补洞、背景层的单独重投影）、以及把这套填充
+搬进 GPU 侧。前者要先有分层的深度/颜色，后者要渲染侧（`lssmj-view-wgpu` 还不存在）。
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。
