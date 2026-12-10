@@ -233,6 +233,33 @@ Linux 同二进制同参数（2 vCPU 容器，overlay 盘，两轮）：
 跑法：`cargo run -p trit-store --release --example cold_open_bench`，环境变量 `TRIT_COLD_ZONES` /
 `TRIT_COLD_RECORDS` / `TRIT_COLD_PAYLOAD` / `TRIT_COLD_SEGMENT_MIB`，加 `TRIT_COLD_PATH=legacy` 走旧路径。
 
+## 4.6 回放线程封顶（M1.26b）：2 vCPU 上 8 线程 → 2 线程，wall 463 → 383 ms
+
+§4.2 的归因说得很清楚：8 个回放线程跑在 2 vCPU 上，周转变好、吞吐不变，是超额订阅。推论 1 一直
+停在文档里，现在落进代码：replay 阶段从「一 Zone 一线程」改成工作队列 + 固定线程池，默认
+`min(zones, available_parallelism())`，`TRIT_BENCH_REPLAY_THREADS` 可覆盖。
+
+Linux 2 vCPU（`cpu.max=200000 100000`），8 Zone / 1M 条，每个线程数只跑一轮：
+
+| 回放线程 | replay wall | 聚合吞吐 | `replay()` 每 Zone p50 | `replay_visit` 每 Zone p50 |
+|---|---|---|---|---|
+| 8（旧行为） | 463.1 ms | 2.16M rec/s | 325.6 ms | 63.8 ms |
+| 4 | 410.2 ms | 2.44M rec/s | 141.9 ms | 32.5 ms |
+| **2（= 核数，默认）** | **383.2 ms** | **2.61M rec/s** | **65.6 ms** | **17.2 ms** |
+| 1 | 615.4 ms | 1.63M rec/s | 53.2 ms | 16.4 ms |
+
+两条结论：
+
+1. 封顶到核数是**净赚**：wall 463 → 383 ms（1.21×），visitor 的单条成本 63.8 → 17.2 ms/Zone。
+   8 线程那一列每个 Zone 都慢 4–5 倍，正是上下文来回换的代价。
+2. 再往下压到 1 线程就亏（615 ms）：这时不是超额订阅，而是只有一个核在干活。
+
+Windows（24 核）对照：默认就是 8 线程，wall 95.6 ms / 10.5M rec/s；手动压到 2 线程是 206.0 ms /
+4.85M rec/s。核够的时候封顶不生效，也不会伤吞吐——所以这个默认值在两端都安全。
+
+没做：引擎里还没有「多 Zone 一起冷启动/回放」的入口（现在只有 bench 和逐 Zone 的 `JournalReader`），
+等那个入口出现时，同样的 `min(zones, cores)` 要写进去，而不是写在各调用点。
+
 ## 5. 解释与限制
 
 - 1M 条记录约 128 MiB payload，落盘约 160 MiB（含 32 B 记录头）；8 个 64 MiB segment 都没有触发轮转（每 Zone 约 19 MiB）。
@@ -242,4 +269,5 @@ Linux 同二进制同参数（2 vCPU 容器，overlay 盘，两轮）：
 - 没有做 Linux NVMe 重复；Linux 上只在容器 overlay 盘跑过（见 §4.1），NVMe 直通仍未测。
 - §4.1 里"回放慢 7 倍原因没查到"那句已经作废，正确解释见 §4.2：线程数超过核数 + 逐字节 CRC。
 - CRC 换实现（§4.2 推论 2）已完成，见 §4.3；每记录分配已在 §4.4 用 `replay_visit` 去掉；冷启动的
-  「两遍读 + 三次走」已在 §4.5 收成一遍；读线程数的上限（推论 1）仍未写进代码，属于下一批工作。
+  「两遍读 + 三次走」已在 §4.5 收成一遍；读线程数封顶（推论 1）已在 §4.6 落进 bench，引擎侧等
+  「多 Zone 一起开」的入口出现时再落同一规则。
