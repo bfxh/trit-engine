@@ -131,7 +131,7 @@ M0 只做这件事的**地基**：把“坐标、帧、区域、时间”做成�
 - `ViewBackend` trait + `HashBackend` 假后端，用于 golden case：同一 `SceneFrame` 两次提交 hash 一致、命中表一致。
 - 5 个测试：相机相对位置（含帧合成）、frame id 递增 + alpha 插值、确定性 + 命中表、非法 alpha 拒绝、`drain_input` 一次取空。
 - LSSMJ 侧已接 v0 无头后端：`lssmj-view-cpu`（像素参考）+ `lssmj-view-wgpu`（wgpu 30 离屏回读）；同一 `SceneFrame` 的 `pixels_hash`/`hits` 已对齐，tag `lssmj-view-backend-v0.1.0`。`lssmj-surface` 显示面 v0（surface/swapchain/resize/present + winit 示例）已接，tag `lssmj-surface-v0.1.0`；`lssmj-input` 输入路由 v0 已接 `push_input`/`drain_input`，tag `lssmj-input-v0.1.0`；本适配器暂不依赖显示面，只通过 `ViewBackend::drain_input` 消费输入批次。
-- **归属**：LSSMJ 正本 `crates/lssmj-view`（v0 类型 + `ViewBackend` + 4 个测试，零依赖）已发布 tag `lssmj-view-v0.1.0`（release commit `9423e0a`）；本 crate 通过 git 固定 rev `9423e0a` 依赖并 `pub use` 其类型，不再有第二份定义。跨仓拉取需要 SSH 权限（`.cargo/config.toml` 已固定 `[net] git-fetch-with-cli = true`）；engine 仓 CI 需配置 LSSMJ 的只读 deploy key，否则拉不到依赖。
+- **归属**：LSSMJ 正本 `crates/lssmj-view`（v0 类型 + `ViewBackend` + 4 个测试，零依赖）已发布 tag `lssmj-view-v0.1.0`（release commit `9423e0a`）；本 crate 通过 git 固定 rev `9423e0a` 依赖并 `pub use` 其类型，不再有第二份定义。LSSMJ 是公开仓库，依赖走 https 匿名拉取，CI 与本机都不需要 deploy key；`.cargo/config.toml` 固定 `[net] git-fetch-with-cli = true` 以保证 git 配置生效。
 
 ## 明确不在 M0
 
@@ -186,14 +186,16 @@ pwsh -File scripts/dev-env.ps1 -Fix -Test
 |---|---|---|
 | `cargo` / `rustc` 版本 | 低于 `rust-version = 1.89` | `rustup update` |
 | `.cargo/config.toml` 的 `target-dir` | 换机后 D: 盘不存在，报「系统找不到指定的路径」 | `-Fix` 选一个剩余 > 10 GB 的盘改写并建目录 |
-| `lssmj-view` 的 git+ssh 依赖 | 没有 SSH 私钥 / GitHub host key 未信任 / 全局 `insteadOf` 把 https 又改写回 ssh | 见下 |
+| `lssmj-view` 的 git 依赖 | 网络不通；或全局 `insteadOf` 把 https 改写成 ssh 而这台机器没配私钥 | 见下 |
 | README 引用的 `../design/...` | 只拷了 `code/`，同级的 `design/` 没带上 | `-Fix` 从常见位置复制正本，找不到就建明确标注的占位 |
 
-**lssmj-view 拉不到时，按优先级：**
+**lssmj-view 拉不到时：**
 
-1. SSH（正路）：`ssh-keygen -t ed25519`，公钥加到 LSSMJ 仓库 Deploy keys；`ssh -T git@github.com` 首次确认 host key。
-2. HTTPS：`pwsh -File scripts/dev-env.ps1 -UseHttps`，只在 `.git/config` 内把 `ssh://git@github.com/` 改写成 `https://github.com/`，不动全局；私有仓需要 https 凭据。
-   注意：全局若配了 `url."git@github.com:".insteadOf = https://github.com/`，「换成 https 地址」会被 git 又改写回 ssh —— 这正是某些机器上改地址无效的原因。
+LSSMJ 是**公开仓库**，依赖走 `https://github.com/bfxh/LSSMJ.git`，匿名可拉 —— 不需要 SSH 私钥、host key 或 deploy key。所以拉不到基本只有两种原因：
+
+1. 网络问题：`git ls-remote https://github.com/bfxh/LSSMJ.git HEAD` 是否通。
+2. 本机全局配了 `url."git@github.com:".insteadOf = https://github.com/`，git 会把 https 地址改写成 ssh，于是变成要私钥。两种处理：配好 `~/.ssh` 私钥（`ssh -T git@github.com` 能返回 `Hi <user>!`），或临时用一个空全局配置跑一次：
+   `$env:GIT_CONFIG_GLOBAL = <空文件路径>; cargo test --workspace`
 
 **完全离线**（不改 `Cargo.toml`，也不需要网络）：
 

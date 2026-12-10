@@ -6,8 +6,8 @@
 .DESCRIPTION
     针对「换一台机器就起不了 cargo test --workspace」的三类环境问题做体检：
 
-      1. lssmj-view 是 git+ssh 固定 rev 依赖 —— 换机后没有 ~/.ssh 私钥、
-         GitHub host key 未信任、或 https 被全局 insteadOf 改写回 ssh，都会拉不到。
+      1. lssmj-view 是 git 固定 rev 依赖（LSSMJ 公开仓库，走 https 匿名拉取）。
+         网络不通、或本机全局 insteadOf 把 https 改写回 ssh 却没有私钥，才会拉不到。
       2. .cargo/config.toml 里的 target-dir 写死了盘符 —— 换机后该盘不存在，
          报「系统找不到指定的路径」。
       3. README 引用的 ../design/... 设计文档在 code/ 之外，
@@ -17,8 +17,9 @@
     直接修：改盘符、建目录、补占位文档。不改 git 全局配置。
 
 .PARAMETER UseHttps
-    当 ssh 拉不动时，把 ssh://git@github.com/ 在本仓库内改写为 https://github.com/。
-    只写 .git/config（仓库级），不动全局；私有仓需要已登录的 https 凭据。
+    仅当依赖被写成 ssh:// 时才需要：在本仓库内把 ssh://git@github.com/ 改写为
+    https://github.com/。只写 .git/config（仓库级），不动全局。
+    当前依赖已是 https，通常用不到。
 
 .PARAMETER Test
     自检通过后顺带跑 cargo test --workspace。
@@ -27,7 +28,6 @@
     pwsh -File scripts/dev-env.ps1
     pwsh -File scripts/dev-env.ps1 -Fix
     pwsh -File scripts/dev-env.ps1 -Fix -Test
-    pwsh -File scripts/dev-env.ps1 -UseHttps -Fix -Test
 #>
 [CmdletBinding()]
 param(
@@ -163,15 +163,16 @@ if (-not $gitUrl) {
     if ($gitRev) { Write-Ok "rev: $gitRev（不可变 pin，别改成 tag 或本地路径）" }
 
     $globalRewrite = @(git config --global --get-regexp 'url\..*\.insteadof' 2>$null)
-    if ($globalRewrite -match 'insteadOf\s+https://github\.com/') {
-        Write-Warn2 '全局 git 配置把 https://github.com/ 改写成了 git@github.com: —— 所以「换 https 地址」在这台机器上是无效的。'
+    $rewritesHttpsToSsh = [bool]($globalRewrite -match 'insteadOf\s+https://github\.com/')
+    if ($rewritesHttpsToSsh) {
+        Write-Warn2 '全局 git 配置把 https://github.com/ 改写成 git@github.com:，本仓的 https 依赖实际会走 ssh —— 这台机器必须有可用的 GitHub 私钥。'
     }
 
     $env:GIT_TERMINAL_PROMPT = '0'
     $env:GIT_SSH_COMMAND     = 'ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new'
     $probe = & git ls-remote --quiet $gitUrl HEAD 2>&1
     if ($LASTEXITCODE -eq 0) {
-        Write-Ok '仓库可达（当前传输方式能拉到）'
+        Write-Ok '仓库可达（LSSMJ 是公开仓库，匿名 https 就能拉）'
     } else {
         Write-Bad "拉不到：$(($probe | Select-Object -First 1))"
 
@@ -181,13 +182,25 @@ if (-not $gitUrl) {
             Write-Fixed '已在 .git/config 内把 ssh://git@github.com/ 改写为 https://github.com/（只影响本仓库，可 git config --local --unset 撤销）'
             $probe = & git ls-remote --quiet $gitUrl HEAD 2>&1
             if ($LASTEXITCODE -eq 0) {
-                Write-Ok "改写后可达（走 https 拉取）"
+                Write-Ok '改写后可达（走 https 拉取）'
             } else {
-                Write-Bad "https 也拉不到（私有仓需要已登录凭据）：$(($probe | Select-Object -First 1))"
+                Write-Bad "改写后仍拉不到：$(($probe | Select-Object -First 1))"
             }
         }
 
         if ($LASTEXITCODE -ne 0) {
+            if ($rewritesHttpsToSsh -and $gitUrl -like 'https://*') {
+                if (-not (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.ssh'))) {
+                    Write-Warn2 '本机没有 ~/.ssh —— 这正是被 insteadOf 改成 ssh 后失败的原因。'
+                }
+                Write-Warn2 '临时绕过（不改全局配置，只影响这一次运行）：'
+                Write-Warn2 "  `$env:GIT_CONFIG_GLOBAL = '$(Join-Path $env:TEMP 'gitconfig-empty')'; cargo test --workspace"
+                Write-Warn2 '长期修：配好 ~/.ssh 私钥（ssh -T git@github.com 应返回 Hi <user>!），或删掉那条全局 insteadOf。'
+            } else {
+                Write-Warn2 '先确认网络/代理是否通：'
+                Write-Warn2 "  git ls-remote $gitUrl HEAD"
+            }
+
             $pinned = Find-PinnedCheckout $gitRev
             if ($pinned) {
                 $localCrate = (Join-Path $pinned 'crates/lssmj-view') -replace '\\', '/'
@@ -196,11 +209,8 @@ if (-not $gitUrl) {
                 Write-Warn2 "  cargo test --workspace --config 'paths=[`"$localCrate`"]'"
                 Write-Warn2 '注意：本机其它 LSSMJ 副本（例如 E:\LSSMJ-input-tag）不一定等于这个 rev，别拿它当验收依据。'
             } else {
-                Write-Warn2 '本机既没有 SSH 权限也没有 pin 版本的本地检出，只能联网取一次依赖。'
+                Write-Warn2 '本机没有网络也没有 pin 版本的本地检出，只能联网取一次依赖。'
             }
-            Write-Warn2 '要让 cargo 自己拉通，二选一：'
-            Write-Warn2 '  A. 配 SSH（推荐）：ssh-keygen -t ed25519 → 公钥加到 LSSMJ 仓库 Deploy keys → ssh -T git@github.com 确认 host key'
-            Write-Warn2 '  B. pwsh -File scripts/dev-env.ps1 -UseHttps（私有仓需 https 凭据）'
         }
     }
     Remove-Item Env:\GIT_SSH_COMMAND -ErrorAction SilentlyContinue

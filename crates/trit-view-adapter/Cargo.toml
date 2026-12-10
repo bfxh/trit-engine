@@ -12,4 +12,6 @@ description = "D-03 view adapter: engine -> LSSMJ lssmj-view contract and golden
 trit-kernel = { workspace = true }
 # Pinned to tag lssmj-view-v0.1.0 (release commit 9423e0a). Tag is mutable;
 # rev is the immutable pin. Do not replace with a machine-local path.
-lssmj-view = { git = "ssh://git@github.com/bfxh/LSSMJ.git", rev = "9423e0a8ae39621c97929fbaccb41bb1aff01f2d" }
+# LSSMJ 是公开仓库，所以走 https：CI 与任何新机器都能匿名拉取，不需要 SSH 私钥、host key 或 deploy key。
+# 本机若全局配了 url."git@github.com:".insteadOf = https://github.com/，git 会把它改回 ssh，同样可用。
+lssmj-view = { git = "https://github.com/bfxh/LSSMJ.git", rev = "9423e0a8ae39621c97929fbaccb41bb1aff01f2d" }
