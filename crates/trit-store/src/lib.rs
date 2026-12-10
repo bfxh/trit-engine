@@ -52,8 +52,9 @@ pub use gc_scheduler::{
 pub use hash::ContentHash;
 pub use id::{Lsn, SnapshotId};
 pub use journal::{
-    zone_directory, AppendResult, JournalGcPlan, JournalGcReport, JournalOptions, JournalReader,
-    JournalStore, JournalUsage, Record, Replayed, SegmentJournal, SyncPolicy,
+    cold_open_threads, cold_open_zones, zone_directory, AppendResult, ColdZone, JournalGcPlan,
+    JournalGcReport, JournalOptions, JournalReader, JournalStore, JournalUsage, Record, Replayed,
+    SegmentJournal, SyncPolicy,
 };
 pub use lock::ZoneLock;
 pub use memory::{MemoryJournal, MemorySnapshotStore};

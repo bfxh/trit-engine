@@ -5,8 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use trit_kernel::ZoneId;
 use trit_store::{
-    zone_directory, JournalOptions, JournalReader, JournalStore, Lsn, MemoryJournal,
-    MemorySnapshotStore, SegmentJournal, SnapshotStore, StoreError, SyncPolicy,
+    cold_open_threads, cold_open_zones, zone_directory, JournalOptions, JournalReader,
+    JournalStore, Lsn, MemoryJournal, MemorySnapshotStore, SegmentJournal, SnapshotStore,
+    StoreError, SyncPolicy,
 };
 
 struct TempDir {
@@ -703,4 +704,47 @@ fn manifest_crc_is_the_byte_prefix_crc_after_the_segment_grows() {
         .expect("growth must not invalidate the manifest prefix");
     let after = reader.cold_manifest().expect("manifest after growth");
     assert_eq!(after.durable_lsn, Lsn::new(11));
+}
+#[test]
+fn cold_open_zones_matches_per_zone_manifests() {
+    let temp = TempDir::new("cold-open-zones");
+    let options = JournalOptions {
+        segment_bytes: 64 * 1024,
+        ..JournalOptions::default()
+    };
+    let zones: Vec<ZoneId> = (1..=4).map(ZoneId::new).collect();
+    for zone in &zones {
+        let mut journal = SegmentJournal::open(&temp.path, *zone, options).expect("open");
+        for round in 0..40u8 {
+            journal
+                .append_batch(&[[round; 96].as_slice()], SyncPolicy::Data)
+                .expect("append");
+        }
+    }
+
+    let cold = cold_open_zones(&temp.path, &zones, options, 2).expect("cold open");
+    assert_eq!(cold.len(), zones.len());
+    for (index, opened) in cold.iter().enumerate() {
+        assert_eq!(
+            opened.zone, zones[index],
+            "results must stay sorted by zone"
+        );
+        let reader = JournalReader::open(&temp.path, opened.zone, options).expect("reader");
+        assert_eq!(
+            opened.meta,
+            reader.cold_manifest().expect("manifest"),
+            "pooled cold open must equal the single-zone call"
+        );
+        assert_eq!(opened.meta.durable_lsn, Lsn::new(40));
+    }
+
+    // Workers are capped by the zone count, and 0 means min(zones, cores).
+    assert_eq!(cold_open_threads(1, 8), 1);
+    assert_eq!(cold_open_threads(8, 3), 3);
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    assert_eq!(cold_open_threads(8, 0), 8.min(cores));
+    // An empty zone list is a no-op, not a zero-worker panic.
+    assert!(cold_open_zones(&temp.path, &[], options, 4)
+        .expect("empty")
+        .is_empty());
 }

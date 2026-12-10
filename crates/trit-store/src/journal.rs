@@ -15,7 +15,9 @@ use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 
 use trit_kernel::ZoneId;
 
@@ -1143,4 +1145,77 @@ fn io_error(path: &Path, source: io::Error) -> StoreError {
         path: path.to_path_buf(),
         source,
     }
+}
+/// One zone's cold-start result: its id plus the manifest proven from disk.
+#[derive(Debug)]
+pub struct ColdZone {
+    pub zone: ZoneId,
+    pub meta: SnapshotMeta,
+}
+
+/// How many workers [`cold_open_zones`] will actually use.
+///
+/// `requested == 0` means `min(zones, cores)`; anything else is still capped by
+/// the zone count, because more workers than zones cannot shorten the wall time.
+pub fn cold_open_threads(zones: usize, requested: usize) -> usize {
+    let cap = if requested == 0 {
+        thread::available_parallelism().map_or(1, |n| n.get())
+    } else {
+        requested
+    };
+    cap.min(zones.max(1)).max(1)
+}
+
+/// Prove every zone from disk in parallel: `open` + [`JournalReader::cold_manifest`].
+///
+/// This is the engine-side counterpart of what `zone_replay_bench` does for
+/// replay: a shared work queue plus a fixed pool of
+/// `cold_open_threads(zones, threads)` workers, instead of one thread per zone
+/// (which thrashes once zones outnumber cores). Duplicate zone ids collapse,
+/// results come back sorted by zone id, and on failure the lowest zone id wins,
+/// so a broken zone reports the same error on every run regardless of timing.
+pub fn cold_open_zones(
+    root: impl AsRef<Path>,
+    zones: &[ZoneId],
+    options: JournalOptions,
+    threads: usize,
+) -> Result<Vec<ColdZone>, StoreError> {
+    if zones.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root = root.as_ref();
+    let mut order: Vec<ZoneId> = zones.to_vec();
+    order.sort_unstable();
+    order.dedup();
+
+    let workers = cold_open_threads(order.len(), threads);
+    let cursor = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<Result<ColdZone, StoreError>>>> =
+        (0..order.len()).map(|_| Mutex::new(None)).collect();
+
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let index = cursor.fetch_add(1, Ordering::Relaxed);
+                if index >= order.len() {
+                    break;
+                }
+                let zone = order[index];
+                let outcome = JournalReader::open(root, zone, options)
+                    .and_then(|reader| reader.cold_manifest())
+                    .map(|meta| ColdZone { zone, meta });
+                *slots[index].lock().unwrap_or_else(PoisonError::into_inner) = Some(outcome);
+            });
+        }
+    });
+
+    let mut cold = Vec::with_capacity(order.len());
+    for slot in slots {
+        match slot.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            Some(Ok(zone)) => cold.push(zone),
+            Some(Err(error)) => return Err(error),
+            None => unreachable!("every zone slot is filled before the scope exits"),
+        }
+    }
+    Ok(cold)
 }
