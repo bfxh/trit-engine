@@ -11,6 +11,8 @@
 
 #![forbid(unsafe_code)]
 
+mod warp;
+
 use std::error::Error;
 use std::fmt;
 
@@ -21,6 +23,7 @@ pub use lssmj_view::{
     InstanceView, PointerSample, SceneFrame, UiItem, ViewBackend, ViewError, ViewSnapshot,
     VIEW_API_VERSION,
 };
+pub use warp::{WarpPlan, WarpSource};
 
 /// Camera rotation and lens, sampled on its own clock instead of the world tick.
 ///

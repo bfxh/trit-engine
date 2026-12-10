@@ -68,8 +68,8 @@ M1.15 验收：
 
 - **M1.16 队列 + 晚锁存**（引擎侧已落地，见 §5.1）：`desired_maximum_frame_latency = 1`；flip model + waitable object；相机 UBO persistent mapping，提交前最后一刻写。
 - **M1.17 相机时钟**（已落地，见 §5.2）：`latest_sample` 通道，相机连续求值，不参与 `alpha` 插值。
-- **M1.18 旋转 warp**：present 前按最新相机重投影；HUD/准星钉屏幕空间；洞用上一帧 color+depth 补。
-- **M1.19 预测渲染 + guard band**：按预测位置渲染再 warp 回真实视角，压 p99。
+- **M1.18 旋转 warp**（已落地数学与测试，见 §5.3）：present 前按最新相机重投影；HUD/准星钉屏幕空间。
+- **M1.19 预测渲染 + guard band**：按预测位置渲染再 warp 回真实视角，压 p99；平移 warp 和 depth 补洞也在这里。
 
 ## 5.1 M1.16 落地情况
 
@@ -131,6 +131,46 @@ adapter.submit(&mut backend, &frame)?;
 还剩一处没接：`Marker::Input` 应该直接取 `sample.sample_ns`，前提是输入时间戳
 和 `FrameClock` 的 origin 同源。下一步要么让 host 把 origin 传给输入层，要么
 让 `FrameClock` 接受一个外部时间戳作为 `Input`。
+
+## 5.3 M1.18 落地情况（旋转 warp 的数学）
+
+`trit-view-adapter::warp` 给出 CPU 参考实现，`WarpPlan::between(old, new)`：
+
+```text
+H = K_new * (R_new^T * R_old) * K_old^-1
+```
+
+**纯旋转是一个精确的单应，不需要深度缓冲，也不需要 inpainting。** 每条光线的
+起点没变，所以没有视差、没有内部露洞；唯一的破坏在画面边缘——原本在旧视场外
+的东西根本没渲染过。`guard_band()` 就是这块边缘带宽，按 NDC 给出 `[x, y]`，
+渲染三维 pass 时只要多留这么多视场就够了，shader 里也可以直接用它做边缘 clamp。
+
+实测数值（60° 垂直 FOV、16:9、yaw 12°）：`guard_band = [0.544, 0.308]`。
+纵向也有 0.31，是因为转向时角落的深度在变，画面不只做水平平移。这一点如果按
+"yaw 只会横移"去实现遮蔽带，角落会露底。
+
+约定写在模块文档里，接后端时必须对齐一次：
+
+- 相机空间右手系，`+X` 右、`+Y` 上、`+Z` 前；
+- `R = Ry(yaw) * Rx(pitch)`，yaw 正为右转、pitch 正为抬头；
+- `K = diag(f/aspect, f, 1)`，`f = 1/tan(fov_y/2)`，NDC 取 `[-1, 1]`、y 向上。
+
+这三条目前只有本仓自己的测试约束，没有和 LSSMJ 的视矩阵交叉验证过——那边一旦
+有真实渲染，第一件事是用同一个姿态渲染两帧，比 `WarpPlan` 的预测和一个已知
+世界点的位置。对不上就改这里的约定，不要改测试去迁就。
+
+覆盖到的测试：
+
+- **独立 oracle**：把同一个世界方向分别用旧、新相机直接投影，验证
+  `H * old_ndc == new_ndc`，横跨 yaw/pitch/FOV/aspect 四组参数。这条不依赖
+  warp 自己的中间量，能抓住矩阵顺序写反。
+- 反向 warp 能回到原点；FOV 变化等价于缩放；yaw 过 ±180 走最短路径；
+  aspect 非法时回落到 1 且结果保持有限。
+- guard band 与解析式（用角度减法推的）在 0.02 NDC 内一致。
+
+还没做：真正的全屏采样 pass、边缘 clamp/inpainting 策略、和真实后端的对齐验证。
+`UiItem` 本来就在屏幕空间，不参与 warp——HUD、准星、小地图走同一条路径就会"游"，
+这是 Frame Warp 那类实现里最容易翻车的地方。
 
 ## 6. 依据
 
