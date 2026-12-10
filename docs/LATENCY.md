@@ -64,12 +64,38 @@ M1.15 验收：
 - 连续跑 600 帧以上，报告能出 p50/p90/p99，CSV 可落盘。
 - 端到端 p50 与外部测量（高速相机或 Reflex 式硬件计数器）误差在 5ms 内。
 
-后续里程碑（不在 M1.15 内）：
+后续里程碑：
 
-- **M1.16 队列 + 晚锁存**：`desired_maximum_frame_latency = 1`；flip model + waitable object；相机 UBO persistent mapping，提交前最后一刻写。
+- **M1.16 队列 + 晚锁存**（引擎侧已落地，见 §5.1）：`desired_maximum_frame_latency = 1`；flip model + waitable object；相机 UBO persistent mapping，提交前最后一刻写。
 - **M1.17 相机时钟**：`InputEvent` 带时间戳，`latest_sample` 通道，相机连续求值，不参与 `alpha` 插值。
 - **M1.18 旋转 warp**：present 前按最新相机重投影；HUD/准星钉屏幕空间；洞用上一帧 color+depth 补。
 - **M1.19 预测渲染 + guard band**：按预测位置渲染再 warp 回真实视角，压 p99。
+
+## 5.1 M1.16 落地情况
+
+引擎侧（本仓）：
+
+- `trit-latency::PresentPolicy`：`queue_depth` / `vsync` / `late_latch` 三项显式化，
+  `LOW_LATENCY` 预设为 1 / off / on，`added_frames()` 直接算这条策略最多多送几帧；
+  `render_text_with_policy()` 在报告头打印策略，非低延迟时打 `warning:`。
+- `trit-view-adapter::CameraPose`：旋转与镜头从 `WorldPos` 里拆出来，`build_snapshot`
+  不再硬编码 `yaw/pitch = 0`；非法 FOV 或非有限值直接 `InvalidPose`。
+- `ViewAdapter::latch_camera_rotation(frame, pose)`：在 `build_frame` 之后、`submit` 之前
+  替换旋转和镜头，只改 `CameraState`，不动实例列表。
+
+**为什么只晚锁存旋转，不锁存位置**：`InstanceView::transform_m` 是相对相机**位置**算的。
+位置一动，整张实例表就失效，必须重建；旋转和镜头只是视图状态，提交前改是安全的。
+这和文献结论一致——只做旋转的 late warp 就拿到了大部分收益。
+
+渲染侧（不在本仓，需要 LSSMJ 的交换链所有者执行）：
+
+1. `SurfaceConfiguration::desired_maximum_frame_latency = 1`（wgpu 默认 2）。
+2. 交换链用 flip model + `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`，
+   `SetMaximumFrameLatency(1)`；不要排 vsync 队列。
+3. 相机 UBO 常驻映射（persistent mapping），在 `SubmitStart` 之后、
+   第一个 draw 之前写；写完再提交 command buffer。
+
+这三条接上之前，报告里的 `queue` 段就是队列深度的直接读数。
 
 ## 6. 依据
 

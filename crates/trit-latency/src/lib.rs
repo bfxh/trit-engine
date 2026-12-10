@@ -216,6 +216,71 @@ impl FrameTrace {
     }
 }
 
+/// Presentation settings that decide how many frames may be in flight.
+///
+/// This is the engine-side half of queue control: whoever owns the swapchain
+/// must apply the same numbers (queue depth 1, no vsync queue, late latch on),
+/// otherwise the `queue` stage in the report is where it will show up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PresentPolicy {
+    /// Frames the swapchain may queue. Low latency requires exactly 1.
+    pub queue_depth: u8,
+    /// Vertical sync. Each sync adds at least one frame of wait.
+    pub vsync: bool,
+    /// Whether the backend picks up camera rotation after command recording.
+    pub late_latch: bool,
+}
+
+impl PresentPolicy {
+    /// The preset this project targets: one frame in flight, no vsync queue.
+    pub const LOW_LATENCY: Self = Self {
+        queue_depth: 1,
+        vsync: false,
+        late_latch: true,
+    };
+
+    /// Rejects configurations a swapchain cannot honour.
+    pub fn validate(self) -> Result<(), PolicyError> {
+        if self.queue_depth == 0 {
+            return Err(PolicyError::ZeroQueueDepth);
+        }
+        Ok(())
+    }
+
+    /// Whether every low-latency condition holds.
+    pub fn is_low_latency(self) -> bool {
+        self.queue_depth == 1 && !self.vsync && self.late_latch
+    }
+
+    /// Frames of latency this policy can add on top of the frame time.
+    pub fn added_frames(self) -> u32 {
+        u32::from(self.queue_depth.saturating_sub(1)) + u32::from(self.vsync)
+    }
+}
+
+impl Default for PresentPolicy {
+    fn default() -> Self {
+        Self::LOW_LATENCY
+    }
+}
+
+/// Why a [`PresentPolicy`] was rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyError {
+    /// A swapchain cannot queue zero frames.
+    ZeroQueueDepth,
+}
+
+impl fmt::Display for PolicyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PolicyError::ZeroQueueDepth => f.write_str("queue depth must be at least 1"),
+        }
+    }
+}
+
+impl Error for PolicyError {}
+
 /// Nearest-rank percentiles of a sample set.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Percentiles {
@@ -283,8 +348,31 @@ pub struct LatencyReport {
 impl LatencyReport {
     /// Human-readable table. Milliseconds with two decimals.
     pub fn render_text(&self) -> String {
+        self.render_text_with_policy(None)
+    }
+
+    /// Table plus the presentation policy that produced it.
+    ///
+    /// Pass the policy the backend actually used: without it a deep queue is
+    /// invisible in the table until you compare `queue` against the frame time.
+    pub fn render_text_with_policy(&self, policy: Option<PresentPolicy>) -> String {
         let mut out = String::new();
-        out.push_str(&format!("latency report — {} frames\n\n", self.frames));
+        out.push_str(&format!("latency report — {} frames\n", self.frames));
+        if let Some(policy) = policy {
+            out.push_str(&format!(
+                "policy: queue depth {}, vsync {}, late latch {} — up to {} extra frame(s)\n",
+                policy.queue_depth,
+                if policy.vsync { "on" } else { "off" },
+                if policy.late_latch { "on" } else { "off" },
+                policy.added_frames()
+            ));
+            if !policy.is_low_latency() {
+                out.push_str(
+                    "warning: not a low-latency policy; the queue stage will carry the difference\n",
+                );
+            }
+        }
+        out.push('\n');
         out.push_str(&format!(
             "{:<11}{:>10}{:>10}{:>10}{:>10}{:>11}\n",
             "stage", "p50", "p90", "p99", "max", "p50 share"
@@ -559,6 +647,45 @@ mod tests {
         assert_eq!(csv.lines().count(), 1 + Stage::ALL.len() + 1);
         assert!(csv.starts_with("stage,frames,p50_ms,p90_ms,p99_ms,max_ms\n"));
         assert!(csv.contains("end_to_end,1,6.00"));
+    }
+
+    #[test]
+    fn present_policy_flags_extra_frames() {
+        assert!(PresentPolicy::default().is_low_latency());
+        assert_eq!(PresentPolicy::default().added_frames(), 0);
+        assert_eq!(PresentPolicy::default().validate(), Ok(()));
+
+        let deep = PresentPolicy {
+            queue_depth: 3,
+            vsync: true,
+            late_latch: false,
+        };
+        assert!(!deep.is_low_latency());
+        assert_eq!(deep.added_frames(), 3);
+        assert_eq!(deep.validate(), Ok(()));
+
+        let zero = PresentPolicy {
+            queue_depth: 0,
+            ..PresentPolicy::LOW_LATENCY
+        };
+        assert_eq!(zero.validate(), Err(PolicyError::ZeroQueueDepth));
+    }
+
+    #[test]
+    fn report_warns_when_policy_is_not_low_latency() {
+        let mut ring = TraceRing::new(4);
+        ring.push(trace(0, [0, 1, 2, 3, 4, 5, 6]));
+        let report = ring.report();
+
+        let quiet = report.render_text_with_policy(Some(PresentPolicy::LOW_LATENCY));
+        assert!(quiet.contains("queue depth 1"));
+        assert!(!quiet.contains("warning:"));
+
+        let loud = report.render_text_with_policy(Some(PresentPolicy {
+            queue_depth: 2,
+            ..PresentPolicy::LOW_LATENCY
+        }));
+        assert!(loud.contains("warning:"));
     }
 
     #[test]

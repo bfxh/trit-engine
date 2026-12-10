@@ -3,7 +3,7 @@
 //! This is a layout check, not a measurement. Real numbers only come from a
 //! running frame loop with markers wired to the actual pipeline.
 
-use trit_latency::{FrameTrace, TraceRing};
+use trit_latency::{FrameTrace, PresentPolicy, TraceRing};
 
 fn main() {
     let frame_ns = 8_333_333_u64; // 120 Hz
@@ -30,5 +30,9 @@ fn main() {
     }
 
     println!("SYNTHETIC DATA — format demo only, this is not a measurement.\n");
-    print!("{}", ring.report().render_text());
+    print!(
+        "{}",
+        ring.report()
+            .render_text_with_policy(Some(PresentPolicy::LOW_LATENCY))
+    );
 }

@@ -21,6 +21,59 @@ pub use lssmj_view::{
     InstanceView, SceneFrame, UiItem, ViewBackend, ViewError, ViewSnapshot, VIEW_API_VERSION,
 };
 
+/// Camera rotation and lens, sampled on its own clock instead of the world tick.
+///
+/// Position stays in [`WorldPos`] because it must be composed through the frame
+/// graph; rotation and lens are pure view state and can be replaced at the very
+/// last moment before submission.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraPose {
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub fov_y_deg: f32,
+    pub near_m: f32,
+    pub far_m: f32,
+}
+
+impl CameraPose {
+    /// Zero rotation, 60 degree vertical FOV, 0.1 m to 10 km.
+    pub const DEFAULT: Self = Self {
+        yaw_deg: 0.0,
+        pitch_deg: 0.0,
+        fov_y_deg: 60.0,
+        near_m: 0.1,
+        far_m: 10_000.0,
+    };
+
+    /// Pose with the default lens and the given rotation.
+    pub fn new(yaw_deg: f32, pitch_deg: f32) -> Self {
+        Self {
+            yaw_deg,
+            pitch_deg,
+            ..Self::DEFAULT
+        }
+    }
+
+    /// Whether every field is finite and the lens is usable.
+    pub fn is_valid(&self) -> bool {
+        self.yaw_deg.is_finite()
+            && self.pitch_deg.is_finite()
+            && self.fov_y_deg.is_finite()
+            && self.fov_y_deg > 0.0
+            && self.fov_y_deg < 180.0
+            && self.near_m.is_finite()
+            && self.near_m > 0.0
+            && self.far_m.is_finite()
+            && self.far_m > self.near_m
+    }
+}
+
+impl Default for CameraPose {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// Engine-side instance input before it is made camera-relative.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InstanceSpec {
@@ -36,6 +89,8 @@ pub enum AdapterError {
     Kernel(KernelError),
     View(ViewError),
     FrameIdExhausted,
+    /// Camera pose is non-finite or the lens is unusable.
+    InvalidPose(CameraPose),
 }
 
 impl fmt::Display for AdapterError {
@@ -44,6 +99,7 @@ impl fmt::Display for AdapterError {
             Self::Kernel(error) => write!(f, "kernel: {error}"),
             Self::View(error) => write!(f, "view: {error}"),
             Self::FrameIdExhausted => f.write_str("view frame id exhausted"),
+            Self::InvalidPose(pose) => write!(f, "invalid camera pose: {pose:?}"),
         }
     }
 }
@@ -54,6 +110,7 @@ impl Error for AdapterError {
             Self::Kernel(error) => Some(error),
             Self::View(error) => Some(error),
             Self::FrameIdExhausted => None,
+            Self::InvalidPose(_) => None,
         }
     }
 }
@@ -94,8 +151,12 @@ impl ViewAdapter {
         &self,
         tick: Tick,
         camera: WorldPos,
+        pose: CameraPose,
         instances: &[InstanceSpec],
     ) -> Result<ViewSnapshot, AdapterError> {
+        if !pose.is_valid() {
+            return Err(AdapterError::InvalidPose(pose));
+        }
         let mut views = Vec::with_capacity(instances.len());
         for spec in instances {
             let transform_m = self.graph.render_relative(camera, spec.position)?;
@@ -118,14 +179,46 @@ impl ViewAdapter {
             frame_id: view_frame,
             camera: CameraState {
                 frame: view_frame,
-                yaw_deg: 0.0,
-                pitch_deg: 0.0,
-                fov_y_deg: 60.0,
-                near_m: 0.1,
-                far_m: 10_000.0,
+                yaw_deg: pose.yaw_deg,
+                pitch_deg: pose.pitch_deg,
+                fov_y_deg: pose.fov_y_deg,
+                near_m: pose.near_m,
+                far_m: pose.far_m,
             },
             instances: views,
         })
+    }
+
+    /// Replaces camera rotation and lens right before submission.
+    ///
+    /// Rotation-only is deliberate: `InstanceView::transform_m` is camera
+    /// *position* relative, so moving the camera would invalidate every entry
+    /// and needs a rebuild. Rotation and lens are pure view state, so they can
+    /// be latched after command recording without touching the instance list.
+    ///
+    /// Returns whether anything changed.
+    pub fn latch_camera_rotation(
+        frame: &mut SceneFrame,
+        pose: CameraPose,
+    ) -> Result<bool, AdapterError> {
+        if !pose.is_valid() {
+            return Err(AdapterError::InvalidPose(pose));
+        }
+        let camera = &mut frame.snapshot.camera;
+        let changed = camera.yaw_deg != pose.yaw_deg
+            || camera.pitch_deg != pose.pitch_deg
+            || camera.fov_y_deg != pose.fov_y_deg
+            || camera.near_m != pose.near_m
+            || camera.far_m != pose.far_m;
+        if changed {
+            camera.yaw_deg = pose.yaw_deg;
+            camera.pitch_deg = pose.pitch_deg;
+            camera.fov_y_deg = pose.fov_y_deg;
+            camera.near_m = pose.near_m;
+            camera.far_m = pose.far_m;
+            frame.validate()?;
+        }
+        Ok(changed)
     }
 
     pub fn build_frame(
@@ -281,6 +374,7 @@ mod tests {
             .build_snapshot(
                 Tick(9),
                 WorldPos::new(system, Vec3Mm::new(0, 0, 0)),
+                CameraPose::default(),
                 &[spec(planet, false)],
             )
             .unwrap();
@@ -300,6 +394,7 @@ mod tests {
             .build_snapshot(
                 Tick(1),
                 WorldPos::new(system, Vec3Mm::new(0, 0, 0)),
+                CameraPose::default(),
                 &[spec(planet, true)],
             )
             .unwrap();
@@ -335,6 +430,7 @@ mod tests {
             .build_snapshot(
                 Tick(3),
                 WorldPos::new(system, Vec3Mm::new(0, 0, 0)),
+                CameraPose::default(),
                 &[spec(planet, true)],
             )
             .unwrap();
@@ -379,6 +475,98 @@ mod tests {
     }
 
     #[test]
+    fn camera_pose_reaches_the_snapshot() {
+        let (graph, system, planet) = graph();
+        let adapter = ViewAdapter::new(graph);
+        let pose = CameraPose::new(37.5, -12.0);
+        let snapshot = adapter
+            .build_snapshot(
+                Tick(1),
+                WorldPos::new(system, Vec3Mm::new(0, 0, 0)),
+                pose,
+                &[spec(planet, false)],
+            )
+            .unwrap();
+
+        assert_eq!(snapshot.camera.yaw_deg, 37.5);
+        assert_eq!(snapshot.camera.pitch_deg, -12.0);
+        assert_eq!(snapshot.camera.fov_y_deg, 60.0);
+    }
+
+    #[test]
+    fn invalid_pose_is_rejected() {
+        let (graph, system, _) = graph();
+        let adapter = ViewAdapter::new(graph);
+        let pose = CameraPose {
+            fov_y_deg: 0.0,
+            ..CameraPose::DEFAULT
+        };
+        let error = adapter
+            .build_snapshot(Tick(1), WorldPos::new(system, Vec3Mm::ZERO), pose, &[])
+            .unwrap_err();
+        assert!(matches!(error, AdapterError::InvalidPose(_)));
+    }
+
+    #[test]
+    fn late_latch_replaces_rotation_without_touching_instances() {
+        let (graph, system, planet) = graph();
+        let mut adapter = ViewAdapter::new(graph);
+        let snapshot = adapter
+            .build_snapshot(
+                Tick(1),
+                WorldPos::new(system, Vec3Mm::ZERO),
+                CameraPose::DEFAULT,
+                &[spec(planet, true)],
+            )
+            .unwrap();
+        let mut frame = adapter
+            .build_frame(snapshot, 0.5, [0.0; 4], vec![])
+            .unwrap();
+        let before = frame.snapshot.instances[0];
+
+        let changed =
+            ViewAdapter::latch_camera_rotation(&mut frame, CameraPose::new(90.0, 5.0)).unwrap();
+
+        assert!(changed);
+        assert_eq!(frame.snapshot.camera.yaw_deg, 90.0);
+        assert_eq!(frame.snapshot.camera.pitch_deg, 5.0);
+        assert_eq!(frame.snapshot.instances[0], before);
+        assert!(frame.validate().is_ok());
+
+        let again =
+            ViewAdapter::latch_camera_rotation(&mut frame, CameraPose::new(90.0, 5.0)).unwrap();
+        assert!(!again);
+    }
+
+    #[test]
+    fn late_latch_rejects_non_finite_rotation() {
+        let (graph, system, planet) = graph();
+        let mut adapter = ViewAdapter::new(graph);
+        let snapshot = adapter
+            .build_snapshot(
+                Tick(1),
+                WorldPos::new(system, Vec3Mm::ZERO),
+                CameraPose::DEFAULT,
+                &[spec(planet, false)],
+            )
+            .unwrap();
+        let mut frame = adapter
+            .build_frame(snapshot, 0.0, [0.0; 4], vec![])
+            .unwrap();
+
+        let error = ViewAdapter::latch_camera_rotation(
+            &mut frame,
+            CameraPose {
+                yaw_deg: f32::NAN,
+                ..CameraPose::DEFAULT
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, AdapterError::InvalidPose(_)));
+        assert_eq!(frame.snapshot.camera.yaw_deg, 0.0);
+    }
+
+    #[test]
     fn invalid_alpha_is_rejected() {
         let (graph, system, planet) = graph();
         let mut adapter = ViewAdapter::new(graph);
@@ -386,6 +574,7 @@ mod tests {
             .build_snapshot(
                 Tick(1),
                 WorldPos::new(system, Vec3Mm::new(0, 0, 0)),
+                CameraPose::default(),
                 &[spec(planet, false)],
             )
             .unwrap();
