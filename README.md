@@ -151,7 +151,8 @@ trit-engine/
 ├─ crates/
 │  ├─ trit-kernel/        # 无渲染、无 IO 的纯内核
 │  ├─ trit-store/         # Journal + 协调器 + 共享 reader + Snapshot v3 + CAS/GC + 冷层 catalog + 基准
-│  ├─ trit-view-adapter/  # D-03 v0：引擎→视图契约适配器 + HashBackend golden case
+│  ├─ trit-view-adapter/  # D-03 v0：引擎→视图契约适配器 + 晚锁存 + 旋转 warp + HashBackend golden case
+│  ├─ trit-latency/       # 六段延迟 marker、环形缓冲、p50/p90/p99 报告与 PresentPolicy
 │  └─ trit-headless/      # 坐标/区域验收演示 + 回归测试
 ├─ lean/                  # Lean 4 模型与证明
 ├─ scripts/dev-env.ps1    # 环境自检/修复：盘符、target-dir、git 依赖、设计文档链
@@ -162,6 +163,8 @@ trit-engine/
 │  ├─ SNAPSHOTS.md        # 文件快照格式（v1/v2 兼容 / v3 envelope）
 │  ├─ CAS-GC.md           # CAS 分块、manifest、dry-run GC 与基准
 │  ├─ COLD-DB.md          # 冷层 SQLite / DuckDB catalog 与 DB adapter 边界
+│  ├─ LATENCY.md          # 镜头延迟六段预算、marker 定义、M1.16–M1.18 落地与验收
+│  ├─ NOISE-STABILITY.md  # 噪声稳定性：判断规则与领域映射（跨项目参考，非特性）
 │  ├─ MULTI-ZONE-BENCH.md # 多 Zone / 1M 回放基准
 │  ├─ journal-bench-raw.txt
 │  ├─ commit-bench-raw.txt
@@ -256,7 +259,7 @@ origin rebase                  landing 世界坐标 before == after，preserved=
 
 ## 验收
 
-- `cargo test --workspace`：91 项通过（32 内核单测 + 1 无头演示回归 + 4 store 单测 + 5 CAS/GC + 6 cold queue + 11 CommitCoordinator + 15 Journal/lock/reader/GC + 1 multi-zone + 5 Snapshot + 2 zone GC + 1 online GC + 3 GC scheduler + 5 view-adapter）。
+- `cargo test --workspace`：108 项通过（32 内核单测 + 1 无头演示回归 + 4 store 单测 + 5 CAS/GC + 6 cold queue + 11 CommitCoordinator + 15 Journal/lock/reader/GC + 1 multi-zone + 5 Snapshot + 2 zone GC + 1 online GC + 3 GC scheduler + 13 view-adapter + 9 latency）。
 - `cargo test --workspace --features trit-store/sqlite`：96 项通过（默认 91 + 5 个 `cold.rs` SQLite 冷层测试）。
 - `cargo test -p trit-store --features duckdb --test cold_duckdb`：5 项通过（DuckDB 冷层 catalog）。
 - `cargo clippy --workspace --all-targets -- -D warnings`：通过。
