@@ -158,9 +158,20 @@ fn coordinator_reports_metrics_and_injected_sync_failure() {
 
     let result = coordinator.flush();
     assert!(result.is_err(), "injected sync must fail the flush");
+    assert!(coordinator.metrics().syncs >= 1);
+
+    // The sync thread notices the injected failure asynchronously: right after
+    // lush returns it may still be winding down, so wait for it instead of
+    // asserting on a snapshot of a moving target (this was a real CI flake).
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while coordinator.metrics().sync_alive {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "sync thread should exit after an injected failure"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
     let metrics = coordinator.metrics();
-    assert!(metrics.syncs >= 1);
-    assert!(!metrics.sync_alive);
     assert!(
         metrics.completed_commands >= 1,
         "writer should have consumed the append"

@@ -407,6 +407,46 @@ Windows（24 核，同参数）：
 没做：回放阶段的池子仍只在 `zone_replay_bench` 里（`replay_visit` 的多 Zone 入口还没有库侧版本），
 下一步把它按同样形状收进库，冷启动和回放就共用一套「取号 + 固定池 + 按 Zone 排序」的实现。
 
+## 4.11 引擎级冷启动（M1.31）：三段拆开看，发现 journal 被证了两遍
+
+`cold_open_bench` 只量 journal，`snapshot_bench` 只量快照。真正决定「开机到能应用第一条记录」
+的是三段的串联，顺序还带语义：先证 journal 拿 durable，再载快照，再要求快照不超前、且 journal 仍保有
+它对应的那段前缀，最后只放快照点之后的记录。这段接线现在在库里，叫 `cold_start_zone` /
+`cold_start_zones`（复用 §4.10 的封顶池），`ColdStart` 带三个分段耗时。
+
+windows 与 Linux 各跑一次（8 Zone，head 25k + tail 25k 条 × 128 B，快照 16 MiB/Zone）：
+
+| | Windows 24 核 | Linux 2 vCPU |
+|---|---|---|
+| 默认线程 wall | **77.0 ms**（8 线程） | **304.2 ms**（2 线程） |
+| 1 线程 wall | 295.2 ms | 520.0 ms |
+| manifest / Zone | 7.8 ms | 7.7 ms |
+| snapshot / Zone | 20.7 ms | 51.2 ms |
+| tail / Zone | 7.0 ms | 5.4 ms |
+
+两个发现，都不是猜测，都有对照：
+
+**一、`snapshot` 段里有一半不是快照的钱。** 把 `TRIT_START_SNAPSHOT_MIB` 从 16 调到 1，
+`snapshot` 段几乎不动：Windows 20.7 → 19.7 ms，Linux 51.2 → 15.0 ms。快照小 16 倍而耗时不变，
+说明这段里有个和快照大小无关的固定成本 —— 是 `validate_snapshot_meta` 又把 journal 整段走了一遍
+（`scan_segment_read_only` 全段扫描 + 段长大时再补一次 `crc32_file_prefix`）。也就是说**冷启动现在证了
+journal 两遍**：一遍 `cold_manifest`，一遍 `validate_snapshot_meta`，两遍算的是同一批前缀 CRC。
+Linux 上这笔固定账约 13–15 ms/Zone，比 manifest 那一遍还贵（因为它多读了一次前缀）。
+修法很清楚：拿已经证过的 manifest 去校验快照（封存段只比 `file_len`/`prefix_crc32`/`last_lsn`，
+O(1) 不读盘；只有仍在增长的最后一段需要按快照长度补算前缀 CRC）。留作 M1.32，先有数字再动手。
+
+**二、真正冷启动要保留 payload，页错误就回来了。** 16 MiB 快照在 `snapshot_bench` 里是 4.6 ms
+（Linux）/ 8.4 ms（Windows），因为那里每次循环都丢掉 payload，分配器反复用同一块热内存。
+冷启动必须把 8 个 Zone 的快照都留着，于是每个 16 MiB 都是第一次触碰：Linux 上 16 MiB 快照段 51.2 ms
+减去固定 15 ms 和读的 ~4.6 ms，剩下约 31 ms 基本就是首次触碰新页的成本 —— 与 §4.8 探针里
+`vec![7u8; 16 MiB]` 的 25–29 ms 对得上。Windows 便宜些（约 12 ms），但仍不可忽略。
+这条暂时不改代码：它说明「快照加载 4.4 ms」这个漂亮数字只在你把数据丢掉时成立，谁要保留谁就要付这笔账。
+
+顺手修掉一个真 flake：`commit.rs` 的 `coordinator_reports_metrics_and_injected_sync_failure` 直接在
+`flush()` 返回后断言 `!metrics.sync_alive`，可 sync 线程是异步收尾的，全量跑时偶尔还没退出就断言，
+Linux CI 上已经炸过一次（本轮 `cargo test --workspace` 就复现了，单跑 6 次全过）。改成最多等 2 s 轮询，
+断言本身（注入失败后线程必须退出）不变。
+
 ## 5. 解释与限制
 
 - 1M 条记录约 128 MiB payload，落盘约 160 MiB（含 32 B 记录头）；8 个 64 MiB segment 都没有触发轮转（每 Zone 约 19 MiB）。
