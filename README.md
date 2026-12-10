@@ -1,4 +1,4 @@
-# TRIT Engine · M0 + M1.14
+# TRIT Engine · M0 + M1.17b
 
 > 远端：[`bfxh/trit-engine`](https://github.com/bfxh/trit-engine)
 
@@ -133,6 +133,15 @@ M0 只做这件事的**地基**：把“坐标、帧、区域、时间”做成�
 - LSSMJ 侧已接 v0 无头后端：`lssmj-view-cpu`（像素参考）+ `lssmj-view-wgpu`（wgpu 30 离屏回读）；同一 `SceneFrame` 的 `pixels_hash`/`hits` 已对齐，tag `lssmj-view-backend-v0.1.0`。`lssmj-surface` 显示面 v0（surface/swapchain/resize/present + winit 示例）已接，tag `lssmj-surface-v0.1.0`；`lssmj-input` 输入路由 v0 已接 `push_input`/`drain_input`，tag `lssmj-input-v0.1.0`；本适配器暂不依赖显示面，只通过 `ViewBackend::drain_input` 消费输入批次。
 - **归属**：LSSMJ 正本 `crates/lssmj-view`（v0 类型 + `ViewBackend` + 4 个测试，零依赖）已发布 tag `lssmj-view-v0.1.0`（release commit `9423e0a`）；本 crate 通过 git 固定 rev `9423e0a` 依赖并 `pub use` 其类型，不再有第二份定义。LSSMJ 是公开仓库，依赖走 https 匿名拉取，CI 与本机都不需要 deploy key；`.cargo/config.toml` 固定 `[net] git-fetch-with-cli = true` 以保证 git 配置生效。
 
+## M1.15–M1.17b 已实现（镜头延迟链）
+
+- `crates/trit-latency`：七个 marker、六段预算（input age / sim / prepare / submit / queue / present）、`TraceRing`、p50/p90/p99 报告与 CSV、`PresentPolicy`。设计见 [`docs/LATENCY.md`](docs/LATENCY.md)。
+- `PresentPolicy::LOW_LATENCY` = 队列深度 1 / vsync off / 晚锁存 on；`added_frames()` 把策略换算成“额外几帧延迟”，不是低延迟策略时报告会告警。
+- 相机独立时基：`CameraPose` + `CameraDrive`（灵敏度、pitch 钳制 89.9°、yaw 归一化、按 `sample_ns` 去重）+ `ViewAdapter::poll_camera` 在 tick 之后、提交之前读最新样本；`latch_camera_rotation` 只改旋转与镜头，不动实例表（`transform_m` 是相机位置相对的）。
+- `TimeBase` 把本进程的 `Instant` 桥到 host 纳秒轴，`FrameClock::mark_sample` 让 `Marker::Input` 直接用样本自己的时间戳；晚锁存帧的 `input age` 结构上为 0，真实信息在 `input_lead()` 和报告的 `late latch: N/M` 行。
+- 旋转 warp：`crates/trit-view-adapter/src/warp.rs`，纯旋转单应 `H = K_new·(R_newᵀ·R_old)·K_old⁻¹`，不需要深度、不需要 inpainting，只有边缘洞；`guard_band()` 给出需额外保留的视场。
+- 渲染侧三条（`desired_maximum_frame_latency = 1`、flip model + waitable object、persistent mapped 相机 UBO）不在本仓，交换链归 LSSMJ。
+
 ## 明确不在 M0
 
 - 渲染器、D3D12/Vulkan、GPU 资源、材质、LOD、大气散射——这些归 LSSMJ，本仓不实现。
@@ -259,8 +268,8 @@ origin rebase                  landing 世界坐标 before == after，preserved=
 
 ## 验收
 
-- `cargo test --workspace`：108 项通过（32 内核单测 + 1 无头演示回归 + 4 store 单测 + 5 CAS/GC + 6 cold queue + 11 CommitCoordinator + 15 Journal/lock/reader/GC + 1 multi-zone + 5 Snapshot + 2 zone GC + 1 online GC + 3 GC scheduler + 13 view-adapter + 9 latency）。
-- `cargo test --workspace --features trit-store/sqlite`：96 项通过（默认 91 + 5 个 `cold.rs` SQLite 冷层测试）。
+- `cargo test --workspace`：121 项通过（32 内核单测 + 1 无头演示回归 + 4 store 单测 + 5 CAS/GC + 6 cold queue + 11 CommitCoordinator + 15 Journal/lock/reader/GC + 1 multi-zone + 5 Snapshot + 2 zone GC + 1 online GC + 3 GC scheduler + 20 view-adapter + 15 latency）。
+- `cargo test --workspace --features trit-store/sqlite`：126 项通过（默认 121 + 5 个 `cold.rs` SQLite 冷层测试）。
 - `cargo test -p trit-store --features duckdb --test cold_duckdb`：5 项通过（DuckDB 冷层 catalog）。
 - `cargo clippy --workspace --all-targets -- -D warnings`：通过。
 - `cargo clippy -p trit-store --features sqlite --all-targets -- -D warnings`：通过。

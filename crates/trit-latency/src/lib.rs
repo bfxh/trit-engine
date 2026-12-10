@@ -15,6 +15,13 @@
 //! multiplies by the frame time. This crate is dependency-free, allocation-light
 //! and never touches the GPU, so it can run in the frame loop, in tests, and in
 //! a replay harness.
+//!
+//! # One clock axis
+//!
+//! [`FrameTrace`] stores every marker as [`Ns`], and the first one comes from
+//! outside the process: `PointerSample::sample_ns`. [`TimeBase`] turns the
+//! process's [`Instant`] into that same host axis, so `input age` measures the
+//! sample's real staleness instead of the moment the loop noticed it.
 
 #![forbid(unsafe_code)]
 
@@ -31,6 +38,9 @@ pub type Ns = u64;
 #[repr(usize)]
 pub enum Marker {
     /// Timestamp of the freshest input sample used to build this frame.
+    ///
+    /// Taken verbatim from the sample (host clock, nanosecond), never from
+    /// "when the loop noticed it" — otherwise the age is always zero.
     Input = 0,
     /// World tick starts.
     SimStart = 1,
@@ -84,6 +94,9 @@ impl Marker {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     /// How stale the input sample already was when the tick started.
+    ///
+    /// Zero when the sample arrived after the tick started; that case is a
+    /// late-latch lead, not a staleness, and is reported separately.
     InputAge,
     /// World simulation.
     Sim,
@@ -145,6 +158,14 @@ pub enum TraceError {
     },
     /// A marker was never recorded.
     Missing(Marker),
+    /// The input sample is newer than `submit start`, so this frame cannot
+    /// have used it.
+    SampleAfterSubmit {
+        /// Timestamp of the sample.
+        input: Ns,
+        /// Timestamp of `submit start`.
+        submit: Ns,
+    },
 }
 
 impl fmt::Display for TraceError {
@@ -161,6 +182,11 @@ impl fmt::Display for TraceError {
             TraceError::Missing(marker) => {
                 write!(f, "marker '{}' was never recorded", marker.label())
             }
+            TraceError::SampleAfterSubmit { input, submit } => write!(
+                f,
+                "input sample ({input} ns) is later than submit start ({submit} ns); \
+                 it can only belong to a later frame"
+            ),
         }
     }
 }
@@ -193,6 +219,9 @@ impl FrameTrace {
     }
 
     /// Duration of one stage.
+    ///
+    /// `InputAge` is clamped at zero: with late latch the sample is often newer
+    /// than the tick, and [`FrameTrace::input_lead`] reports that case instead.
     pub fn stage(&self, stage: Stage) -> Ns {
         let (from, to) = stage.bounds();
         self.at(to).saturating_sub(self.at(from))
@@ -204,13 +233,34 @@ impl FrameTrace {
             .saturating_sub(self.at(Marker::Input))
     }
 
-    /// Checks that every marker is at least as late as its predecessor.
+    /// How much newer the sample was than the tick start.
+    ///
+    /// `Some` means the frame consumed a sample that arrived *after* the tick
+    /// began — the normal case for a late-latched camera. `None` means the
+    /// sample predates the tick and [`Stage::InputAge`] carries its staleness.
+    pub fn input_lead(&self) -> Option<Ns> {
+        let input = self.at(Marker::Input);
+        let sim_start = self.at(Marker::SimStart);
+        (input > sim_start).then(|| input - sim_start)
+    }
+
+    /// Checks marker order, allowing the sample to arrive after the tick.
+    ///
+    /// Every marker from `sim start` to `present end` must be non-decreasing.
+    /// `input` is the sample's own timestamp, so it may sit anywhere before
+    /// `submit start`: before the tick (stale sample, see [`Stage::InputAge`])
+    /// or after it (late latch, see [`FrameTrace::input_lead`]). A sample later
+    /// than `submit start` cannot have been recorded into this frame.
     pub fn validate(&self) -> Result<(), TraceError> {
-        for pair in Marker::ALL.windows(2) {
+        for pair in Marker::ALL[1..].windows(2) {
             let (earlier, later) = (pair[0], pair[1]);
             if self.at(later) < self.at(earlier) {
                 return Err(TraceError::OutOfOrder { later, earlier });
             }
+        }
+        let (input, submit) = (self.at(Marker::Input), self.at(Marker::SubmitStart));
+        if input > submit {
+            return Err(TraceError::SampleAfterSubmit { input, submit });
         }
         Ok(())
     }
@@ -343,6 +393,8 @@ pub struct LatencyReport {
     pub rows: Vec<StageRow>,
     /// Input-to-photon distribution.
     pub end_to_end: Percentiles,
+    /// Frames whose sample arrived after the tick started (late latch).
+    pub late_latch_frames: usize,
 }
 
 impl LatencyReport {
@@ -358,6 +410,12 @@ impl LatencyReport {
     pub fn render_text_with_policy(&self, policy: Option<PresentPolicy>) -> String {
         let mut out = String::new();
         out.push_str(&format!("latency report — {} frames\n", self.frames));
+        if self.late_latch_frames > 0 {
+            out.push_str(&format!(
+                "late latch: {}/{} frames sampled after tick start (input age reads 0 there by design)\n",
+                self.late_latch_frames, self.frames
+            ));
+        }
         if let Some(policy) = policy {
             out.push_str(&format!(
                 "policy: queue depth {}, vsync {}, late latch {} — up to {} extra frame(s)\n",
@@ -476,11 +534,13 @@ impl TraceRing {
     pub fn report(&self) -> LatencyReport {
         let mut per_stage: [Vec<Ns>; 6] = std::array::from_fn(|_| Vec::new());
         let mut end_to_end = Vec::with_capacity(self.frames.len());
+        let mut late_latch_frames = 0;
         for frame in &self.frames {
             for (slot, stage) in per_stage.iter_mut().zip(Stage::ALL) {
                 slot.push(frame.stage(stage));
             }
             end_to_end.push(frame.end_to_end());
+            late_latch_frames += usize::from(frame.input_lead().is_some());
         }
         let rows = Stage::ALL
             .into_iter()
@@ -494,6 +554,7 @@ impl TraceRing {
             frames: self.frames.len(),
             rows,
             end_to_end: Percentiles::from_samples(&end_to_end).unwrap_or_default(),
+            late_latch_frames,
         }
     }
 }
@@ -504,48 +565,157 @@ impl Default for TraceRing {
     }
 }
 
+/// Bridge between the host's nanosecond clock and this process's [`Instant`].
+///
+/// `PointerSample::sample_ns` is stamped by whoever owns the device, on a host
+/// clock this process cannot read directly (`QueryPerformanceCounter`,
+/// `CLOCK_MONOTONIC`, raw event timestamps …). `Instant` has no defined epoch,
+/// so it cannot produce that number on its own — but one `(Instant, host_ns)`
+/// pair captured together is enough to translate.
+///
+/// Between anchors the two oscillators are assumed to run at the same rate.
+/// At 100 ppm a 16.7 ms frame drifts about 2 ns, so re-anchoring once per frame
+/// (what [`FrameClock::begin_frame`] does) keeps the error far below anything
+/// the GPU contributes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeBase {
+    anchor: Instant,
+    anchor_ns: Ns,
+}
+
+impl TimeBase {
+    /// Base anchored at `anchor`, which the host clock read as `anchor_ns`.
+    pub fn new(anchor: Instant, anchor_ns: Ns) -> Self {
+        Self { anchor, anchor_ns }
+    }
+
+    /// Host nanoseconds at the anchor.
+    pub fn anchor_ns(&self) -> Ns {
+        self.anchor_ns
+    }
+
+    /// Re-anchors, absorbing any drift accumulated since the previous anchor.
+    pub fn rebase(&mut self, anchor: Instant, anchor_ns: Ns) {
+        self.anchor = anchor;
+        self.anchor_ns = anchor_ns;
+    }
+
+    /// Host timestamp of an [`Instant`], saturating at zero before the anchor.
+    pub fn host_ns(&self, at: Instant) -> Ns {
+        if at >= self.anchor {
+            self.anchor_ns
+                .saturating_add((at - self.anchor).as_nanos() as u64)
+        } else {
+            self.anchor_ns
+                .saturating_sub((self.anchor - at).as_nanos() as u64)
+        }
+    }
+
+    /// Host timestamp of now, as this process sees it.
+    pub fn host_ns_now(&self) -> Ns {
+        self.host_ns(Instant::now())
+    }
+}
+
+/// One recorded marker, before it is converted to the host axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mark {
+    Unset,
+    At(Instant),
+    Host(Ns),
+}
+
 /// Records markers for the frame currently in flight.
+///
+/// Every mark ends up as [`Ns`] on the [`TimeBase`]'s host axis. `FrameClock::new`
+/// anchors that axis at zero, so an unaligned clock behaves exactly like a plain
+/// stopwatch; [`FrameClock::with_time_base`] is what makes `Marker::Input`
+/// comparable with a sample's own timestamp.
 #[derive(Debug)]
 pub struct FrameClock {
-    origin: Instant,
+    base: TimeBase,
     frame_id: u64,
-    marks: [Option<Instant>; MARKER_COUNT],
+    marks: [Mark; MARKER_COUNT],
 }
 
 impl FrameClock {
-    /// Clock whose origin is now.
+    /// Clock whose origin is now, on a private zero-based axis.
     pub fn new() -> Self {
         Self::with_origin(Instant::now())
     }
 
     /// Clock sharing an existing origin, e.g. one captured at process start.
+    ///
+    /// The axis starts at zero and is unrelated to any host timestamp; use
+    /// [`FrameClock::with_time_base`] when markers must line up with samples.
     pub fn with_origin(origin: Instant) -> Self {
+        Self::with_time_base(TimeBase::new(origin, 0))
+    }
+
+    /// Clock whose markers are host timestamps.
+    pub fn with_time_base(base: TimeBase) -> Self {
         Self {
-            origin,
+            base,
             frame_id: 0,
-            marks: [None; MARKER_COUNT],
+            marks: [Mark::Unset; MARKER_COUNT],
         }
     }
 
-    /// Starts a new frame and clears previous marks.
+    /// The clock's current host-axis anchor.
+    pub fn time_base(&self) -> TimeBase {
+        self.base
+    }
+
+    /// Host timestamp this clock would give to `Instant::now()`.
+    pub fn host_ns_now(&self) -> Ns {
+        self.base.host_ns_now()
+    }
+
+    /// Starts a frame now, re-anchoring to the host clock's current reading.
     pub fn frame(&mut self, frame_id: u64) {
+        let now = Instant::now();
+        let host_now = self.base.host_ns(now);
+        self.begin_frame(frame_id, now, host_now);
+    }
+
+    /// Starts a frame at an explicit `Instant` and host timestamp.
+    ///
+    /// Re-anchor every frame with one pair captured as close together as
+    /// possible; `host_now` should be the host clock read at `now`.
+    ///
+    /// `Marker::Input` is seeded with `host_now`: a frame that consumes no new
+    /// sample has no input staleness to report, and its end-to-end then reads
+    /// "frame start to photon". [`FrameClock::mark_sample`] overrides it.
+    pub fn begin_frame(&mut self, frame_id: u64, now: Instant, host_now: Ns) {
+        self.base.rebase(now, host_now);
         self.frame_id = frame_id;
-        self.marks = [None; MARKER_COUNT];
+        self.marks = [Mark::Unset; MARKER_COUNT];
+        self.marks[Marker::Input.index()] = Mark::Host(host_now);
     }
 
     /// Records a marker at `Instant::now()`.
     pub fn mark(&mut self, marker: Marker) {
-        self.marks[marker.index()] = Some(Instant::now());
+        self.marks[marker.index()] = Mark::At(Instant::now());
     }
 
     /// Records a marker at an explicit time; used by replay and tests.
     pub fn mark_at(&mut self, marker: Marker, at: Instant) {
-        self.marks[marker.index()] = Some(at);
+        self.marks[marker.index()] = Mark::At(at);
     }
 
-    /// Records a marker `offset` after the origin; used by replay and tests.
+    /// Records a marker `offset` after the clock's origin; used by replay and tests.
     pub fn mark_after(&mut self, marker: Marker, offset: Duration) {
-        self.marks[marker.index()] = Some(self.origin + offset);
+        let at = self.base.anchor + offset;
+        self.marks[marker.index()] = Mark::At(at);
+    }
+
+    /// Records a host timestamp verbatim, with no translation.
+    ///
+    /// This is the only correct way to mark `Marker::Input`: the sample carries
+    /// its own timestamp, and re-stamping it with `Instant::now()` is what makes
+    /// `input age` read zero forever.
+    pub fn mark_sample(&mut self, marker: Marker, at_ns: Ns) {
+        self.marks[marker.index()] = Mark::Host(at_ns);
     }
 
     /// Current frame id.
@@ -557,10 +727,13 @@ impl FrameClock {
     pub fn finish(&mut self) -> Result<FrameTrace, TraceError> {
         let mut t = [0; MARKER_COUNT];
         for marker in Marker::ALL {
-            let at = self.marks[marker.index()].ok_or(TraceError::Missing(marker))?;
-            t[marker.index()] = at.saturating_duration_since(self.origin).as_nanos() as u64;
+            t[marker.index()] = match self.marks[marker.index()] {
+                Mark::Unset => return Err(TraceError::Missing(marker)),
+                Mark::At(at) => self.base.host_ns(at),
+                Mark::Host(ns) => ns,
+            };
         }
-        self.marks = [None; MARKER_COUNT];
+        self.marks = [Mark::Unset; MARKER_COUNT];
         FrameTrace::new(self.frame_id, t)
     }
 }
@@ -718,5 +891,112 @@ mod tests {
             clock.finish().unwrap_err(),
             TraceError::Missing(Marker::SimStart)
         );
+    }
+
+    fn aligned_clock(anchor_ns: Ns) -> (FrameClock, Instant) {
+        let t0 = Instant::now();
+        let mut clock = FrameClock::with_time_base(TimeBase::new(t0, anchor_ns));
+        clock.begin_frame(1, t0, anchor_ns);
+        (clock, t0)
+    }
+
+    fn mark_pipeline(clock: &mut FrameClock, t0: Instant) {
+        for (marker, ms) in [
+            (Marker::SimStart, 2),
+            (Marker::SimEnd, 6),
+            (Marker::SubmitStart, 7),
+            (Marker::SubmitEnd, 8),
+            (Marker::PresentStart, 9),
+            (Marker::PresentEnd, 16),
+        ] {
+            clock.mark_at(marker, t0 + Duration::from_millis(ms));
+        }
+    }
+
+    #[test]
+    fn time_base_translates_both_directions() {
+        let anchor = Instant::now();
+        let base = TimeBase::new(anchor, 1_000);
+        assert_eq!(base.host_ns(anchor), 1_000);
+        assert_eq!(base.host_ns(anchor + Duration::from_micros(3)), 4_000);
+        // Before the anchor it saturates instead of wrapping.
+        assert_eq!(base.host_ns(anchor - Duration::from_micros(2)), 0);
+    }
+
+    #[test]
+    fn input_marker_keeps_the_sample_timestamp() {
+        let (mut clock, t0) = aligned_clock(10_000_000_000);
+        // The sample was taken 4 ms before the frame began.
+        clock.mark_sample(Marker::Input, 9_996_000_000);
+        mark_pipeline(&mut clock, t0);
+
+        let frame = clock.finish().unwrap();
+        assert_eq!(frame.at(Marker::Input), 9_996_000_000);
+        assert_eq!(frame.stage(Stage::InputAge), 6_000_000);
+        assert_eq!(frame.end_to_end(), 20_000_000);
+        assert_eq!(frame.input_lead(), None);
+    }
+
+    #[test]
+    fn sample_after_tick_start_is_a_late_latch_lead() {
+        let (mut clock, t0) = aligned_clock(10_000_000_000);
+        clock.mark_sample(Marker::Input, 10_003_000_000);
+        mark_pipeline(&mut clock, t0);
+
+        let frame = clock.finish().unwrap();
+        assert_eq!(frame.stage(Stage::InputAge), 0);
+        assert_eq!(frame.input_lead(), Some(1_000_000));
+        assert_eq!(frame.end_to_end(), 13_000_000);
+
+        // The stages overlap the lead, so they sum to end-to-end plus the lead.
+        let sum: Ns = Stage::ALL.into_iter().map(|s| frame.stage(s)).sum();
+        assert_eq!(sum, frame.end_to_end() + 1_000_000);
+    }
+
+    #[test]
+    fn sample_after_submit_start_is_rejected() {
+        let (mut clock, t0) = aligned_clock(10_000_000_000);
+        clock.mark_sample(Marker::Input, 10_008_000_000);
+        mark_pipeline(&mut clock, t0);
+
+        assert_eq!(
+            clock.finish().unwrap_err(),
+            TraceError::SampleAfterSubmit {
+                input: 10_008_000_000,
+                submit: 10_007_000_000,
+            }
+        );
+    }
+
+    #[test]
+    fn frame_without_a_new_sample_starts_at_the_anchor() {
+        let (mut clock, t0) = aligned_clock(4_000_000_000);
+        for (marker, ms) in [
+            (Marker::SimStart, 0),
+            (Marker::SimEnd, 3),
+            (Marker::SubmitStart, 4),
+            (Marker::SubmitEnd, 5),
+            (Marker::PresentStart, 6),
+            (Marker::PresentEnd, 11),
+        ] {
+            clock.mark_at(marker, t0 + Duration::from_millis(ms));
+        }
+
+        let frame = clock.finish().unwrap();
+        assert_eq!(frame.at(Marker::Input), 4_000_000_000);
+        assert_eq!(frame.stage(Stage::InputAge), 0);
+        assert_eq!(frame.end_to_end(), 11_000_000);
+    }
+
+    #[test]
+    fn report_counts_late_latch_frames() {
+        let mut ring = TraceRing::new(4);
+        ring.push(trace(0, [0, 0, 4, 5, 6, 7, 14]));
+        // Sample at 2 arrives after the tick started at 0, before submit at 5.
+        ring.push(trace(1, [2, 0, 4, 5, 6, 7, 14]));
+
+        let report = ring.report();
+        assert_eq!(report.late_latch_frames, 1);
+        assert!(report.render_text().contains("late latch: 1/2"));
     }
 }

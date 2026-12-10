@@ -349,12 +349,30 @@ impl ViewAdapter {
     /// Call after the world tick and immediately before
     /// [`ViewAdapter::latch_camera_rotation`]; waiting for `drain_input` instead
     /// would cost up to a full tick of camera latency.
-    pub fn poll_camera<B: ViewBackend>(&self, backend: &B, drive: &mut CameraDrive) -> CameraPose {
-        if let Some(sample) = backend.latest_pointer() {
-            drive.apply(sample);
+    ///
+    /// [`CameraPoll::sample`] is the sample this frame actually consumed. Pass
+    /// its `sample_ns` to `FrameClock::mark_sample(Marker::Input, ..)` before the
+    /// remaining markers: the sample carries the timestamp, the loop must not
+    /// re-stamp it with "when I noticed it", or `input age` reads zero forever.
+    pub fn poll_camera<B: ViewBackend>(&self, backend: &B, drive: &mut CameraDrive) -> CameraPoll {
+        let sample = backend
+            .latest_pointer()
+            .filter(|sample| drive.apply(*sample));
+        CameraPoll {
+            pose: drive.pose(),
+            sample,
         }
-        drive.pose()
     }
+}
+
+/// Outcome of one [`ViewAdapter::poll_camera`] call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraPoll {
+    /// Pose after consuming whatever the backend had.
+    pub pose: CameraPose,
+    /// The sample this poll consumed, or `None` when nothing new arrived
+    /// (no sample, a replayed `sample_ns`, or a non-finite delta).
+    pub sample: Option<PointerSample>,
 }
 
 /// Deterministic fake backend used by the golden case. A real LSSMJ backend
@@ -712,16 +730,19 @@ mod tests {
     fn poll_camera_reads_the_backend_sample() {
         let (graph, _, _) = graph();
         let adapter = ViewAdapter::new(graph);
-        let backend = HashBackend::default().with_pointer(PointerSample::new(1, 50.0, -25.0));
+        let backend = HashBackend::default().with_pointer(PointerSample::new(7, 50.0, -25.0));
         let mut drive = CameraDrive::new(0.2, 80.0);
 
-        let pose = adapter.poll_camera(&backend, &mut drive);
-        assert!((pose.yaw_deg - 10.0).abs() < 1e-4);
-        assert!((pose.pitch_deg - 5.0).abs() < 1e-4);
+        let poll = adapter.poll_camera(&backend, &mut drive);
+        assert!((poll.pose.yaw_deg - 10.0).abs() < 1e-4);
+        assert!((poll.pose.pitch_deg - 5.0).abs() < 1e-4);
+        // The consumed sample is handed back so the frame can mark its timestamp.
+        assert_eq!(poll.sample.map(|s| s.sample_ns), Some(7));
 
         // Polling again before the device produces a new sample must not move it.
         let again = adapter.poll_camera(&backend, &mut drive);
-        assert_eq!(pose, again);
+        assert_eq!(poll.pose, again.pose);
+        assert_eq!(again.sample, None);
     }
 
     #[test]

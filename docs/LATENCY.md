@@ -20,7 +20,7 @@
 
 | Marker | 语义 | 现在应该打在哪 |
 |---|---|---|
-| `Input` | 本帧用的最新输入样本时间 | 输入线程写入 `latest_sample` 的时刻，不是 `drain_input` 的时刻 |
+| `Input` | 本帧用的最新输入样本时间 | 设备给样本打的时间戳本身（`sample_ns`），不是循环看见它的时刻；见 §5.4 |
 | `SimStart` | 世界 tick 开始 | `WorldTime::advance()` 之前 |
 | `SimEnd` | 世界 tick 结束 | tick 之后、`build_snapshot` 之前 |
 | `SubmitStart` | 相机矩阵定稿、开始录制命令 | `ViewAdapter::build_frame` 之后 |
@@ -60,7 +60,8 @@ cargo run -p trit-latency --example report_format_demo
 
 M1.15 验收：
 
-- 六段都有人打点，`FrameTrace` 校验通过（marker 单调）。
+- 六段都有人打点，`FrameTrace` 校验通过（`SimStart` 起单调；`Input` 允许晚于
+  `SimStart`，但不得晚于 `SubmitStart`）。
 - 连续跑 600 帧以上，报告能出 p50/p90/p99，CSV 可落盘。
 - 端到端 p50 与外部测量（高速相机或 Reflex 式硬件计数器）误差在 5ms 内。
 
@@ -68,6 +69,7 @@ M1.15 验收：
 
 - **M1.16 队列 + 晚锁存**（引擎侧已落地，见 §5.1）：`desired_maximum_frame_latency = 1`；flip model + waitable object；相机 UBO persistent mapping，提交前最后一刻写。
 - **M1.17 相机时钟**（已落地，见 §5.2）：`latest_sample` 通道，相机连续求值，不参与 `alpha` 插值。
+- **M1.17b 输入时钟同源**（已落地，见 §5.4）：`TimeBase` 把 `Instant` 桥到 host 纳秒轴，`Input` 直接用 `sample_ns`。
 - **M1.18 旋转 warp**（已落地数学与测试，见 §5.3）：present 前按最新相机重投影；HUD/准星钉屏幕空间。
 - **M1.19 预测渲染 + guard band**：按预测位置渲染再 warp 回真实视角，压 p99；平移 warp 和 depth 补洞也在这里。
 
@@ -128,9 +130,7 @@ adapter.submit(&mut backend, &frame)?;
 注意 `build_frame` 用到的 snapshot 仍然只带 tick 时的姿态，最终画面用的是
 `poll_camera` 之后锁存的姿态——这正是把相机从 tick 时基里摘出来的意思。
 
-还剩一处没接：`Marker::Input` 应该直接取 `sample.sample_ns`，前提是输入时间戳
-和 `FrameClock` 的 origin 同源。下一步要么让 host 把 origin 传给输入层，要么
-让 `FrameClock` 接受一个外部时间戳作为 `Input`。
+还剩一处没接：`Marker::Input` 应该直接取 `sample.sample_ns`。这一点在 5.4 收了。
 
 ## 5.3 M1.18 落地情况（旋转 warp 的数学）
 
@@ -171,6 +171,63 @@ H = K_new * (R_new^T * R_old) * K_old^-1
 还没做：真正的全屏采样 pass、边缘 clamp/inpainting 策略、和真实后端的对齐验证。
 `UiItem` 本来就在屏幕空间，不参与 warp——HUD、准星、小地图走同一条路径就会"游"，
 这是 Frame Warp 那类实现里最容易翻车的地方。
+
+## 5.4 M1.17b 落地情况（输入时钟与帧时钟同源）
+
+这是 M1.17 留下的那半句：`Marker::Input` 改成用样本自己的时间戳。
+
+**为什么不能直接写。** `FrameTrace` 里所有 marker 都是 `u64` 纳秒，而
+`sample_ns` 由设备侧（`QueryPerformanceCounter`、`CLOCK_MONOTONIC`、原始事件
+时间戳）打，`Instant` 没有定义纪元，两者不能相加。硬用 `Instant::now()` 给
+`Input` 打点，结果就是 `input age` 永远接近 0——表装上了，量的是"循环什么时候
+看见样本"，不是"样本有多旧"。这是打点类工具最典型的假数据。
+
+**桥接。** `trit_latency::TimeBase` 只需一对同时刻的 `(Instant, host_ns)`：
+
+```rust
+let base = TimeBase::new(Instant::now(), host.now_ns());
+let mut clock = FrameClock::with_time_base(base);
+```
+
+每帧 `begin_frame(frame_id, now, host_now)` 重锚一次。两次锚点之间按同频处理：
+100 ppm 的晶振在一个 16.7 ms 帧里漂约 2 ns，比 GPU 抖动小两个数量级，而重锚把
+这点漂移也吃掉了。开环的 `FrameClock::new()` 锚在 0，行为和之前的秒表完全一致，
+所以老用法不会静默变义。
+
+**帧内顺序**变成：
+
+```rust
+clock.begin_frame(frame_id, Instant::now(), host.now_ns());
+// … tick …
+let poll = adapter.poll_camera(&backend, &mut drive);
+if let Some(sample) = poll.sample {
+    clock.mark_sample(Marker::Input, sample.sample_ns);   // 原样，不换算
+}
+ViewAdapter::latch_camera_rotation(&mut frame, poll.pose)?;
+clock.mark(Marker::SubmitStart);
+```
+
+`poll_camera` 现在返回 `CameraPoll { pose, sample }`：`sample` 是这一帧真正
+吃进去的那个样本（`None` = 没新样本 / 重复 / 非法）。没有它，调用方只能拿
+`latest_pointer()` 再读一次，而那是**快照不是队列**，第二次读可能已经是下一个
+样本了，`Input` 就会指向一个本帧没用过的时间戳。
+
+**语义上的两个改动**，都在 `FrameTrace::validate` 里：
+
+1. `Input` 允许晚于 `SimStart`。晚锁存的正常形态就是"tick 开始后才拿到样本"，
+   强行要求 `Input <= SimStart` 会把最该测的那条路径判成非法。
+2. `Input` 必须不晚于 `SubmitStart`，否则报 `SampleAfterSubmit`——提交都记完了，
+   这个样本不可能进这一帧，是时间戳接错了。
+
+`InputAge` 在这类帧上读到 0（结构上如此，不是丢数据），真实信息在
+`FrameTrace::input_lead()` 和报告里的 `late latch: N/M frames` 一行。恒等式：
+`Σ stages = end_to_end + input_lead`。`end_to_end` 仍然是
+`PresentEnd - Input`，所以晚锁存不会让"输入到光子"变小，只是把重叠部分从
+`input age` 挪到了 lead 上。
+
+还没验证的：`host.now_ns()` 与 `Instant::now()` 之间那一对读数本身的误差。
+真实 host 应该在同一处连续读两个钟，误差约几十纳秒；本仓只有合成时间戳的测试，
+第一个真实后端接上时要先量这一项，否则 `input age` 的绝对值不可信（相对趋势仍然可用）。
 
 ## 6. 依据
 
