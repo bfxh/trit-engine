@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+mod camera_feel;
 mod predict;
 mod predict_eval;
 mod warp;
@@ -21,6 +22,9 @@ use std::fmt;
 
 use trit_kernel::prelude::*;
 
+pub use camera_feel::{
+    evaluate as evaluate_feel, FeelReport, Filter, Trace, DEFAULT_SENSITIVITY_DEG_PER_PX,
+};
 pub use lssmj_view::{
     interpolate, AssetId, CameraState, EntityId, FrameOutput, HitEntry, InputEvent, InputKind,
     InstanceView, PointerSample, SceneFrame, UiItem, ViewBackend, ViewError, ViewSnapshot,
