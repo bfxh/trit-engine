@@ -260,6 +260,49 @@ Windows（24 核）对照：默认就是 8 线程，wall 95.6 ms / 10.5M rec/s�
 没做：引擎里还没有「多 Zone 一起冷启动/回放」的入口（现在只有 bench 和逐 Zone 的 `JournalReader`），
 等那个入口出现时，同样的 `min(zones, cores)` 要写进去，而不是写在各调用点。
 
+## 4.7 快照读写（M1.27）：CRC 在 MiB 尺度上翻身，加载里还有一次整块拷贝
+
+`cold_open_bench` 只覆盖 journal。冷启动的另一半是快照：`FileSnapshotStore::put_with_meta`
+（临时文件 + `sync_data` + rename）与 `get_with_meta`（header + manifest + payload + CRC）。
+新增 `examples/snapshot_bench.rs`，8 Zone × 16 MiB，分三段计时：`put`、`get`、`raw`
+（对同一个 `.snap` 只做 `fs::read`，不解析不校验）。
+
+Windows（24 核，页缓存热）：
+
+| 段 | wall | p50/Zone |
+|---|---|---|
+| put | 267–298 MiB/s | 40–48 ms |
+| get | 907–924 MiB/s | 16.2–16.4 ms |
+| raw | 2207–2220 MiB/s | 5.3 ms |
+
+Linux（2 vCPU，overlay）：
+
+| 段 | wall | p50/Zone |
+|---|---|---|
+| put | 288–360 MiB/s | 32–44 ms |
+| get（slicing-by-8） | 196–205 MiB/s | **76.9–80.4 ms** |
+| get（`crc-hw`） | 238–247 MiB/s | **65.0–68.5 ms** |
+| raw | 2280–2470 MiB/s | 3.2–3.7 ms |
+
+两件事由此定下来：
+
+1. **CRC 的账在 MiB 尺度上翻了。** M1.24 否掉 `crc32fast` 是因为 164 B 的记录上它只快 10%；
+   16 MiB 的快照上 `get - raw` 是 11–12 ms（Windows）/ 73–77 ms（Linux），CRC 占加载的七到九成。
+   所以加了 `crc-hw` feature（默认关，`[dep:crc32fast]`，pclmulqdq），值逐位不变、磁盘格式不动：
+   Windows 17.4–19.0 → 10.8–11.3 ms，Linux 76.9–80.4 → 65.0–68.5 ms。
+   `cold_manifest` 也跟着受益（125k×128 B ≈ 20 MiB/Zone）：19.4–20.3 → 15.7–15.9 ms。
+2. **Linux 上 `get` 剩下的 65 ms 里，最大的一项不是 CRC，是那次 `Arc::from(Vec<u8>)`。**
+   `Arc<[u8]>` 不能接管已有的 `Vec` 缓冲，只能新分配再整块拷贝。`/tmp/probe` 直接量（16 MiB）：
+   `vec![7u8; n]` 25.5–28.8 ms、`Arc::new(Vec)` **0.00 ms**、拷进 `Arc<[u8]>` 57–65 ms。
+   也就是说加载路径里有两次 16 MiB 的分配+写，其中第二次纯属为了换个容器类型。
+
+顺带一条被证伪的猜测，留作记录：把 `get` 的 `vec![0u8; len]` + `read_exact` 换成
+`Vec::with_capacity` + `Take::read_to_end`（想省掉一次 memset），结果 `get` 反而 16.2 → 18.8 ms ——
+`read_to_end` 的分块读比一次大 `read` 慢，代码已回退，只在源码里留下这条注释。
+
+没做（下一步）：把 `Snapshot::payload` 从 `Arc<[u8]>` 换成 `Arc<Vec<u8>>`（`Arc::new(Vec)` 零拷贝，
+解引用用法不变），加载路径就只剩一次分配；这会动公开类型，和 §4.4 里 `Record` 的 arena 借用是同一类决定。
+
 ## 5. 解释与限制
 
 - 1M 条记录约 128 MiB payload，落盘约 160 MiB（含 32 B 记录头）；8 个 64 MiB segment 都没有触发轮转（每 Zone 约 19 MiB）。
