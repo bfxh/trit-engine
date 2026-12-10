@@ -16,7 +16,9 @@ authors = ["bfxh"]
 
 [workspace.dependencies]
 trit-kernel = { path = "crates/trit-kernel" }
-trit-store = { path = "crates/trit-store" }
+# trit-store 本身是 workspace 成员，没有成员反向依赖它；
+# 留在这里会触发 cargo::unused_workspace_dependencies 警告，需要时再加回。
+# trit-store = { path = "crates/trit-store" }
 
 [profile.release]
 lto = "thin"

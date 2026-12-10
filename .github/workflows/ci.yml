@@ -10,6 +10,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      # lssmj-view 是 ssh://git@github.com/bfxh/LSSMJ.git 的固定 rev 依赖，CI 必须能拉。
+      # 在仓库 Secret 里配好 LSSMJ_DEPLOY_KEY（LSSMJ 的只读 deploy key）后这一步才生效；
+      # 没配就跳过，随后 cargo 会在 fetch 阶段报 permission denied (publickey) —— 这是缺 secret 的提示。
+      # 本仓 .cargo/config.toml 已固定 [net] git-fetch-with-cli = true，cargo 会走系统 ssh，
+      # 才能用到这个 agent（以及 action 自动写入的 known_hosts）。
+      - name: Load LSSMJ deploy key
+        if: ${{ env.LSSMJ_DEPLOY_KEY != '' }}
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-key: ${{ env.LSSMJ_DEPLOY_KEY }}
+        env:
+          LSSMJ_DEPLOY_KEY: ${{ secrets.LSSMJ_DEPLOY_KEY }}
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

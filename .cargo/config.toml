@@ -1,3 +1,10 @@
-# 本工程编译输出只放 SSD。F: 是机械存储盘，禁止用于 cargo build/test/bench。
+# 本工程编译输出只放 SSD。F: 是机械盘，禁止用于 cargo build/test/bench。
+# 换机器时若该盘不存在：pwsh -File scripts/dev-env.ps1 -Fix  会自动改盘符并建目录。
 [build]
 target-dir = "D:/cargo-target/trit-engine"
+
+# lssmj-view 走 git+ssh 拉取。用系统 git 而不是内置 libgit2，
+# 这样 ~/.ssh/config、known_hosts、credential helper、全局 url.insteadOf 才会生效。
+# 否则最常见的报错是「Host key verification failed」或「authentication required」。
+[net]
+git-fetch-with-cli = true

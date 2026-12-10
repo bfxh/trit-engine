@@ -131,7 +131,7 @@ M0 只做这件事的**地基**：把“坐标、帧、区域、时间”做成�
 - `ViewBackend` trait + `HashBackend` 假后端，用于 golden case：同一 `SceneFrame` 两次提交 hash 一致、命中表一致。
 - 5 个测试：相机相对位置（含帧合成）、frame id 递增 + alpha 插值、确定性 + 命中表、非法 alpha 拒绝、`drain_input` 一次取空。
 - LSSMJ 侧已接 v0 无头后端：`lssmj-view-cpu`（像素参考）+ `lssmj-view-wgpu`（wgpu 30 离屏回读）；同一 `SceneFrame` 的 `pixels_hash`/`hits` 已对齐，tag `lssmj-view-backend-v0.1.0`。`lssmj-surface` 显示面 v0（surface/swapchain/resize/present + winit 示例）已接，tag `lssmj-surface-v0.1.0`；`lssmj-input` 输入路由 v0 已接 `push_input`/`drain_input`，tag `lssmj-input-v0.1.0`；本适配器暂不依赖显示面，只通过 `ViewBackend::drain_input` 消费输入批次。
-- **归属**：LSSMJ 正本 `crates/lssmj-view`（v0 类型 + `ViewBackend` + 4 个测试，零依赖）已发布 tag `lssmj-view-v0.1.0`（release commit `9423e0a`）；本 crate 通过 git 固定 rev `9423e0a` 依赖并 `pub use` 其类型，不再有第二份定义。跨仓拉取需要 SSH 权限（或 `CARGO_NET_GIT_FETCH_WITH_CLI=true`）；engine 仓 CI 需配置 LSSMJ 的只读 deploy key，否则拉不到依赖。
+- **归属**：LSSMJ 正本 `crates/lssmj-view`（v0 类型 + `ViewBackend` + 4 个测试，零依赖）已发布 tag `lssmj-view-v0.1.0`（release commit `9423e0a`）；本 crate 通过 git 固定 rev `9423e0a` 依赖并 `pub use` 其类型，不再有第二份定义。跨仓拉取需要 SSH 权限（`.cargo/config.toml` 已固定 `[net] git-fetch-with-cli = true`）；engine 仓 CI 需配置 LSSMJ 的只读 deploy key，否则拉不到依赖。
 
 ## 明确不在 M0
 
@@ -154,6 +154,7 @@ trit-engine/
 │  ├─ trit-view-adapter/  # D-03 v0：引擎→视图契约适配器 + HashBackend golden case
 │  └─ trit-headless/      # 坐标/区域验收演示 + 回归测试
 ├─ lean/                  # Lean 4 模型与证明
+├─ scripts/dev-env.ps1    # 环境自检/修复：盘符、target-dir、git 依赖、设计文档链
 ├─ docs/
 │  ├─ M0.md               # 验收记录、失败修复、边界
 │  ├─ STORAGE-M1.5.md     # Journal / CommitCoordinator 总设计
@@ -168,6 +169,41 @@ trit-engine/
 │  └─ zone-replay-bench-raw.txt
 └─ .github/workflows/ci.yml
 ```
+
+## 环境自检（换机器先跑这个）
+
+这台机器之外有三样东西是机器相关的，换机后 `cargo test --workspace` 常直接报错。一条命令体检并修复：
+
+```powershell
+pwsh -File scripts/dev-env.ps1        # 只体检
+pwsh -File scripts/dev-env.ps1 -Fix   # 顺带修：盘符、目录、缺失文档
+pwsh -File scripts/dev-env.ps1 -Fix -Test
+```
+
+它检查四件事：
+
+| 检查 | 典型故障 | 处理 |
+|---|---|---|
+| `cargo` / `rustc` 版本 | 低于 `rust-version = 1.89` | `rustup update` |
+| `.cargo/config.toml` 的 `target-dir` | 换机后 D: 盘不存在，报「系统找不到指定的路径」 | `-Fix` 选一个剩余 > 10 GB 的盘改写并建目录 |
+| `lssmj-view` 的 git+ssh 依赖 | 没有 SSH 私钥 / GitHub host key 未信任 / 全局 `insteadOf` 把 https 又改写回 ssh | 见下 |
+| README 引用的 `../design/...` | 只拷了 `code/`，同级的 `design/` 没带上 | `-Fix` 从常见位置复制正本，找不到就建明确标注的占位 |
+
+**lssmj-view 拉不到时，按优先级：**
+
+1. SSH（正路）：`ssh-keygen -t ed25519`，公钥加到 LSSMJ 仓库 Deploy keys；`ssh -T git@github.com` 首次确认 host key。
+2. HTTPS：`pwsh -File scripts/dev-env.ps1 -UseHttps`，只在 `.git/config` 内把 `ssh://git@github.com/` 改写成 `https://github.com/`，不动全局；私有仓需要 https 凭据。
+   注意：全局若配了 `url."git@github.com:".insteadOf = https://github.com/`，「换成 https 地址」会被 git 又改写回 ssh —— 这正是某些机器上改地址无效的原因。
+
+**完全离线**（不改 `Cargo.toml`，也不需要网络）：
+
+```powershell
+cargo test --workspace --config 'paths=["E:/LSSMJ-input-tag/crates/lssmj-view"]'
+```
+
+`paths` 只在本次命令生效；`Cargo.toml` 里的 `rev = 9423e0a` 仍是唯一事实源，别换成路径或 tag。离线覆盖只有在本地检出内容等于该 rev 时才可信（本机的 `E:\LSSMJ-input-tag` 与 pin 并不一致，只适合临时排查）。
+
+`.cargo/config.toml` 已固定 `[net] git-fetch-with-cli = true`，让 cargo 走系统 git，`~/.ssh/config`、`known_hosts`、凭据助手、`insteadOf` 才会生效。
 
 ## 运行
 
