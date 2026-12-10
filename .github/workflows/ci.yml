@@ -26,6 +26,9 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
         run: cargo test --workspace
+      # crc-hw 默认开；这一趟保证 slicing-by-8 那条路径也真的被编译和执行到。
+      - name: Tests (software CRC)
+        run: cargo test --workspace --features trit-store/crc-soft
 
   lean:
     name: Lean model

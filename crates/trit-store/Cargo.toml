@@ -8,13 +8,23 @@ authors.workspace = true
 description = "M1.14 hot-path storage: segmented journal, commit coordinator, online snapshots, online zone GC, GC scheduler, CAS/GC, cold queue, cold batch transactions, SQLite/DuckDB cold catalogs, multi-zone replay benchmark"
 
 [features]
-default = []
+# crc-hw is on by default: on MiB-scale snapshots the software path costs ~12 ms
+# per 16 MiB of load (docs/MULTI-ZONE-BENCH.md §4.8). Opt out with crc-soft.
+default = ["crc-hw"]
 sqlite = ["dep:rusqlite"]
 duckdb = ["dep:duckdb", "duckdb/bundled"]
 postgres = ["dep:postgres"]
-# Hardware-assisted CRC32 (pclmulqdq). Bit-identical results, so it is a pure
-# speed switch: journal records do not care (164 B), MiB-scale snapshots do.
+# Hardware-assisted CRC32 (pclmulqdq). Bit-identical results, so it is purely a
+# speed switch: 164 B journal records do not care, MiB-scale snapshots do (~2.7x).
 crc-hw = ["dep:crc32fast"]
+# Opt back into slicing-by-8 even though crc-hw is a default feature:
+# --features trit-store/crc-soft (used by CI and by the cross-check test).
+crc-soft = []
+
+[lints.cargo]
+# crc32fast is enabled by the default crc-hw feature; under crc-soft it is
+# intentionally compiled-but-unused, which is a valid configuration, not a bug.
+unused_dependencies = "allow"
 
 [dependencies]
 trit-kernel.workspace = true

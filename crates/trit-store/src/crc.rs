@@ -80,10 +80,11 @@ pub(crate) fn crc32(bytes: &[u8]) -> u32 {
     crc32_parts(&[bytes])
 }
 
-/// With `crc-hw` this is the pclmulqdq implementation; without it, slicing-by-8.
+/// With `crc-hw` (default) this is the pclmulqdq implementation; with `crc-soft`
+/// or without the feature it is slicing-by-8.
 /// Both are CRC32/IEEE with the same init and final xor, so the value is
 /// identical either way and nothing on disk changes when the feature flips.
-#[cfg(not(feature = "crc-hw"))]
+#[cfg(any(not(feature = "crc-hw"), feature = "crc-soft"))]
 pub(crate) fn crc32_parts(parts: &[&[u8]]) -> u32 {
     let mut crc = 0xFFFF_FFFF;
     for part in parts {
@@ -92,7 +93,7 @@ pub(crate) fn crc32_parts(parts: &[&[u8]]) -> u32 {
     crc ^ 0xFFFF_FFFF
 }
 
-#[cfg(feature = "crc-hw")]
+#[cfg(all(feature = "crc-hw", not(feature = "crc-soft")))]
 pub(crate) fn crc32_parts(parts: &[&[u8]]) -> u32 {
     let mut hasher = crc32fast::Hasher::new();
     for part in parts {
@@ -111,11 +112,11 @@ pub(crate) fn record_crc(lsn: u64, len: u32, payload: &[u8]) -> u32 {
 /// Incremental CRC32 for one-pass readers: feed bytes as they are read, close
 /// once with [`Crc32::finish`]. Same polynomial/init/final-xor as [`crc32_parts`],
 /// so a hasher fed the whole file in chunks equals a CRC of the file prefix.
-#[cfg(not(feature = "crc-hw"))]
+#[cfg(any(not(feature = "crc-hw"), feature = "crc-soft"))]
 #[derive(Clone, Copy)]
 pub(crate) struct Crc32(u32);
 
-#[cfg(not(feature = "crc-hw"))]
+#[cfg(any(not(feature = "crc-hw"), feature = "crc-soft"))]
 impl Crc32 {
     pub(crate) fn new() -> Self {
         Self(0xFFFF_FFFF)
@@ -130,10 +131,10 @@ impl Crc32 {
     }
 }
 
-#[cfg(feature = "crc-hw")]
+#[cfg(all(feature = "crc-hw", not(feature = "crc-soft")))]
 pub(crate) struct Crc32(crc32fast::Hasher);
 
-#[cfg(feature = "crc-hw")]
+#[cfg(all(feature = "crc-hw", not(feature = "crc-soft")))]
 impl Crc32 {
     pub(crate) fn new() -> Self {
         Self(crc32fast::Hasher::new())

@@ -332,10 +332,34 @@ Windows（24 核）：
 顺序反过来做（先换 payload 再加 `crc-hw`）会得到同一组数字，但会少一次误判。
 
 现在的账很干净：Linux `crc-hw` 加载 16 MiB = raw 3.0 + CRC 1.4 + header/manifest ≈ 4.4 ms，
-已经贴着文件系统读的下限；software 还差 10 ms，这是「默认关 `crc-hw`」的代价。
+已经贴着文件系统读的下限；software 还差 10 ms —— M1.29 起这个差额默认不付了（见 §4.9）。
 Windows 侧 `put` 变慢（40 → 300 ms/Zone，45 MiB/s）是这台机当时的磁盘负载，不是本次改动 —— 同一份代码在
 负载低时是 267–298 MiB/s，`fsync` 段（临时文件 + `sync_data` + rename）对宿主 I/O 极敏感，
 跨时段比较 put 数字没有意义，只能同一次会话内比。
+
+## 4.9 默认值翻过来：`crc-hw` 默认开，`crc-soft` 作为退路（M1.29）
+
+§4.8 的数字定了结论，这里只改默认值：
+
+- `crates/trit-store/Cargo.toml`：`default = ["crc-hw"]`；新增 `crc-soft = []`。
+- `crc.rs` 的两个分支改成 `all(feature = "crc-hw", not(feature = "crc-soft"))`（pclmulqdq）
+  与 `any(not(feature = "crc-hw"), feature = "crc-soft")`（slicing-by-8），所以三种写法都能落到想要的那条：
+  默认 → 硬件；`--features trit-store/crc-soft` → 软件（覆盖默认）；`--no-default-features` → 软件。
+- `[lints.cargo] unused_dependencies = "allow"`：`crc-soft` 下 `crc32fast` 被编译但不被引用，
+  这是合法配置而不是漏依赖，否则每次软件构建都会多一行告警。
+- CI 加一趟 `cargo test --workspace --features trit-store/crc-soft`，保证软件路径长期被编译和执行。
+
+同一台 Windows、同一个 `snapshot_bench`，只切 feature（这是这条开关真的生效的直接证据）：
+
+| get p50/Zone | 编译配置 | 结果 |
+|---|---|---|
+| 默认（`crc-hw`） | `cargo build --release` | **7.3 ms**（1889 MiB/s） |
+| 软件 | `--features trit-store/crc-soft` | 14.0 ms（1066 MiB/s） |
+| raw | 两者相同 | 4.7–5.0 ms |
+
+四个配置全绿：默认 **163**、`crc-soft` **163**、sqlite **168**、`sqlite + crc-soft` **168**；
+`clippy --all-targets -D warnings` 在默认与 `crc-soft` 两种下都是 0。测试计数不变，因为这个改动只换实现、
+不换行为 —— `matches_the_bytewise_oracle_on_a_megabyte` 在两个配置下都跑，值逐位相同。
 
 ## 5. 解释与限制
 
