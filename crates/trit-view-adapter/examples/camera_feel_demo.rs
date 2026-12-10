@@ -8,16 +8,45 @@
 //! 750 ms of holding with tremor of the given RMS. Metric columns are settling
 //! time (within 0.5° for good), overshoot past the target, residual tremor, and
 //! how much of the raw tremor the filter removed.
+//!
+//! `TRIT_INPUT_HZ` takes a comma list of pointer sample rates to sweep, e.g.
+//! `TRIT_INPUT_HZ=1000,500,250,125,60`. The default is `1000`, which is the grid
+//! the gesture was defined on. Lower rates are the same hand motion reported in
+//! coarser steps, not a quieter hand.
 
-use trit_view_adapter::{evaluate_feel, Filter, Trace};
+use trit_view_adapter::{evaluate_feel, input_age_ms, Filter, Trace};
 
 fn main() {
+    let rates: Vec<u32> = std::env::var("TRIT_INPUT_HZ")
+        .unwrap_or_else(|_| "1000".to_string())
+        .split(',')
+        .filter_map(|part| part.trim().parse::<u32>().ok())
+        .collect();
+    for sample_hz in rates {
+        // The trace grid is a divisor of 1 kHz, so 60 Hz really runs at 62.5 Hz.
+        let probe = Trace::aim_flick_at(300.0, 250, 750, 0.4, sample_hz);
+        println!(
+            "\n=== pointer at {sample_hz} Hz requested ({:.1} Hz actual), frames at 120 Hz ===",
+            probe.sample_hz()
+        );
+        let age = input_age_ms(&probe);
+        println!(
+            "    input age: mean {:.1} ms, p90 {:.1} ms (one period = {:.1} ms)",
+            age.mean_ms,
+            age.p90_ms,
+            probe.sample_ns as f32 / 1e6
+        );
+        sweep(sample_hz);
+    }
+}
+
+fn sweep(sample_hz: u32) {
     println!(
         "{:<18} {:>10} {:>10} {:>10} {:>8} {:>9}",
         "filter", "settle", "overshoot", "tremor", "cut", "drift"
     );
     for tremor_px in [0.2_f32, 0.4, 0.8] {
-        let trace = Trace::aim_flick(300.0, 250, 750, tremor_px);
+        let trace = Trace::aim_flick_at(300.0, 250, 750, tremor_px, sample_hz);
         println!(
             "\n-- hand tremor {:.1} px RMS, hand overshoot {:.2} deg --",
             tremor_px, trace.hand_overshoot_deg

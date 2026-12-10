@@ -23,7 +23,8 @@ use std::fmt;
 use trit_kernel::prelude::*;
 
 pub use camera_feel::{
-    evaluate as evaluate_feel, FeelReport, Filter, Trace, DEFAULT_SENSITIVITY_DEG_PER_PX,
+    evaluate as evaluate_feel, input_age_ms, FeelReport, Filter, InputAge, Trace,
+    DEFAULT_SENSITIVITY_DEG_PER_PX,
 };
 pub use lssmj_view::{
     interpolate, AssetId, CameraState, EntityId, FrameOutput, HitEntry, InputEvent, InputKind,

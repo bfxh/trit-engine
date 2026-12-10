@@ -23,7 +23,12 @@
 /// comfortable ~45 px per degree.
 pub const DEFAULT_SENSITIVITY_DEG_PER_PX: f32 = 0.022;
 
-/// Sample rate of the synthetic hand trace.
+/// Sample period of the synthetic hand trace (1 kHz).
+///
+/// A real pointer does not report at 1 kHz: a mouse is often 125–1000 Hz, a pad
+/// 60–250 Hz. [`Trace::aim_flick_at`] coarsens the grid while keeping the
+/// underlying hand motion identical, so the filter sees the sampler it will
+/// really meet.
 pub const SAMPLE_PERIOD_NS: u64 = 1_000_000;
 
 /// Frame period at 120 Hz.
@@ -65,6 +70,9 @@ pub struct Trace {
     pub target_deg: f32,
     /// How far past the target the hand itself went, degrees.
     pub hand_overshoot_deg: f32,
+    /// Reporting period of this trace, nanoseconds. 1 ms unless the trace was
+    /// built with [`Trace::aim_flick_at`].
+    pub sample_ns: u64,
 }
 
 impl Trace {
@@ -107,12 +115,57 @@ impl Trace {
             hold_start: flick_samples,
             target_deg: flick_px * DEFAULT_SENSITIVITY_DEG_PER_PX,
             hand_overshoot_deg: (PEAK - 1.0) * flick_px * DEFAULT_SENSITIVITY_DEG_PER_PX,
+            sample_ns: SAMPLE_PERIOD_NS,
         }
+    }
+
+    /// Same gesture, sampled at `sample_hz` instead of 1 kHz.
+    ///
+    /// The 1 kHz trace is the ground truth; coarser rates group consecutive
+    /// samples and sum their deltas, so the pointer path over wall time is
+    /// unchanged and only the reporting grid gets coarser. That keeps the
+    /// comparison honest: a 60 Hz pad does not shake less, it reports the same
+    /// motion in bigger, later steps.
+    ///
+    /// Rates above 1 kHz clamp to the 1 kHz grid; `sample_hz = 0` is treated as
+    /// 1 kHz.
+    pub fn aim_flick_at(
+        flick_px: f32,
+        flick_ms: u64,
+        hold_ms: u64,
+        tremor_px: f32,
+        sample_hz: u32,
+    ) -> Self {
+        let base = Self::aim_flick(flick_px, flick_ms, hold_ms, tremor_px);
+        if sample_hz == 0 || sample_hz as u64 >= 1_000_000_000 / SAMPLE_PERIOD_NS {
+            return Trace {
+                sample_ns: SAMPLE_PERIOD_NS,
+                ..base
+            };
+        }
+        let wanted_ns = 1_000_000_000_u64 / sample_hz as u64;
+        let group = (wanted_ns / SAMPLE_PERIOD_NS).max(1) as usize;
+        let mut deltas = Vec::with_capacity(base.deltas.len() / group + 1);
+        for chunk in base.deltas.chunks(group) {
+            deltas.push(chunk.iter().sum::<f32>());
+        }
+        Trace {
+            deltas,
+            hold_start: base.hold_start / group,
+            sample_ns: SAMPLE_PERIOD_NS * group as u64,
+            ..base
+        }
+    }
+
+    /// Sampling rate this trace was built with, Hz (1 kHz unless it came from
+    /// [`Trace::aim_flick_at`], and snapped to a divisor of 1 kHz).
+    pub fn sample_hz(&self) -> f32 {
+        1e9 / self.sample_ns as f32
     }
 
     /// Number of 120 Hz frames the gesture lasts.
     pub fn frames(&self) -> usize {
-        (self.deltas.len() as u64 * SAMPLE_PERIOD_NS / FRAME_PERIOD_NS) as usize
+        (self.deltas.len() as u64 * self.sample_ns / FRAME_PERIOD_NS) as usize
     }
 }
 
@@ -167,7 +220,7 @@ pub fn evaluate(trace: &Trace, filter: Filter) -> FeelReport {
     let raw = pose_series(trace, Filter::Raw);
 
     let final_deg = trace.target_deg;
-    let hold_frame = ((trace.hold_start as u64 * SAMPLE_PERIOD_NS) / FRAME_PERIOD_NS) as usize;
+    let hold_frame = ((trace.hold_start as u64 * trace.sample_ns) / FRAME_PERIOD_NS) as usize;
     let settle = (hold_frame..posed.len())
         .find(|f| posed[*f..].iter().all(|d| (d - final_deg).abs() <= 0.5))
         .map(|f| (f - hold_frame) as f32 * (FRAME_PERIOD_NS as f32 / 1e6))
@@ -209,7 +262,7 @@ fn pose_series(trace: &Trace, filter: Filter) -> Vec<f32> {
     let mut next_frame_ns = FRAME_PERIOD_NS;
 
     for (i, delta) in trace.deltas.iter().enumerate() {
-        let sample_ns = (i as u64 + 1) * SAMPLE_PERIOD_NS;
+        let sample_ns = (i as u64 + 1) * trace.sample_ns;
         match filter {
             Filter::Raw | Filter::Ema { .. } => {
                 target_deg += delta * DEFAULT_SENSITIVITY_DEG_PER_PX;
@@ -228,6 +281,49 @@ fn pose_series(trace: &Trace, filter: Filter) -> Vec<f32> {
     }
     posed.truncate(frames);
     posed
+}
+
+/// How stale the freshest pointer sample is at the moment a frame latches it.
+///
+/// This is the part of input latency a sampler owns: a filter cannot undo it,
+/// and it is not visible in the tremor columns at all. `mean` is what the chain
+/// pays on average, `p90` is what it pays when the sample lands just after the
+/// frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InputAge {
+    /// Mean age over the gesture, milliseconds.
+    pub mean_ms: f32,
+    /// 90th percentile age, milliseconds.
+    pub p90_ms: f32,
+}
+
+/// Measures [`InputAge`] for `trace` latched at 120 Hz.
+pub fn input_age_ms(trace: &Trace) -> InputAge {
+    let frames = trace.frames();
+    if frames == 0 {
+        return InputAge {
+            mean_ms: 0.0,
+            p90_ms: 0.0,
+        };
+    }
+    let mut ages = Vec::with_capacity(frames);
+    let mut newest_sample_ns = 0_u64;
+    let mut next = 0_usize;
+    for frame in 1..=frames as u64 {
+        let frame_ns = frame * FRAME_PERIOD_NS;
+        while next < trace.deltas.len() && (next as u64 + 1) * trace.sample_ns <= frame_ns {
+            newest_sample_ns = (next as u64 + 1) * trace.sample_ns;
+            next += 1;
+        }
+        ages.push((frame_ns - newest_sample_ns) as f32 / 1e6);
+    }
+    let mean_ms = ages.iter().sum::<f32>() / ages.len() as f32;
+    ages.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let idx = ((ages.len() as f32 * 0.9).ceil() as usize).saturating_sub(1);
+    InputAge {
+        mean_ms,
+        p90_ms: ages[idx.min(ages.len() - 1)],
+    }
 }
 
 fn rms_deviation(xs: &[f32]) -> f32 {
@@ -292,6 +388,47 @@ mod tests {
             report.overshoot_deg,
             t.hand_overshoot_deg
         );
+    }
+
+    #[test]
+    fn a_coarse_sampler_keeps_the_hand_motion_and_biggers_the_steps() {
+        let fine = Trace::aim_flick(300.0, 250, 750, 0.4);
+        let coarse = Trace::aim_flick_at(300.0, 250, 750, 0.4, 60);
+        // 60 Hz snaps to 1 kHz / 16 = 62.5 Hz: the grid is a divisor of 1 kHz.
+        assert_eq!(coarse.sample_ns, 16 * SAMPLE_PERIOD_NS);
+        assert_eq!(coarse.deltas.len(), fine.deltas.len().div_ceil(16));
+        assert_eq!(coarse.hold_start, fine.hold_start / 16);
+        assert_eq!(coarse.frames(), fine.frames());
+        // The hand path is the same signal, only reported in bigger steps: the
+        // position at every coarse boundary equals the fine position there, and
+        // the whole gesture still moves the pointer by the same amount.
+        let boundary = (fine.hold_start / 16) * 16;
+        let fine_prefix: f32 = fine.deltas[..boundary].iter().sum();
+        let coarse_prefix: f32 = coarse.deltas[..boundary / 16].iter().sum();
+        assert!((fine_prefix - coarse_prefix).abs() < 1e-3);
+        let fine_total: f32 = fine.deltas.iter().sum();
+        let coarse_total: f32 = coarse.deltas.iter().sum();
+        assert!(
+            (fine_total - coarse_total).abs() < 1e-2,
+            "same hand path: {fine_total} vs {coarse_total}"
+        );
+        // Same hand, same wall time: the reported steps are just bigger.
+        assert!(coarse.deltas[0].abs() > fine.deltas[0].abs());
+    }
+
+    #[test]
+    fn input_age_is_half_a_period_on_average_and_a_period_at_p90() {
+        let fine = input_age_ms(&Trace::aim_flick(300.0, 250, 750, 0.4));
+        assert!(
+            fine.mean_ms < 1.0,
+            "1 kHz should never be 1 ms stale: {}",
+            fine.mean_ms
+        );
+        let coarse = input_age_ms(&Trace::aim_flick_at(300.0, 250, 750, 0.4, 60));
+        let period_ms = 16.0_f32;
+        assert!(coarse.mean_ms > 3.0 && coarse.mean_ms <= period_ms);
+        assert!(coarse.p90_ms <= period_ms + 1.0);
+        assert!(coarse.mean_ms > fine.mean_ms);
     }
 
     #[test]
