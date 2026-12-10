@@ -53,7 +53,7 @@ pub use hash::ContentHash;
 pub use id::{Lsn, SnapshotId};
 pub use journal::{
     zone_directory, AppendResult, JournalGcPlan, JournalGcReport, JournalOptions, JournalReader,
-    JournalStore, JournalUsage, Record, SegmentJournal, SyncPolicy,
+    JournalStore, JournalUsage, Record, Replayed, SegmentJournal, SyncPolicy,
 };
 pub use lock::ZoneLock;
 pub use memory::{MemoryJournal, MemorySnapshotStore};

@@ -501,3 +501,104 @@ fn rejects_empty_batch() {
         Err(StoreError::EmptyBatch)
     ));
 }
+
+#[test]
+fn replay_visit_matches_replay_and_reuses_one_buffer() {
+    let temp = TempDir::new("visit");
+    let zone = ZoneId::new(3);
+    let root = &temp.path;
+    let options = JournalOptions::default();
+    let payloads: Vec<Vec<u8>> = (0..50).map(|i| vec![i as u8; 16 + i * 4]).collect();
+    let refs: Vec<&[u8]> = payloads.iter().map(|p| p.as_slice()).collect();
+    {
+        let mut journal = SegmentJournal::open(root, zone, options).expect("open");
+        journal
+            .append_batch(&refs, SyncPolicy::Data)
+            .expect("append");
+    }
+    let reader = JournalReader::open(root, zone, options).expect("reader");
+    let owned = reader.replay(Lsn::ZERO).expect("replay");
+
+    let mut seen = Vec::new();
+    let mut addresses = Vec::new();
+    let count = reader
+        .replay_visit(Lsn::ZERO, |replayed| {
+            assert_eq!(replayed.zone, zone);
+            seen.push((replayed.lsn, replayed.payload.to_vec()));
+            addresses.push(replayed.payload.as_ptr());
+            Ok(())
+        })
+        .expect("replay_visit");
+
+    assert_eq!(count, 50);
+    assert_eq!(seen.len(), owned.len());
+    for (i, record) in owned.iter().enumerate() {
+        assert_eq!(seen[i].0, record.lsn, "lsn {i}");
+        assert_eq!(seen[i].1, record.payload, "payload {i}");
+    }
+    // The point of the API: one buffer, reused, so addresses must repeat.
+    assert!(
+        addresses.windows(2).any(|pair| pair[0] == pair[1]),
+        "the payload buffer was never reused"
+    );
+}
+
+#[test]
+fn replay_visit_applies_the_after_filter() {
+    let temp = TempDir::new("visit-after");
+    let zone = ZoneId::new(4);
+    let root = &temp.path;
+    let options = JournalOptions::default();
+    let payloads: Vec<Vec<u8>> = (0..10).map(|i| vec![i as u8; 8]).collect();
+    let refs: Vec<&[u8]> = payloads.iter().map(|p| p.as_slice()).collect();
+    {
+        let mut journal = SegmentJournal::open(root, zone, options).expect("open");
+        journal
+            .append_batch(&refs, SyncPolicy::Data)
+            .expect("append");
+    }
+    let reader = JournalReader::open(root, zone, options).expect("reader");
+
+    let mut seen = Vec::new();
+    let count = reader
+        .replay_visit(Lsn::new(7), |replayed| {
+            seen.push(replayed.lsn);
+            Ok(())
+        })
+        .expect("replay_visit");
+    assert_eq!(count, 3);
+    assert_eq!(seen, vec![Lsn::new(8), Lsn::new(9), Lsn::new(10)]);
+}
+
+#[test]
+fn replay_visit_stops_when_the_visitor_fails() {
+    let temp = TempDir::new("visit-err");
+    let zone = ZoneId::new(5);
+    let root = &temp.path;
+    let options = JournalOptions::default();
+    let payloads: Vec<Vec<u8>> = (0..25).map(|_| vec![1_u8; 8]).collect();
+    let refs: Vec<&[u8]> = payloads.iter().map(|p| p.as_slice()).collect();
+    {
+        let mut journal = SegmentJournal::open(root, zone, options).expect("open");
+        journal
+            .append_batch(&refs, SyncPolicy::Data)
+            .expect("append");
+    }
+    let reader = JournalReader::open(root, zone, options).expect("reader");
+
+    let mut seen = 0_usize;
+    let error = reader
+        .replay_visit(Lsn::ZERO, |_| {
+            seen += 1;
+            if seen == 10 {
+                return Err(StoreError::InvalidManifest("visitor said stop"));
+            }
+            Ok(())
+        })
+        .expect_err("visitor error must propagate");
+    assert!(matches!(
+        error,
+        StoreError::InvalidManifest("visitor said stop")
+    ));
+    assert_eq!(seen, 10, "the walk must stop where the visitor failed");
+}

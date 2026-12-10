@@ -286,8 +286,8 @@ origin rebase                  landing 世界坐标 before == after，preserved=
 
 ## 验收
 
-- `cargo test --workspace`：155 项通过（32 内核单测 + 1 无头演示回归 + 4 store 单测 + 5 CAS/GC + 6 cold queue + 11 CommitCoordinator + 15 Journal/lock/reader/GC + 1 multi-zone + 5 Snapshot + 2 zone GC + 1 online GC + 3 GC scheduler + 51 view-adapter + 15 latency）。
-- `cargo test --workspace --features trit-store/sqlite`：160 项通过（默认 155 + 5 个 `cold.rs` SQLite 冷层测试）。
+- `cargo test --workspace`：158 项通过（32 内核单测 + 1 无头演示回归 + 4 store 单测 + 5 CAS/GC + 6 cold queue + 11 CommitCoordinator + 15 Journal/lock/reader/GC + 1 multi-zone + 5 Snapshot + 2 zone GC + 1 online GC + 3 GC scheduler + 51 view-adapter + 15 latency）。
+- `cargo test --workspace --features trit-store/sqlite`：163 项通过（默认 158 + 5 个 `cold.rs` SQLite 冷层测试）。
 - `cargo test -p trit-store --features duckdb --test cold_duckdb`：5 项通过（DuckDB 冷层 catalog）。
 - `TRIT_PG_URL=... cargo test -p trit-store --features postgres --test cold_postgres -- --ignored`：5 项通过（Ubuntu 22.04 + PostgreSQL 14.25，`--test-threads=8`）。不带 `TRIT_PG_URL` 时同一命令报 5 ignored，不是通过。
 - `cargo clippy -p trit-store --features postgres --all-targets -- -D warnings`：通过。
@@ -305,6 +305,6 @@ origin rebase                  landing 世界坐标 before == after，preserved=
 
 M0 之后才进入 M1：把 `FrameGraph` / `ZoneGraph` 接到 LSSMJ 提供的原生前端/渲染接口（窗口、交换链、相机、一个行星级网格），本仓不再自建 `trit-view` / `trit-gfx`，只保留适配层；同时保持“渲染不是权威”的边界。`trit-scan` 仍不搬进本仓库；需要穿透/隧穿/轨迹/信号时，以独立依赖或服务接入。
 
-存储侧已过 M1.6–M1.14：独立 `CommitCoordinator` + `durable_lsn`、Zone 独占写锁 + 共享 reader、在线 `snapshot_meta`/段 GC、writer 存活时的联合 zone GC、Snapshot v3 envelope + prefix CRC、CAS 分块与 dry-run GC、跨层 zone GC、GC 触发水位/后台调度、冷层异步队列、冷层批量事务与队列攒批、协调器 metrics/故障注入、CAS 基准、8 Zone / 1M 条回放基准，以及 SQLite / DuckDB / PostgreSQL 三种冷层 catalog 均已完成（默认 155 个测试、SQLite 160、DuckDB feature 5；PostgreSQL 5 个 `#[ignore]` 测试已在 Linux + PG 14 上真跑通过）。Journal 的 CRC 已换成 slicing-by-8（1 Zone 回放 925 → ~460 ns/条，校验和逐位不变，见 `docs/MULTI-ZONE-BENCH.md` §4.3），再往下不是 CRC 而是每记录 272 ns 的分配。下一批是流式回放 API（去分配）、读线程数上限、Parquet analytics、Linux NVMe 复跑、PostgreSQL 连接池与 `COPY` 批量导入；不要先做 DB adapter，再回来补 tick 热路径。
+存储侧已过 M1.6–M1.14：独立 `CommitCoordinator` + `durable_lsn`、Zone 独占写锁 + 共享 reader、在线 `snapshot_meta`/段 GC、writer 存活时的联合 zone GC、Snapshot v3 envelope + prefix CRC、CAS 分块与 dry-run GC、跨层 zone GC、GC 触发水位/后台调度、冷层异步队列、冷层批量事务与队列攒批、协调器 metrics/故障注入、CAS 基准、8 Zone / 1M 条回放基准，以及 SQLite / DuckDB / PostgreSQL 三种冷层 catalog 均已完成（默认 158 个测试、SQLite 163、DuckDB feature 5；PostgreSQL 5 个 `#[ignore]` 测试已在 Linux + PG 14 上真跑通过）。Journal 的 CRC 已换成 slicing-by-8（925 → ~460 ns/条），每记录一次的 272 ns 分配也已用 `replay_visit`（复用缓冲、回调式消费）去掉，1 Zone 回放现在 **123–128 ns/条**（见 `docs/MULTI-ZONE-BENCH.md` §4.3–§4.4）。下一批是读线程数上限、Parquet analytics、Linux NVMe 复跑、PostgreSQL 连接池与 `COPY` 批量导入；不要先做 DB adapter，再回来补 tick 热路径。
 
 存储与 GPU 的下一层设计见 [`../design/00-主线/trit-engine-v0.5-存储与GPU路线.md`](../design/00-主线/trit-engine-v0.5-存储与GPU路线.md)：热层 Journal + Snapshot、冷层可插拔数据库、LSSMJ 提供的原生渲染接口，以及 `trit-gpu` 只做 lab/金标的边界。

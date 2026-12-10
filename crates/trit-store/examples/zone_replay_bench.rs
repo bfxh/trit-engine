@@ -49,6 +49,7 @@ struct WriteResult {
 struct ReplayResult {
     zone: ZoneId,
     replay_elapsed: Duration,
+    visit_elapsed: Duration,
     records: usize,
     first_lsn: Lsn,
     last_lsn: Lsn,
@@ -210,6 +211,20 @@ fn replay_zone(root: &Path, zone: ZoneId, config: BenchConfig) -> Result<ReplayR
     let records = reader.replay(Lsn::ZERO)?;
     let replay_elapsed = replay_start.elapsed();
 
+    // Same walk without owning a Vec per record: the buffer is reused.
+    let visit_start = Instant::now();
+    let mut visited = 0_usize;
+    let mut last_visited = Lsn::ZERO;
+    reader.replay_visit(Lsn::ZERO, |replayed| {
+        assert_eq!(replayed.zone, zone, "visit handed a foreign zone");
+        visited += 1;
+        last_visited = replayed.lsn;
+        Ok(())
+    })?;
+    let visit_elapsed = visit_start.elapsed();
+    assert_eq!(visited, config.per_zone, "zone {:?} visit count", zone);
+    assert_eq!(last_visited, Lsn::new(config.per_zone as u64));
+
     assert_eq!(
         records.len(),
         config.per_zone,
@@ -237,6 +252,7 @@ fn replay_zone(root: &Path, zone: ZoneId, config: BenchConfig) -> Result<ReplayR
     Ok(ReplayResult {
         zone,
         replay_elapsed,
+        visit_elapsed,
         records: records.len(),
         first_lsn,
         last_lsn,
@@ -294,14 +310,24 @@ fn print_replay_summary(config: &BenchConfig, wall: Duration, results: &[ReplayR
         percentile(&latencies, 0.50).as_secs_f64() * 1e3,
         latencies.last().expect("replay latencies").as_secs_f64() * 1e3,
     );
+    let mut visits: Vec<Duration> = results.iter().map(|result| result.visit_elapsed).collect();
+    visits.sort_unstable();
+    let visit_sum: f64 = visits.iter().map(|d| d.as_secs_f64()).sum();
+    println!(
+        "  visitor replay (one reused buffer, no per-record alloc): per-zone p50={:.3} ms max={:.3} ms, aggregate={:.1} rec/s",
+        percentile(&visits, 0.50).as_secs_f64() * 1e3,
+        visits.last().expect("visit latencies").as_secs_f64() * 1e3,
+        config.total_records as f64 / visit_sum
+    );
     for result in results {
         println!(
-            "  zone {}: records={} lsn={}..={} replay={:.3} ms",
+            "  zone {}: records={} lsn={}..={} replay={:.3} ms visit={:.3} ms",
             result.zone.get(),
             result.records,
             result.first_lsn,
             result.last_lsn,
-            result.replay_elapsed.as_secs_f64() * 1e3
+            result.replay_elapsed.as_secs_f64() * 1e3,
+            result.visit_elapsed.as_secs_f64() * 1e3
         );
     }
 }

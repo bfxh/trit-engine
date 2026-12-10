@@ -75,6 +75,17 @@ pub struct Record {
     pub payload: Vec<u8>,
 }
 
+/// One record handed to [`JournalReader::replay_visit`].
+///
+/// Borrowed from the reader's scratch buffer: the payload is only valid for the
+/// duration of the callback, and copying it out is the caller's decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Replayed<'a> {
+    pub zone: ZoneId,
+    pub lsn: Lsn,
+    pub payload: &'a [u8],
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AppendResult {
     pub first: Lsn,
@@ -126,6 +137,19 @@ impl JournalReader {
 
     pub fn replay(&self, after: Lsn) -> Result<Vec<Record>, StoreError> {
         replay_from_disk(&self.root, self.zone, self.options, after)
+    }
+
+    /// Replay by callback instead of one owned `Vec<u8>` per record.
+    ///
+    /// The payload is borrowed from a single scratch buffer that is reused for
+    /// every record, so a recovery pass that consumes records as it walks them
+    /// allocates nothing per record. Returns how many records were visited.
+    /// `after` filters exactly like [`Self::replay`].
+    pub fn replay_visit<F>(&self, after: Lsn, visit: F) -> Result<usize, StoreError>
+    where
+        F: FnMut(Replayed<'_>) -> Result<(), StoreError>,
+    {
+        replay_from_disk_visited(&self.root, self.zone, self.options, after, visit)
     }
 
     pub fn latest_lsn(&self) -> Result<Lsn, StoreError> {
@@ -565,9 +589,35 @@ fn replay_from_disk(
     options: JournalOptions,
     after: Lsn,
 ) -> Result<Vec<Record>, StoreError> {
+    let mut records = Vec::new();
+    replay_from_disk_visited(root, zone, options, after, |replayed| {
+        records.push(Record {
+            zone: replayed.zone,
+            lsn: replayed.lsn,
+            payload: replayed.payload.to_vec(),
+        });
+        Ok(())
+    })?;
+    Ok(records)
+}
+
+/// The one replay loop. `visit` sees each record borrowed from a single buffer
+/// that is reused across records and segments, so the loop itself allocates
+/// nothing per record (the `Vec<Record>` path pays `.to_vec()` in its visitor).
+fn replay_from_disk_visited<F>(
+    root: &Path,
+    zone: ZoneId,
+    options: JournalOptions,
+    after: Lsn,
+    mut visit: F,
+) -> Result<usize, StoreError>
+where
+    F: FnMut(Replayed<'_>) -> Result<(), StoreError>,
+{
     let zone_root = zone_directory(root, zone);
     let segments = list_segments(&zone_root)?;
-    let mut records = Vec::new();
+    let mut visited = 0_usize;
+    let mut scratch: Vec<u8> = Vec::new();
 
     for first in segments {
         let path = segment_path(&zone_root, first);
@@ -583,13 +633,22 @@ fn replay_from_disk(
 
         let mut previous = None;
         let mut offset = SEGMENT_HEADER_LEN;
-        while let Some(record) =
-            read_next_record(&mut reader, &path, zone, options.max_record_bytes, previous)?
-        {
-            offset = offset.saturating_add(RECORD_HEADER_LEN + record.payload.len() as u64);
-            previous = Some(record.lsn);
-            if record.lsn > after {
-                records.push(record);
+        while let Some((lsn, len)) = read_next_record_into(
+            &mut reader,
+            &path,
+            options.max_record_bytes,
+            previous,
+            &mut scratch,
+        )? {
+            offset = offset.saturating_add(RECORD_HEADER_LEN + u64::from(len));
+            previous = Some(lsn);
+            if lsn > after {
+                visit(Replayed {
+                    zone,
+                    lsn,
+                    payload: &scratch[..len as usize],
+                })?;
+                visited += 1;
             }
         }
         let file_len = reader
@@ -605,7 +664,7 @@ fn replay_from_disk(
         }
     }
 
-    Ok(records)
+    Ok(visited)
 }
 
 fn latest_lsn_read_only(
@@ -701,12 +760,17 @@ fn scan_segment_read_only(
     let mut offset = SEGMENT_HEADER_LEN;
     let mut previous = None;
     let mut last = None;
-    while let Some(record) =
-        read_next_record(&mut reader, path, zone, options.max_record_bytes, previous)?
-    {
-        offset = offset.saturating_add(RECORD_HEADER_LEN + record.payload.len() as u64);
-        previous = Some(record.lsn);
-        last = Some(record.lsn);
+    let mut scratch: Vec<u8> = Vec::new();
+    while let Some((lsn, len)) = read_next_record_into(
+        &mut reader,
+        path,
+        options.max_record_bytes,
+        previous,
+        &mut scratch,
+    )? {
+        offset = offset.saturating_add(RECORD_HEADER_LEN + u64::from(len));
+        previous = Some(lsn);
+        last = Some(lsn);
     }
     let file_len = reader
         .get_ref()
@@ -865,12 +929,19 @@ fn recover_last_segment(
     let mut previous = None;
     let mut last = None;
 
+    let mut scratch: Vec<u8> = Vec::new();
     loop {
-        match read_next_record(&mut reader, path, zone, options.max_record_bytes, previous)? {
-            Some(record) => {
-                offset = offset.saturating_add(RECORD_HEADER_LEN + record.payload.len() as u64);
-                previous = Some(record.lsn);
-                last = Some(record.lsn);
+        match read_next_record_into(
+            &mut reader,
+            path,
+            options.max_record_bytes,
+            previous,
+            &mut scratch,
+        )? {
+            Some((lsn, len)) => {
+                offset = offset.saturating_add(RECORD_HEADER_LEN + u64::from(len));
+                previous = Some(lsn);
+                last = Some(lsn);
             }
             None => {
                 let current_len = reader
@@ -891,13 +962,17 @@ fn recover_last_segment(
     }
 }
 
-fn read_next_record<R: Read>(
+/// Reads the next record into `payload`, verifying its header and CRC.
+///
+/// Returns `(lsn, len)` and leaves the bytes in `payload[..len]`; `None` means a
+/// clean end of file (or a torn tail, which the caller checks with file length).
+fn read_next_record_into<R: Read>(
     file: &mut R,
     path: &Path,
-    zone: ZoneId,
     max_record_bytes: u64,
     previous: Option<Lsn>,
-) -> Result<Option<Record>, StoreError> {
+    payload: &mut Vec<u8>,
+) -> Result<Option<(Lsn, u32)>, StoreError> {
     let mut header = [0_u8; RECORD_HEADER_LEN as usize];
     if !read_exact_optional(file, &mut header, path)? {
         return Ok(None);
@@ -957,12 +1032,13 @@ fn read_next_record<R: Read>(
         len: len_u64,
         max: max_record_bytes,
     })?;
-    let mut payload = vec![0_u8; payload_len];
-    if !read_exact_optional(file, &mut payload, path)? {
+    payload.clear();
+    payload.resize(payload_len, 0);
+    if !read_exact_optional(file, payload, path)? {
         return Ok(None);
     }
 
-    let actual_crc = record_crc(lsn.get(), len, &payload);
+    let actual_crc = record_crc(lsn.get(), len, payload);
     if actual_crc != expected_crc {
         return Err(StoreError::CrcMismatch {
             path: path.to_path_buf(),
@@ -970,7 +1046,7 @@ fn read_next_record<R: Read>(
         });
     }
 
-    Ok(Some(Record { zone, lsn, payload }))
+    Ok(Some((lsn, len)))
 }
 
 fn read_exact_optional<R: Read>(
