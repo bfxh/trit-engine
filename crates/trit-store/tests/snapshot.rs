@@ -5,7 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use trit_kernel::ZoneId;
 use trit_store::{
-    FileSnapshotStore, Lsn, SegmentSpan, SnapshotId, SnapshotMeta, SnapshotStore, StoreError,
+    FileSnapshotStore, Lsn, MemorySnapshotStore, SegmentSpan, SnapshotId, SnapshotMeta,
+    SnapshotStore, StoreError,
 };
 
 struct TempDir {
@@ -157,4 +158,15 @@ fn file_snapshot_rejects_oversize_payload() {
         store.put(ZoneId::new(5), b"four".to_vec()),
         Err(StoreError::SnapshotTooLarge { .. })
     ));
+}
+#[test]
+fn memory_store_hands_out_the_same_allocation_on_every_get() {
+    let mut store = MemorySnapshotStore::new();
+    let id = store.put(ZoneId::new(1), vec![7u8; 1 << 20]).expect("put");
+    let first = store.get(id).expect("get");
+    let second = store.get(id).expect("get");
+    // Zero-copy handoff: a get must return the store's own buffer, not a fresh
+    // copy per call (that copy measured 57-65 ms per 16 MiB, see §4.7).
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+    assert_eq!(first.len(), 1 << 20);
 }

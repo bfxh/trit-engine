@@ -62,7 +62,7 @@ fn memory_snapshot_store_roundtrip() {
     let zone = ZoneId::new(3);
     let mut store = MemorySnapshotStore::new();
     let id = store.put(zone, vec![1, 2, 3]).expect("put");
-    assert_eq!(store.get(id).expect("get").as_ref(), [1, 2, 3]);
+    assert_eq!(store.get(id).expect("get").as_slice(), [1, 2, 3]);
     assert_eq!(store.list(zone).expect("list"), vec![id]);
     assert!(store.list(ZoneId::new(4)).expect("other zone").is_empty());
     assert!(matches!(

@@ -94,7 +94,7 @@ impl JournalStore for MemoryJournal {
 
 struct StoredSnapshot {
     zone: ZoneId,
-    bytes: Arc<[u8]>,
+    bytes: Arc<Vec<u8>>,
 }
 
 pub struct MemorySnapshotStore {
@@ -135,13 +135,13 @@ impl SnapshotStore for MemorySnapshotStore {
             id,
             StoredSnapshot {
                 zone,
-                bytes: Arc::from(bytes),
+                bytes: Arc::new(bytes),
             },
         );
         Ok(id)
     }
 
-    fn get(&self, id: SnapshotId) -> Result<Arc<[u8]>, StoreError> {
+    fn get(&self, id: SnapshotId) -> Result<Arc<Vec<u8>>, StoreError> {
         self.snapshots
             .get(&id)
             .map(|snapshot| Arc::clone(&snapshot.bytes))

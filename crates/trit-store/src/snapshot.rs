@@ -73,10 +73,16 @@ impl SnapshotMeta {
 }
 
 /// Snapshot payload plus its recovery metadata.
+///
+/// `payload` is `Arc<Vec<u8>>` rather than `Arc<[u8]>` on purpose: `Arc::new`
+/// takes over an existing allocation, while `Arc<[u8]>` cannot (it needs a
+/// separate DST header) and therefore copies the whole payload into a fresh
+/// allocation. On a 16 MiB snapshot that copy measured 57–65 ms on Linux
+/// (see `docs/MULTI-ZONE-BENCH.md` §4.7). Deref keeps the read side identical.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub meta: SnapshotMeta,
-    pub payload: Arc<[u8]>,
+    pub payload: Arc<Vec<u8>>,
 }
 
 /// Immutable world snapshot boundary.
@@ -86,6 +92,6 @@ pub struct Snapshot {
 /// exposes `put_with_meta` / `get_with_meta` for the journal-pinned envelope.
 pub trait SnapshotStore {
     fn put(&mut self, zone: ZoneId, bytes: Vec<u8>) -> Result<SnapshotId, StoreError>;
-    fn get(&self, id: SnapshotId) -> Result<Arc<[u8]>, StoreError>;
+    fn get(&self, id: SnapshotId) -> Result<Arc<Vec<u8>>, StoreError>;
     fn list(&self, zone: ZoneId) -> Result<Vec<SnapshotId>, StoreError>;
 }

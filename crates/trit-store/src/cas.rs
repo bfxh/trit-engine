@@ -623,7 +623,7 @@ impl CasSnapshotStore {
         }
         Ok(Snapshot {
             meta: manifest.meta.clone(),
-            payload: Arc::from(payload),
+            payload: Arc::new(payload),
         })
     }
 
@@ -897,7 +897,7 @@ impl SnapshotStore for CasSnapshotStore {
         self.put_with_meta(zone, bytes, SnapshotMeta::default())
     }
 
-    fn get(&self, id: SnapshotId) -> Result<Arc<[u8]>, StoreError> {
+    fn get(&self, id: SnapshotId) -> Result<Arc<Vec<u8>>, StoreError> {
         self.get_with_meta(id).map(|snapshot| snapshot.payload)
     }
 

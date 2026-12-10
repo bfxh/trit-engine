@@ -67,8 +67,14 @@ fn cas_chunks_roundtrip_and_deduplicate() {
     assert_eq!(first_id, SnapshotId::new(1));
     assert_eq!(second_id, SnapshotId::new(2));
 
-    assert_eq!(store.get(first_id).expect("get first").as_ref(), first);
-    assert_eq!(store.get(second_id).expect("get second").as_ref(), second);
+    assert_eq!(
+        store.get(first_id).expect("get first").as_slice(),
+        first.as_slice()
+    );
+    assert_eq!(
+        store.get(second_id).expect("get second").as_slice(),
+        second.as_slice()
+    );
     assert_eq!(store.list(zone).expect("list"), vec![first_id, second_id]);
 
     let chunks = chunk_files(&temp.path);
@@ -181,7 +187,10 @@ fn cas_gc_plan_is_dry_run_and_applies_exactly() {
         store.get(first_id),
         Err(StoreError::SnapshotNotFound(_))
     ));
-    assert_eq!(store.get(second_id).expect("survivor").as_ref(), second);
+    assert_eq!(
+        store.get(second_id).expect("survivor").as_slice(),
+        second.as_slice()
+    );
     assert_eq!(store.list(zone).expect("list after apply"), vec![second_id]);
 }
 
@@ -202,7 +211,10 @@ fn cas_gc_removes_old_manifest_and_unreferenced_chunks() {
         store.get(first_id),
         Err(StoreError::SnapshotNotFound(_))
     ));
-    assert_eq!(store.get(second_id).expect("survivor").as_ref(), second);
+    assert_eq!(
+        store.get(second_id).expect("survivor").as_slice(),
+        second.as_slice()
+    );
     assert_eq!(store.list(zone).expect("list"), vec![second_id]);
     assert!(chunk_files(&temp.path).len() < 5);
 }

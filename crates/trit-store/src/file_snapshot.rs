@@ -366,7 +366,7 @@ impl FileSnapshotStore {
 
         Ok(Snapshot {
             meta,
-            payload: Arc::from(payload),
+            payload: Arc::new(payload),
         })
     }
 
@@ -428,7 +428,7 @@ impl FileSnapshotStore {
 
         Ok(Snapshot {
             meta: SnapshotMeta::default(),
-            payload: Arc::from(payload),
+            payload: Arc::new(payload),
         })
     }
 }
@@ -438,7 +438,7 @@ impl SnapshotStore for FileSnapshotStore {
         self.put_with_meta(zone, bytes, SnapshotMeta::default())
     }
 
-    fn get(&self, id: SnapshotId) -> Result<Arc<[u8]>, StoreError> {
+    fn get(&self, id: SnapshotId) -> Result<Arc<Vec<u8>>, StoreError> {
         self.get_with_meta(id).map(|snapshot| snapshot.payload)
     }
 
