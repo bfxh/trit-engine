@@ -84,13 +84,9 @@ pub fn cold_start_zone(
         None => None,
     };
     if let Some(snapshot) = &snapshot {
-        if snapshot.meta.durable_lsn > manifest.durable_lsn {
-            return Err(StoreError::SnapshotAheadOfJournal {
-                snapshot: snapshot.meta.durable_lsn,
-                journal: manifest.durable_lsn,
-            });
-        }
-        reader.validate_snapshot_meta(&snapshot.meta)?;
+        // Validate against the manifest we already proved: sealed segments compare
+        // in memory, only a segment that grew since the snapshot is re-read.
+        reader.validate_snapshot_against(&snapshot.meta, &manifest)?;
     }
     let snapshot_elapsed = snapshot_started.elapsed();
 

@@ -21,7 +21,7 @@ use std::thread;
 
 use trit_kernel::ZoneId;
 
-use crate::crc::{crc32, crc32_parts, record_crc, Crc32};
+use crate::crc::{crc32, record_crc, Crc32};
 use crate::lock::ZoneLock;
 use crate::snapshot::{SegmentSpan, SnapshotMeta};
 use crate::{Lsn, StoreError};
@@ -172,6 +172,70 @@ impl JournalReader {
         snapshot_meta_from_disk(&self.root, self.zone, self.options, durable_lsn)
     }
 
+    /// Validate a persisted snapshot manifest against a journal manifest that was
+    /// already proven from disk (see [`JournalReader::cold_manifest`]).
+    ///
+    /// Same guarantees as [`JournalReader::validate_snapshot_meta`], but sealed
+    /// segments never touch disk: their `file_len`, tail LSN and prefix CRC are
+    /// compared against the proven manifest instead of being re-scanned. Only the
+    /// last segment — the one that may have grown since the snapshot — is read,
+    /// and only up to the snapshot's offset. Cold start used to prove the same
+    /// journal bytes twice; this is the single-pass version.
+    pub fn validate_snapshot_against(
+        &self,
+        snapshot: &SnapshotMeta,
+        proven: &SnapshotMeta,
+    ) -> Result<(), StoreError> {
+        snapshot.validate()?;
+        proven.validate()?;
+        if snapshot.durable_lsn > proven.durable_lsn {
+            return Err(StoreError::SnapshotAheadOfJournal {
+                snapshot: snapshot.durable_lsn,
+                journal: proven.durable_lsn,
+            });
+        }
+        let zone_root = zone_directory(&self.root, self.zone);
+        let mut cursor = 0_usize;
+        for span in &snapshot.segments {
+            while cursor < proven.segments.len()
+                && proven.segments[cursor].first_lsn < span.first_lsn
+            {
+                cursor += 1;
+            }
+            let known = proven
+                .segments
+                .get(cursor)
+                .filter(|known| known.first_lsn == span.first_lsn)
+                .ok_or(StoreError::InvalidManifest(
+                    "segment is missing from the journal manifest",
+                ))?;
+            if known.file_len < span.file_len {
+                return Err(StoreError::InvalidManifest(
+                    "segment is shorter than the snapshot manifest",
+                ));
+            }
+            if known.last_lsn < span.last_lsn {
+                return Err(StoreError::InvalidManifest(
+                    "segment no longer contains the snapshot LSN range",
+                ));
+            }
+            if span.prefix_crc_valid {
+                let crc = if known.file_len == span.file_len {
+                    known.prefix_crc32
+                } else {
+                    // The segment grew since the snapshot, which covers a prefix.
+                    let path = segment_path(&zone_root, span.first_lsn);
+                    crc32_file_prefix(&path, span.file_len)?
+                };
+                if crc != span.prefix_crc32 {
+                    return Err(StoreError::InvalidManifest(
+                        "segment prefix CRC does not match the snapshot manifest",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
     /// Check a persisted manifest against the files currently on disk.
     /// This rejects missing segments, changed prefix bytes, changed file
     /// lengths, or a lost snapshot LSN range.
@@ -745,24 +809,36 @@ fn snapshot_manifest_from_disk(
     Ok(meta)
 }
 
+/// CRC32 of the first `len` bytes of a segment, streamed.
+///
+/// The prefix can be a whole 64 MiB segment, so this hashes in fixed 1 MiB
+/// chunks instead of materialising the prefix in memory.
 fn crc32_file_prefix(path: &Path, len: u64) -> Result<u32, StoreError> {
     let file = File::open(path).map_err(|source| StoreError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    let mut prefix = Vec::new();
-    file.take(len)
-        .read_to_end(&mut prefix)
-        .map_err(|source| StoreError::Io {
+    let mut take = file.take(len);
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    let mut hasher = Crc32::new();
+    let mut read_total = 0_u64;
+    loop {
+        let read = take.read(&mut buffer).map_err(|source| StoreError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-    if prefix.len() as u64 != len {
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        read_total += read as u64;
+    }
+    if read_total != len {
         return Err(StoreError::InvalidManifest(
             "segment prefix is shorter than the snapshot manifest",
         ));
     }
-    Ok(crc32_parts(&[&prefix]))
+    Ok(hasher.finish())
 }
 
 /// What one pass over a segment produces: the tail LSN, the exact byte length,

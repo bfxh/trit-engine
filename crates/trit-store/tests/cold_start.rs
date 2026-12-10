@@ -189,3 +189,57 @@ fn cold_start_zones_matches_the_single_zone_call() {
         assert_eq!(cold.manifest, single.manifest);
     }
 }
+/// The manifest-based validator must accept and reject exactly like the disk
+/// walk, and must not re-read sealed segments to do it.
+#[test]
+fn manifest_based_validation_matches_the_disk_walk() {
+    let temp = TempDir::new("validate-against");
+    let zone = ZoneId::new(4);
+    let opts = JournalOptions {
+        segment_bytes: 4 * 1024,
+        ..options()
+    };
+    {
+        let mut journal = SegmentJournal::open(&temp.path, zone, opts).expect("open");
+        append(&mut journal, &[3_u8; 512], 40);
+    }
+    let reader = JournalReader::open(&temp.path, zone, opts).expect("reader");
+    let snapshot = reader.snapshot_meta(Lsn::new(20)).expect("snapshot meta");
+    let proven = reader.cold_manifest().expect("manifest");
+    assert!(snapshot.segments.len() > 1, "want several segments");
+
+    // Healthy journal: both paths accept. This also covers the segment that grew
+    // after the snapshot, which is the only one the fast path has to read.
+    reader
+        .validate_snapshot_meta(&snapshot)
+        .expect("disk walk accepts");
+    reader
+        .validate_snapshot_against(&snapshot, &proven)
+        .expect("manifest-based accepts");
+
+    // A forged prefix CRC is rejected by both.
+    let mut forged_crc = snapshot.clone();
+    forged_crc.segments[0].prefix_crc32 ^= 1;
+    assert!(reader.validate_snapshot_meta(&forged_crc).is_err());
+    assert!(matches!(
+        reader.validate_snapshot_against(&forged_crc, &proven),
+        Err(StoreError::InvalidManifest(_))
+    ));
+
+    // A span longer than the segment on disk is rejected by both.
+    let mut forged_len = snapshot.clone();
+    forged_len.segments[0].file_len += 4096;
+    assert!(reader.validate_snapshot_meta(&forged_len).is_err());
+    assert!(matches!(
+        reader.validate_snapshot_against(&forged_len, &proven),
+        Err(StoreError::InvalidManifest(_))
+    ));
+
+    // A snapshot anchored past the proven journal is the dedicated error. Both
+    // manifests are individually well-formed, so this cannot be a coverage error.
+    let later = reader.snapshot_meta(Lsn::new(40)).expect("later meta");
+    assert!(matches!(
+        reader.validate_snapshot_against(&later, &snapshot),
+        Err(StoreError::SnapshotAheadOfJournal { .. })
+    ));
+}
