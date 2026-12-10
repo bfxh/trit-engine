@@ -2,6 +2,12 @@
 
 > 远端：[`bfxh/trit-engine`](https://github.com/bfxh/trit-engine)
 
+## 仓库边界
+
+- 通用数据库在 [`bfxh/trit-db`](https://github.com/bfxh/trit-db)，独立仓；本仓不 vendor、不复制数据库源码。
+- `crates/trit-store` 是引擎热存储（Journal / Snapshot / CAS / Zone GC），不是通用数据库；它依赖 `trit-kernel`，留在本仓。
+- 需要通用 DB 时，用 git dependency 接 `trit-db`；不要把 DB 源码塞进引擎仓。
+
 TRIT 不是“另一个 UE5”。目标品类是 **连续宇宙 + 工程沙盒 + 标准化模组**：同一颗行星从轨道可看、可穿大气、可落地，飞船内部、行星表面和太空不切场景；建造、电力、物流、损伤和持久化由规则层定义，而不是写死在渲染器里。
 
 M0 只做这件事的**地基**：把“坐标、帧、区域、时间”做成可测试、可验证、可被后续前端/服务器/模组依赖的内核。它不是渲染器，也不是物理引擎；渲染与前端由 LSSMJ 层提供。
