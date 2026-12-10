@@ -82,7 +82,7 @@ M0 只做这件事的**地基**：把“坐标、帧、区域、时间”做成�
 
 - `ColdCatalog` 契约：`record_snapshot` / `list_snapshots` / `record_journal_gc`，只做 catalog/analytics，不在 tick 热路径调用。
 - `SqliteColdCatalog`（`--features sqlite`）：`snapshots` + `journal_gc` 两张表，WAL + `synchronous=NORMAL`；按 `durable_lsn DESC` 查询；2 个测试覆盖写入、重开、空 backend 拒绝。
-- PostgreSQL 仍未接；DuckDB 在 M1.14 接同一语义。
+- PostgreSQL 于 M1.20 接同一语义（`--features postgres`，需真服务器）；DuckDB 在 M1.14 接入。
 
 ## M1.10 已实现（跨层 GC 编排 + 冷层异步队列）
 
@@ -116,6 +116,14 @@ M0 只做这件事的**地基**：把“坐标、帧、区域、时间”做成�
 - 5 个 `tests/cold_duckdb.rs` 测试：重开持久化、批量写入、批前拒绝空 backend、单条拒绝空 backend、通过队列离线程写入。
 - Windows 本机验收：DuckDB feature 5/5；默认 workspace 91/91；SQLite workspace 96/96；默认、SQLite、DuckDB clippy 与 `fmt --check` 全通过。
 - 构建注意：`libduckdb-sys` 的 bundled C++ 构建启用 `cc` parallel，cargo 默认会按逻辑核数起 `cc1plus`。16 GiB 机器必须用 `-j 2` 并把 `TMP/TEMP` 指到目标盘，否则会内存暴涨甚至整机重启。
+
+## M1.20 已实现（PostgreSQL 冷层 catalog）
+
+- `PostgresColdCatalog`（`--features postgres`，`postgres` 0.19 同步客户端 + `NoTls`）：与 SQLite / DuckDB 同一 `ColdCatalog` 语义、同一 schema；单条写入 `ON CONFLICT ... DO UPDATE`，`record_batch` 走一个事务，批前校验整批 `backend`。
+- 两处 PostgreSQL 特有的坑已经写进代码：建表要 `pg_advisory_xact_lock` 包事务（`CREATE TABLE IF NOT EXISTS` 并发建同名表会撞 `pg_type_typname_nsp_index`，5 个线程同时 `connect()` 就复现了）；`u64` id 超过 `BIGINT` 时返回 `ColdError::Invalid` 而不是静默截断。
+- `db_error` 把 `postgres::Error` 的 source 链摊平——不然服务器端错误只剩一句 `db error`，约束名和表名全丢。
+- 5 个 `tests/cold_postgres.rs` 测试全部 `#[ignore]`：没服务器时报 `ignored` 而不是假绿，`TRIT_PG_URL` 配错直接 panic。已在 Ubuntu 22.04 + PostgreSQL 14.25 上 `--test-threads=8` 真跑 5/5 通过。
+- `examples/cold_pg_bench.rs` 同轮对照 PostgreSQL 与 SQLite：单条 3 654 vs 26 420 rows/s，500 条批 7 501 vs 249 884 rows/s，读 top-100 1.28 vs 0.25 ms（loopback、2 vCPU 容器，只作同机对比）。数字与解读见 [`docs/COLD-DB.md`](docs/COLD-DB.md) §4.1。
 
 ## M1.13 已实现（多 Zone / 1M 回放基准）
 
@@ -230,6 +238,10 @@ Windows PowerShell（在 `code/` 这个仓根目录执行）：
 cargo test --workspace
 cargo test --workspace --features trit-store/sqlite
 cargo test -p trit-store --features duckdb --test cold_duckdb
+# PostgreSQL 要真服务器；没服务器这 5 个测试只报 ignored（故意不假绿）
+$env:TRIT_PG_URL='host=127.0.0.1 user=trit password=trit dbname=trit_test'
+cargo test -p trit-store --features postgres --test cold_postgres -- --ignored
+cargo run  -p trit-store --features postgres,sqlite --release --example cold_pg_bench
 cargo run  -p trit-headless
 cargo run  -p trit-store --release --example journal_bench
 cargo run  -p trit-store --release --example commit_bench
@@ -274,6 +286,8 @@ origin rebase                  landing 世界坐标 before == after，preserved=
 - `cargo test --workspace`：140 项通过（32 内核单测 + 1 无头演示回归 + 4 store 单测 + 5 CAS/GC + 6 cold queue + 11 CommitCoordinator + 15 Journal/lock/reader/GC + 1 multi-zone + 5 Snapshot + 2 zone GC + 1 online GC + 3 GC scheduler + 39 view-adapter + 15 latency）。
 - `cargo test --workspace --features trit-store/sqlite`：145 项通过（默认 140 + 5 个 `cold.rs` SQLite 冷层测试）。
 - `cargo test -p trit-store --features duckdb --test cold_duckdb`：5 项通过（DuckDB 冷层 catalog）。
+- `TRIT_PG_URL=... cargo test -p trit-store --features postgres --test cold_postgres -- --ignored`：5 项通过（Ubuntu 22.04 + PostgreSQL 14.25，`--test-threads=8`）。不带 `TRIT_PG_URL` 时同一命令报 5 ignored，不是通过。
+- `cargo clippy -p trit-store --features postgres --all-targets -- -D warnings`：通过。
 - `cargo clippy --workspace --all-targets -- -D warnings`：通过。
 - `cargo clippy -p trit-store --features sqlite --all-targets -- -D warnings`：通过。
 - `cargo clippy -p trit-store --features duckdb --test cold_duckdb -- -D warnings`：通过。
@@ -288,6 +302,6 @@ origin rebase                  landing 世界坐标 before == after，preserved=
 
 M0 之后才进入 M1：把 `FrameGraph` / `ZoneGraph` 接到 LSSMJ 提供的原生前端/渲染接口（窗口、交换链、相机、一个行星级网格），本仓不再自建 `trit-view` / `trit-gfx`，只保留适配层；同时保持“渲染不是权威”的边界。`trit-scan` 仍不搬进本仓库；需要穿透/隧穿/轨迹/信号时，以独立依赖或服务接入。
 
-存储侧已过 M1.6–M1.14：独立 `CommitCoordinator` + `durable_lsn`、Zone 独占写锁 + 共享 reader、在线 `snapshot_meta`/段 GC、writer 存活时的联合 zone GC、Snapshot v3 envelope + prefix CRC、CAS 分块与 dry-run GC、跨层 zone GC、GC 触发水位/后台调度、冷层异步队列、冷层批量事务与队列攒批、协调器 metrics/故障注入、CAS 基准、8 Zone / 1M 条回放基准，以及 SQLite / DuckDB 两种冷层 catalog 均已完成（默认 91 个测试、SQLite 96、DuckDB feature 5）。下一批是 PostgreSQL 冷层 catalog、Parquet analytics、Linux NVMe 复跑和更大规模的多 Zone 回放；不要先做 DB adapter，再回来补 tick 热路径。
+存储侧已过 M1.6–M1.14：独立 `CommitCoordinator` + `durable_lsn`、Zone 独占写锁 + 共享 reader、在线 `snapshot_meta`/段 GC、writer 存活时的联合 zone GC、Snapshot v3 envelope + prefix CRC、CAS 分块与 dry-run GC、跨层 zone GC、GC 触发水位/后台调度、冷层异步队列、冷层批量事务与队列攒批、协调器 metrics/故障注入、CAS 基准、8 Zone / 1M 条回放基准，以及 SQLite / DuckDB / PostgreSQL 三种冷层 catalog 均已完成（默认 140 个测试、SQLite 145、DuckDB feature 5；PostgreSQL 5 个 `#[ignore]` 测试已在 Linux + PG 14 上真跑通过）。下一批是 Parquet analytics、Linux NVMe 复跑、PostgreSQL 连接池与 `COPY` 批量导入和更大规模的多 Zone 回放；不要先做 DB adapter，再回来补 tick 热路径。
 
 存储与 GPU 的下一层设计见 [`../design/00-主线/trit-engine-v0.5-存储与GPU路线.md`](../design/00-主线/trit-engine-v0.5-存储与GPU路线.md)：热层 Journal + Snapshot、冷层可插拔数据库、LSSMJ 提供的原生渲染接口，以及 `trit-gpu` 只做 lab/金标的边界。
