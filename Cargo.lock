@@ -1023,6 +1023,10 @@ name = "trit-kernel"
 version = "0.1.0"
 
 [[package]]
+name = "trit-latency"
+version = "0.1.0"
+
+[[package]]
 name = "trit-store"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,11 @@
+[package]
+name = "trit-latency"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Input-to-photon latency markers, ring buffer and p50/p90/p99 reporting"
+
+[dependencies]

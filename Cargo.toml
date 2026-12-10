@@ -5,6 +5,7 @@ members = [
     "crates/trit-headless",
     "crates/trit-store",
     "crates/trit-view-adapter",
+    "crates/trit-latency",
 ]
 
 [workspace.package]
