@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 mod predict;
+mod predict_eval;
 mod warp;
 mod warp_cpu;
 
@@ -26,6 +27,9 @@ pub use lssmj_view::{
     VIEW_API_VERSION,
 };
 pub use predict::{PosePredictor, PoseSample, PredictionPolicy};
+pub use predict_eval::{
+    default_motions, degrees_to_px, evaluate, EvalConfig, Motion, MotionReport, Residual,
+};
 pub use warp::{DepthWarp, WarpPlan, WarpSource};
 pub use warp_cpu::{warp_frame, DepthFrame, FrameError, Hole, WarpedFrame};
 

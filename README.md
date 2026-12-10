@@ -1,4 +1,4 @@
-# TRIT Engine · M0 + M1.17b
+# TRIT Engine · M0 + M1.21
 
 > 远端：[`bfxh/trit-engine`](https://github.com/bfxh/trit-engine)
 
@@ -151,6 +151,7 @@ M0 只做这件事的**地基**：把“坐标、帧、区域、时间”做成�
 - 平移 warp 骨架：`DepthWarp` 做逐像素重投影（`x_new = R_newᵀ·R_old·x_old − R_newᵀ·Δ`），`shift_ndc` 给位移、`border_margin_ndc` 给边界余量；深度取线性 `+Z` 米，内部遮挡洞不填。
 - 整帧金标：`warp_frame` 前向光栅化一帧，按**新相机空间**的 z 解决碰撞，把洞分成 `Border` / `Disocclusion` 两类，给 GPU pass 做逐像素比对基准（`--example warp_cpu_demo` 打印 ASCII 洞图）。
 - 位姿外推：`PosePredictor` 用 8 样本窗口最小二乘估角速度；`max_horizon_ns` / `max_rate_deg_s` / `stale_after_ns` 三道夹子，样本陈旧时返回 `None` 而不是外推噪声。
+- 预测器校准：`predict_eval` 拿 6 条固定运动曲线量「预测后的 warp 残差 vs 保持锁存姿态的残差」。稳态转动省 100%，2 Hz 摆动省 91%，停止不会比不预测更差（窗口 8 ms ≤ 地平线 8.33 ms），但 ±0.5°/样本的手抖把收益吃到 1%、42% 的帧反而更差（`--example predict_eval_demo` 打印角度/像素两张表和地平线扫描，结论见 LATENCY.md §5.8）。
 - 渲染侧三条（`desired_maximum_frame_latency = 1`、flip model + waitable object、persistent mapped 相机 UBO）不在本仓，交换链归 LSSMJ。
 
 ## 明确不在 M0
@@ -283,8 +284,8 @@ origin rebase                  landing 世界坐标 before == after，preserved=
 
 ## 验收
 
-- `cargo test --workspace`：140 项通过（32 内核单测 + 1 无头演示回归 + 4 store 单测 + 5 CAS/GC + 6 cold queue + 11 CommitCoordinator + 15 Journal/lock/reader/GC + 1 multi-zone + 5 Snapshot + 2 zone GC + 1 online GC + 3 GC scheduler + 39 view-adapter + 15 latency）。
-- `cargo test --workspace --features trit-store/sqlite`：145 项通过（默认 140 + 5 个 `cold.rs` SQLite 冷层测试）。
+- `cargo test --workspace`：144 项通过（32 内核单测 + 1 无头演示回归 + 4 store 单测 + 5 CAS/GC + 6 cold queue + 11 CommitCoordinator + 15 Journal/lock/reader/GC + 1 multi-zone + 5 Snapshot + 2 zone GC + 1 online GC + 3 GC scheduler + 43 view-adapter + 15 latency）。
+- `cargo test --workspace --features trit-store/sqlite`：149 项通过（默认 144 + 5 个 `cold.rs` SQLite 冷层测试）。
 - `cargo test -p trit-store --features duckdb --test cold_duckdb`：5 项通过（DuckDB 冷层 catalog）。
 - `TRIT_PG_URL=... cargo test -p trit-store --features postgres --test cold_postgres -- --ignored`：5 项通过（Ubuntu 22.04 + PostgreSQL 14.25，`--test-threads=8`）。不带 `TRIT_PG_URL` 时同一命令报 5 ignored，不是通过。
 - `cargo clippy -p trit-store --features postgres --all-targets -- -D warnings`：通过。
@@ -302,6 +303,6 @@ origin rebase                  landing 世界坐标 before == after，preserved=
 
 M0 之后才进入 M1：把 `FrameGraph` / `ZoneGraph` 接到 LSSMJ 提供的原生前端/渲染接口（窗口、交换链、相机、一个行星级网格），本仓不再自建 `trit-view` / `trit-gfx`，只保留适配层；同时保持“渲染不是权威”的边界。`trit-scan` 仍不搬进本仓库；需要穿透/隧穿/轨迹/信号时，以独立依赖或服务接入。
 
-存储侧已过 M1.6–M1.14：独立 `CommitCoordinator` + `durable_lsn`、Zone 独占写锁 + 共享 reader、在线 `snapshot_meta`/段 GC、writer 存活时的联合 zone GC、Snapshot v3 envelope + prefix CRC、CAS 分块与 dry-run GC、跨层 zone GC、GC 触发水位/后台调度、冷层异步队列、冷层批量事务与队列攒批、协调器 metrics/故障注入、CAS 基准、8 Zone / 1M 条回放基准，以及 SQLite / DuckDB / PostgreSQL 三种冷层 catalog 均已完成（默认 140 个测试、SQLite 145、DuckDB feature 5；PostgreSQL 5 个 `#[ignore]` 测试已在 Linux + PG 14 上真跑通过）。下一批是 Parquet analytics、Linux NVMe 复跑、PostgreSQL 连接池与 `COPY` 批量导入和更大规模的多 Zone 回放；不要先做 DB adapter，再回来补 tick 热路径。
+存储侧已过 M1.6–M1.14：独立 `CommitCoordinator` + `durable_lsn`、Zone 独占写锁 + 共享 reader、在线 `snapshot_meta`/段 GC、writer 存活时的联合 zone GC、Snapshot v3 envelope + prefix CRC、CAS 分块与 dry-run GC、跨层 zone GC、GC 触发水位/后台调度、冷层异步队列、冷层批量事务与队列攒批、协调器 metrics/故障注入、CAS 基准、8 Zone / 1M 条回放基准，以及 SQLite / DuckDB / PostgreSQL 三种冷层 catalog 均已完成（默认 144 个测试、SQLite 149、DuckDB feature 5；PostgreSQL 5 个 `#[ignore]` 测试已在 Linux + PG 14 上真跑通过）。下一批是 Parquet analytics、Linux NVMe 复跑、PostgreSQL 连接池与 `COPY` 批量导入和更大规模的多 Zone 回放；不要先做 DB adapter，再回来补 tick 热路径。
 
 存储与 GPU 的下一层设计见 [`../design/00-主线/trit-engine-v0.5-存储与GPU路线.md`](../design/00-主线/trit-engine-v0.5-存储与GPU路线.md)：热层 Journal + Snapshot、冷层可插拔数据库、LSSMJ 提供的原生渲染接口，以及 `trit-gpu` 只做 lab/金标的边界。
