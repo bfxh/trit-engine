@@ -533,13 +533,32 @@ mod postgres_catalog {
         client: RefCell<Client>,
     }
 
+    // Arbitrary constant: one lock key for "trit cold catalog DDL".
+    const DDL_LOCK_KEY: i64 = 0x7472_6974_636f_6c64;
+
     impl PostgresColdCatalog {
         pub fn connect(url: &str) -> Result<Self, ColdError> {
             let mut client = Client::connect(url, NoTls).map_err(db_error)?;
-            client.batch_execute(SCHEMA).map_err(db_error)?;
+            Self::create_schema(&mut client)?;
             Ok(Self {
                 client: RefCell::new(client),
             })
+        }
+
+        /// Create tables under an advisory lock.
+        ///
+        /// `CREATE TABLE IF NOT EXISTS` is not concurrency-safe in PostgreSQL:
+        /// two sessions racing on the same name can hit a unique violation on
+        /// `pg_type_typname_nsp_index`. Several processes opening the catalog at
+        /// once is the normal case (every test binary does it), so the DDL runs
+        /// inside a transaction that first takes a session-independent lock.
+        fn create_schema(client: &mut Client) -> Result<(), ColdError> {
+            let mut transaction = client.transaction().map_err(db_error)?;
+            transaction
+                .execute("SELECT pg_advisory_xact_lock($1)", &[&DDL_LOCK_KEY])
+                .map_err(db_error)?;
+            transaction.batch_execute(SCHEMA).map_err(db_error)?;
+            transaction.commit().map_err(db_error)
         }
 
         pub fn snapshot_count(&self) -> Result<u64, ColdError> {
@@ -683,6 +702,16 @@ mod postgres_catalog {
     }
 
     fn db_error(error: postgres::Error) -> ColdError {
-        ColdError::Db(error.to_string())
+        // `postgres::Error`'s Display prints only "db error" for server-side
+        // failures; the actual constraint/message lives in the source chain.
+        // Flattening the chain is what makes a violated constraint visible.
+        let mut message = error.to_string();
+        let mut source = std::error::Error::source(&error);
+        while let Some(cause) = source {
+            message.push_str(": ");
+            message.push_str(&cause.to_string());
+            source = cause.source();
+        }
+        ColdError::Db(message)
     }
 }
