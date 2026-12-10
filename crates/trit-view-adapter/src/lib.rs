@@ -18,7 +18,8 @@ use trit_kernel::prelude::*;
 
 pub use lssmj_view::{
     interpolate, AssetId, CameraState, EntityId, FrameOutput, HitEntry, InputEvent, InputKind,
-    InstanceView, SceneFrame, UiItem, ViewBackend, ViewError, ViewSnapshot, VIEW_API_VERSION,
+    InstanceView, PointerSample, SceneFrame, UiItem, ViewBackend, ViewError, ViewSnapshot,
+    VIEW_API_VERSION,
 };
 
 /// Camera rotation and lens, sampled on its own clock instead of the world tick.
@@ -71,6 +72,84 @@ impl CameraPose {
 impl Default for CameraPose {
     fn default() -> Self {
         Self::DEFAULT
+    }
+}
+
+/// Turns raw pointer deltas into camera rotation, one sample at a time.
+///
+/// The camera reads the backend's freshest sample after the world tick and
+/// before submission, so it never waits for a `drain_input` batch. Because that
+/// channel is a snapshot rather than a queue, the drive de-duplicates on
+/// `sample_ns`: replaying a sample can never double the rotation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraDrive {
+    yaw_deg: f32,
+    pitch_deg: f32,
+    sensitivity_deg_per_px: f32,
+    max_pitch_deg: f32,
+    last_sample_ns: Option<u64>,
+}
+
+impl CameraDrive {
+    /// Drive with the given sensitivity and a symmetric pitch limit.
+    pub fn new(sensitivity_deg_per_px: f32, max_pitch_deg: f32) -> Self {
+        Self {
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            sensitivity_deg_per_px,
+            max_pitch_deg: max_pitch_deg.abs().min(89.9),
+            last_sample_ns: None,
+        }
+    }
+
+    /// Current yaw in degrees, wrapped to `[-180, 180)`.
+    pub fn yaw_deg(&self) -> f32 {
+        self.yaw_deg
+    }
+
+    /// Current pitch in degrees, clamped by the drive's limit.
+    pub fn pitch_deg(&self) -> f32 {
+        self.pitch_deg
+    }
+
+    /// Pose to hand to [`ViewAdapter::latch_camera_rotation`].
+    pub fn pose(&self) -> CameraPose {
+        CameraPose {
+            yaw_deg: self.yaw_deg,
+            pitch_deg: self.pitch_deg,
+            ..CameraPose::DEFAULT
+        }
+    }
+
+    /// Applies a sample at most once, keyed by `sample_ns`.
+    ///
+    /// Returns whether the camera moved. Non-finite deltas and replayed or
+    /// out-of-order samples are ignored.
+    pub fn apply(&mut self, sample: PointerSample) -> bool {
+        if !sample.is_valid() {
+            return false;
+        }
+        if self
+            .last_sample_ns
+            .is_some_and(|last| sample.sample_ns <= last)
+        {
+            return false;
+        }
+        self.last_sample_ns = Some(sample.sample_ns);
+        let delta = sample.dx_px * self.sensitivity_deg_per_px;
+        self.yaw_deg = wrap_deg(self.yaw_deg + delta);
+        self.pitch_deg = (self.pitch_deg - sample.dy_px * self.sensitivity_deg_per_px)
+            .clamp(-self.max_pitch_deg, self.max_pitch_deg);
+        true
+    }
+}
+
+fn wrap_deg(deg: f32) -> f32 {
+    let wrapped = (deg + 180.0).rem_euclid(360.0) - 180.0;
+    if wrapped == 180.0 {
+        -180.0
+    } else {
+        wrapped
     }
 }
 
@@ -261,6 +340,18 @@ impl ViewAdapter {
     pub fn drain_input<B: ViewBackend>(&self, backend: &mut B) -> Vec<InputEvent> {
         backend.drain_input()
     }
+
+    /// Reads the backend's freshest pointer sample and advances `drive`.
+    ///
+    /// Call after the world tick and immediately before
+    /// [`ViewAdapter::latch_camera_rotation`]; waiting for `drain_input` instead
+    /// would cost up to a full tick of camera latency.
+    pub fn poll_camera<B: ViewBackend>(&self, backend: &B, drive: &mut CameraDrive) -> CameraPose {
+        if let Some(sample) = backend.latest_pointer() {
+            drive.apply(sample);
+        }
+        drive.pose()
+    }
 }
 
 /// Deterministic fake backend used by the golden case. A real LSSMJ backend
@@ -268,11 +359,20 @@ impl ViewAdapter {
 #[derive(Debug, Default)]
 pub struct HashBackend {
     inputs: Vec<InputEvent>,
+    pointer: Option<PointerSample>,
 }
 
 impl HashBackend {
     pub fn with_inputs(inputs: Vec<InputEvent>) -> Self {
-        Self { inputs }
+        Self {
+            inputs,
+            pointer: None,
+        }
+    }
+
+    pub fn with_pointer(mut self, pointer: PointerSample) -> Self {
+        self.pointer = Some(pointer);
+        self
     }
 }
 
@@ -315,6 +415,10 @@ impl ViewBackend for HashBackend {
 
     fn drain_input(&mut self) -> Vec<InputEvent> {
         std::mem::take(&mut self.inputs)
+    }
+
+    fn latest_pointer(&self) -> Option<PointerSample> {
+        self.pointer
     }
 }
 
@@ -564,6 +668,57 @@ mod tests {
         .unwrap_err();
         assert!(matches!(error, AdapterError::InvalidPose(_)));
         assert_eq!(frame.snapshot.camera.yaw_deg, 0.0);
+    }
+
+    #[test]
+    fn camera_drive_applies_sensitivity_and_clamps_pitch() {
+        let mut drive = CameraDrive::new(0.1, 80.0);
+        assert!(drive.apply(PointerSample::new(1, 100.0, 0.0)));
+        assert!((drive.yaw_deg() - 10.0).abs() < 1e-4);
+        assert_eq!(drive.pitch_deg(), 0.0);
+
+        // dy is screen-down positive, so looking up means a negative delta.
+        assert!(drive.apply(PointerSample::new(2, 0.0, -2000.0)));
+        assert_eq!(drive.pitch_deg(), 80.0);
+
+        assert!(drive.apply(PointerSample::new(3, 0.0, 4000.0)));
+        assert_eq!(drive.pitch_deg(), -80.0);
+    }
+
+    #[test]
+    fn camera_drive_ignores_replayed_and_invalid_samples() {
+        let mut drive = CameraDrive::new(0.1, 80.0);
+        assert!(drive.apply(PointerSample::new(10, 10.0, 0.0)));
+        assert!(!drive.apply(PointerSample::new(10, 10.0, 0.0)));
+        assert!(!drive.apply(PointerSample::new(9, 10.0, 0.0)));
+        assert!(!drive.apply(PointerSample::new(11, f32::NAN, 0.0)));
+        assert!((drive.yaw_deg() - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn camera_drive_wraps_yaw() {
+        let mut drive = CameraDrive::new(1.0, 80.0);
+        assert!(drive.apply(PointerSample::new(1, 200.0, 0.0)));
+        assert!((drive.yaw_deg() + 160.0).abs() < 1e-3);
+        assert!(drive.apply(PointerSample::new(2, 200.0, 0.0)));
+        assert!(drive.yaw_deg() < 180.0 && drive.yaw_deg() >= -180.0);
+        assert!((drive.yaw_deg() - 40.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn poll_camera_reads_the_backend_sample() {
+        let (graph, _, _) = graph();
+        let adapter = ViewAdapter::new(graph);
+        let backend = HashBackend::default().with_pointer(PointerSample::new(1, 50.0, -25.0));
+        let mut drive = CameraDrive::new(0.2, 80.0);
+
+        let pose = adapter.poll_camera(&backend, &mut drive);
+        assert!((pose.yaw_deg - 10.0).abs() < 1e-4);
+        assert!((pose.pitch_deg - 5.0).abs() < 1e-4);
+
+        // Polling again before the device produces a new sample must not move it.
+        let again = adapter.poll_camera(&backend, &mut drive);
+        assert_eq!(pose, again);
     }
 
     #[test]

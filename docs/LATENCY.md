@@ -67,7 +67,7 @@ M1.15 验收：
 后续里程碑：
 
 - **M1.16 队列 + 晚锁存**（引擎侧已落地，见 §5.1）：`desired_maximum_frame_latency = 1`；flip model + waitable object；相机 UBO persistent mapping，提交前最后一刻写。
-- **M1.17 相机时钟**：`InputEvent` 带时间戳，`latest_sample` 通道，相机连续求值，不参与 `alpha` 插值。
+- **M1.17 相机时钟**（已落地，见 §5.2）：`latest_sample` 通道，相机连续求值，不参与 `alpha` 插值。
 - **M1.18 旋转 warp**：present 前按最新相机重投影；HUD/准星钉屏幕空间；洞用上一帧 color+depth 补。
 - **M1.19 预测渲染 + guard band**：按预测位置渲染再 warp 回真实视角，压 p99。
 
@@ -96,6 +96,41 @@ M1.15 验收：
    第一个 draw 之前写；写完再提交 command buffer。
 
 这三条接上之前，报告里的 `queue` 段就是队列深度的直接读数。
+
+## 5.2 M1.17 落地情况
+
+契约（LSSMJ `lssmj-view` v0.2.0，rev `a78f500`）：
+
+- `PointerSample { sample_ns, dx_px, dy_px }`：设备产生的最新位移，带单调时间戳。
+- `ViewBackend::latest_pointer() -> Option<PointerSample>`：默认返回 `None`，
+  不实现的后端行为完全不变，所以这是 additive 改动。
+- **它是快照，不是队列**：连续两次读可能拿到同一个样本，调用方必须按
+  `sample_ns` 去重。这是整个通道最容易写错的地方。
+
+引擎侧（本仓）：
+
+- `CameraDrive`：灵敏度换算、pitch 对称钳制（上限 89.9°）、yaw 归一化到
+  `[-180, 180)`；`apply()` 按 `sample_ns` 去重，重复、回放、乱序样本一律丢弃，
+  非有限位移也丢弃。
+- `ViewAdapter::poll_camera(backend, drive) -> CameraPose`：读一次最新样本，
+  推进 drive，返回可直接锁存的姿态。
+
+帧内顺序固定为：
+
+```rust
+let _ = adapter.drain_input(&mut backend);      // UI / 命令，仍按 tick 批处理
+// … tick、build_snapshot、build_frame …
+let pose = adapter.poll_camera(&backend, &mut drive);
+ViewAdapter::latch_camera_rotation(&mut frame, pose)?;
+adapter.submit(&mut backend, &frame)?;
+```
+
+注意 `build_frame` 用到的 snapshot 仍然只带 tick 时的姿态，最终画面用的是
+`poll_camera` 之后锁存的姿态——这正是把相机从 tick 时基里摘出来的意思。
+
+还剩一处没接：`Marker::Input` 应该直接取 `sample.sample_ns`，前提是输入时间戳
+和 `FrameClock` 的 origin 同源。下一步要么让 host 把 origin 传给输入层，要么
+让 `FrameClock` 接受一个外部时间戳作为 `Input`。
 
 ## 6. 依据
 

@@ -704,7 +704,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "lssmj-view"
 version = "0.1.0"
-source = "git+https://github.com/bfxh/LSSMJ.git?rev=9423e0a8ae39621c97929fbaccb41bb1aff01f2d#9423e0a8ae39621c97929fbaccb41bb1aff01f2d"
+source = "git+https://github.com/bfxh/LSSMJ.git?rev=a78f5001a0a6c3e59f60fb0ac9cf09e56d6f9a1b#a78f5001a0a6c3e59f60fb0ac9cf09e56d6f9a1b"
 
 [[package]]
 name = "memchr"
