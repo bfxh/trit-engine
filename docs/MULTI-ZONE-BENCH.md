@@ -433,7 +433,7 @@ windows 与 Linux 各跑一次（8 Zone，head 25k + tail 25k 条 × 128 B，快
 journal 两遍**：一遍 `cold_manifest`，一遍 `validate_snapshot_meta`，两遍算的是同一批前缀 CRC。
 Linux 上这笔固定账约 13–15 ms/Zone，比 manifest 那一遍还贵（因为它多读了一次前缀）。
 修法很清楚：拿已经证过的 manifest 去校验快照（封存段只比 `file_len`/`prefix_crc32`/`last_lsn`，
-O(1) 不读盘；只有仍在增长的最后一段需要按快照长度补算前缀 CRC）。留作 M1.32，先有数字再动手。
+O(1) 不读盘；只有仍在增长的最后一段需要按快照长度补算前缀 CRC）。已在 §4.12 落地并复测：固定那截从约 15 ms/Zone 掉到约 4 ms，快照段重新跟 payload 走。
 
 **二、真正冷启动要保留 payload，页错误就回来了。** 16 MiB 快照在 `snapshot_bench` 里是 4.6 ms
 （Linux）/ 8.4 ms（Windows），因为那里每次循环都丢掉 payload，分配器反复用同一块热内存。
@@ -446,6 +446,71 @@ O(1) 不读盘；只有仍在增长的最后一段需要按快照长度补算前
 `flush()` 返回后断言 `!metrics.sync_alive`，可 sync 线程是异步收尾的，全量跑时偶尔还没退出就断言，
 Linux CI 上已经炸过一次（本轮 `cargo test --workspace` 就复现了，单跑 6 次全过）。改成最多等 2 s 轮询，
 断言本身（注入失败后线程必须退出）不变。
+
+## 4.12 M1.32：冷启动只证一遍 journal
+
+§4.11 的两个发现里，第一个是明确的技术债：`cold_start_zone` 先用 `cold_manifest` 把 journal 证一遍，
+又把快照交给 `validate_snapshot_meta`，而后者为了比前缀 CRC 又把同一批 segment 从头扫了一遍。
+这一节就是把这笔固定成本删掉之后的数字。
+
+### 改动
+
+- 新增 `JournalReader::validate_snapshot_against(snapshot, proven)`：拿一个**已经从盘上证过的**
+  journal manifest 去校验快照 manifest。封存段只比三个数（`file_len`、`last_lsn`、`prefix_crc32`），
+  O(1) 不读盘；只有仍在增长的最后一段需要按快照偏移补算一次前缀 CRC。保证与 `validate_snapshot_meta`
+  相同，错误文本也刻意一致（`InvalidManifest` + 同样的 reason 字符串），方便回归时直接对比。
+- `crc32_file_prefix` 改成 1 MiB 分块 + 增量 `Crc32`。原来 `read_to_end` 把整个前缀读进 `Vec`：
+  64 MiB 段就是一次 64 MiB 分配加一次全量拷贝，而这段代码正好在冷启动的关键路径上。
+- `cold_start_zone` 删掉手写的「快照超前 journal」判断和 `validate_snapshot_meta` 调用，统一走新方法
+  （超前仍报 `SnapshotAheadOfJournal`，不降级）。
+- `validate_snapshot_meta` 原样保留，作为「从零开始」的路径，也是新方法的对照物。
+- 新增测试 `manifest_based_validation_matches_the_disk_walk`：同一条 journal 上健康快照两条路都接受
+  （含快照之后长出来的那段），伪造前缀 CRC、伪造更长的段、快照锚点超前三种情况两条路都拒绝，
+  且超前必须是那个专用错误。
+
+### 数字（8 Zone，head/tail 25k × 128 B，16 MiB 快照）
+
+| 项目 | Windows（24 核） | Linux（2 vCPU） |
+| --- | --- | --- |
+| M1.31 默认线程 wall | 77.0 ms（8 线程） | 304.2 ms（2 线程） |
+| **M1.32 默认线程 wall** | **47.8–48.4 ms（8 线程）** | **257.5–267.3 ms（2 线程）** |
+| M1.31 1 线程 wall | 295.2 ms | 520.0 ms |
+| **M1.32 1 线程 wall** | **176.3–215.4 ms** | **437.4 ms** |
+| manifest / Zone（1 线程） | 6.2–7.3 ms | 7.0 ms |
+| snapshot / Zone（1 线程） | 9.3–11.7 ms | 41.8 ms |
+| tail / Zone（1 线程） | 5.8–6.8 ms | 5.7 ms |
+
+**判据不是 wall，是「把快照调小之后 `snapshot` 段还动不动」。** 同样的 bench 把
+`TRIT_START_SNAPSHOT_MIB` 从 16 调到 1：
+
+| `snapshot` 段 / Zone | 16 MiB | 1 MiB | 比值 |
+| --- | --- | --- | --- |
+| Linux M1.31（2 线程） | 51.2 ms | 15.0 ms | 3.4× |
+| **Linux M1.32（2 线程）** | **44.6 ms** | **5.0 ms** | **8.9×** |
+| Windows M1.31（8 线程） | 20.7 ms | 19.7 ms | 1.05× |
+| **Windows M1.32（8 线程）** | **26.9–28.9 ms** | **8.1 ms** | **3.3×** |
+
+M1.31 的 Windows 那一行几乎不随 payload 变（20.7 vs 19.7），说明那段里全是固定成本，也就是第二遍
+journal 走查；现在同样的对照变成 27 vs 8，固定那截从约 19 ms 掉到约 4 ms，剩下的部分才开始跟数据量
+走。Linux 从 15.0 掉到 5.0 是同一件事的另一个尺度：那 10 ms 正好是 §4.11 量到的 13–15 ms/Zone 里
+落在 `snapshot` 段上的部分。1 MiB 对照的 wall 也跟着掉（Linux 2 线程 73.2 ms，1 线程 133.3 ms）。
+
+wall 的整体收益：Linux 304.2 → 257.5–267.3（−14%），1 线程 520.0 → 437.4（−16%）；
+Windows 8 线程 77.0 → 47.8（−38%），1 线程 295.2 → 176.3（−40%）。
+
+两个不当结论用的数字：
+
+- Windows 8 线程下逐 Zone 的 `snapshot` 段现在是 26.9–28.9 ms，比 M1.31 的 20.7 还高。这是 8 个线程抢
+  同一块盘的排队，不是回退：同一时刻的 wall 从 77.0 掉到 48，1 线程的同一段也从 20.7 掉到 9.3–11.7。
+  逐 Zone 分段在并发下不能跨版本横比，只有 1 线程和 wall 可以。
+- Linux 16 MiB 的 `snapshot` 段还剩下 44.6 ms，约合 344–359 MiB/s，已经在盘带宽上，不是校验的钱。
+  「加载 16 MiB 只要 4–5 ms」仍然只在丢掉 payload 时成立（§4.11 发现二没变）。
+
+### 验证
+
+- `fmt --check` 干净；`clippy --workspace --all-targets -D warnings` 干净（Windows 与 Linux 都跑）。
+- 测试计数：默认 **169**（M1.31 为 168，新增的那条对照测试）、`sqlite` **174**、`crc-soft` **169**，
+  Windows 与 Linux 完全一致，全部通过。
 
 ## 5. 解释与限制
 
