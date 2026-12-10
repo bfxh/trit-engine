@@ -26,6 +26,11 @@
 //!
 //! Screen-space UI must **not** go through this warp: health bars, crosshairs
 //! and minimaps live in display space and would swim.
+//!
+//! When the camera also **translates** the homography is no longer exact: the
+//! mapping depends on each pixel's depth. [`DepthWarp`] is the per-pixel CPU
+//! reference for that case, and the one a shader with a depth buffer has to
+//! match.
 
 use crate::CameraPose;
 
@@ -172,6 +177,144 @@ impl WarpPlan {
     }
 }
 
+/// General late warp: rotation, lens **and** camera translation, per pixel.
+///
+/// Translation breaks the homography — how far a pixel moves now depends on its
+/// depth. With the depth buffer in hand the reprojection is exact:
+///
+/// ```text
+/// x_old = z_old * K_old^-1 * [u_old, 1]                  // undo projection
+/// x_new = R_new^T * R_old * x_old - R_new^T * delta_m     // new camera space
+/// u_new = project(K_new, x_new)
+/// ```
+///
+/// `camera_delta_m` is `C_new - C_old` in the render frame's axes: how far the
+/// camera has moved since this frame was drawn. Positive `X` moves the camera
+/// right, so the image shifts left.
+///
+/// Use [`WarpPlan`] when the camera only rotated: that case is an exact
+/// homography, needs no depth, and has no interior holes. Interior holes
+/// (disocclusion) are inherent here and are **not** filled by this type; it only
+/// reports where the old frame stops covering the new one
+/// ([`DepthWarp::border_margin_ndc`]). Filling them needs the previous frame's
+/// colour plus a strategy (stretch, clamp, or reproject from the last two frames).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DepthWarp {
+    old: WarpSource,
+    new: WarpSource,
+    delta_m: [f32; 3],
+    /// `R_new^T * R_old`.
+    r_delta: [[f32; 3]; 3],
+    /// `-R_new^T * delta_m`, the constant term in new camera space.
+    offset_m: [f32; 3],
+    k_new: [[f32; 3]; 3],
+    k_old_inv: [[f32; 3]; 3],
+}
+
+impl DepthWarp {
+    /// Builds the warp from the rendered frame to the camera now.
+    ///
+    /// A non-finite translation degrades to zero (rotation-only) instead of
+    /// poisoning every pixel.
+    pub fn between(old: WarpSource, new: WarpSource, camera_delta_m: [f32; 3]) -> Self {
+        let delta_m = if camera_delta_m.iter().all(|v| v.is_finite()) {
+            camera_delta_m
+        } else {
+            [0.0; 3]
+        };
+        let r_new_t = transpose(rotation(new.pose));
+        let r_delta = mat3_mul(r_new_t, rotation(old.pose));
+        let offset_m = mat3_mul_vec(r_new_t, [-delta_m[0], -delta_m[1], -delta_m[2]]);
+        Self {
+            old,
+            new,
+            delta_m,
+            r_delta,
+            offset_m,
+            k_new: intrinsic(new.pose, new.aspect),
+            k_old_inv: intrinsic_inverse(old.pose, old.aspect),
+        }
+    }
+
+    /// Camera movement used by this warp, in render-frame axes.
+    pub fn camera_delta_m(&self) -> [f32; 3] {
+        self.delta_m
+    }
+
+    /// Whether the camera stood still, within `eps_m` on every axis.
+    pub fn is_pure_rotation(&self, eps_m: f32) -> bool {
+        self.delta_m.iter().all(|d| d.abs() <= eps_m)
+    }
+
+    /// Reprojects one old-frame pixel to the new camera's NDC.
+    ///
+    /// `depth_m` is the **linear** depth along the old camera's `+Z` axis (not
+    /// `z_ndc`, not 1/w). Returns `None` for a non-positive or non-finite depth,
+    /// or when the point ends up behind the new camera.
+    pub fn reproject(&self, old_ndc: [f32; 2], depth_m: f32) -> Option<[f32; 2]> {
+        if !depth_m.is_finite() || depth_m <= 0.0 {
+            return None;
+        }
+        let ray = mat3_mul_vec(self.k_old_inv, [old_ndc[0], old_ndc[1], 1.0]);
+        let x_old = [ray[0] * depth_m, ray[1] * depth_m, ray[2] * depth_m];
+        let rotated = mat3_mul_vec(self.r_delta, x_old);
+        let x_new = [
+            rotated[0] + self.offset_m[0],
+            rotated[1] + self.offset_m[1],
+            rotated[2] + self.offset_m[2],
+        ];
+        if x_new[2] <= 1e-6 {
+            return None;
+        }
+        let projected = mat3_mul_vec(self.k_new, [x_new[0] / x_new[2], x_new[1] / x_new[2], 1.0]);
+        if projected[2].abs() <= 1e-9 {
+            return None;
+        }
+        let ndc = [projected[0] / projected[2], projected[1] / projected[2]];
+        (ndc[0].is_finite() && ndc[1].is_finite()).then_some(ndc)
+    }
+
+    /// NDC displacement of the screen centre at `depth_m`.
+    ///
+    /// The cheapest way to answer "how much will this frame swim". Sign follows
+    /// the image, not the camera: moving right gives a negative `x`.
+    pub fn shift_ndc(&self, depth_m: f32) -> Option<[f32; 2]> {
+        self.reproject([0.0, 0.0], depth_m)
+    }
+
+    /// Border margin `[x, y]` the old frame must cover for the nearest geometry.
+    ///
+    /// A conservative bound: every probe is evaluated at `min_depth_m`, which is
+    /// where translation displaces the image most. It covers content that left
+    /// the frame; it says nothing about interior disocclusion.
+    ///
+    /// `[2.0, 2.0]` means the probe ended up behind the camera and the frame is
+    /// not salvageable.
+    pub fn border_margin_ndc(&self, min_depth_m: f32) -> [f32; 2] {
+        let mut band = [0.0_f32; 2];
+        let probes = [
+            [-1.0, -1.0],
+            [1.0, -1.0],
+            [1.0, 1.0],
+            [-1.0, 1.0],
+            [0.0, -1.0],
+            [0.0, 1.0],
+            [-1.0, 0.0],
+            [1.0, 0.0],
+        ];
+        for probe in probes {
+            match self.reproject(probe, min_depth_m) {
+                Some(moved) => {
+                    band[0] = band[0].max((moved[0] - probe[0]).abs());
+                    band[1] = band[1].max((moved[1] - probe[1]).abs());
+                }
+                None => return [2.0, 2.0],
+            }
+        }
+        band
+    }
+}
+
 /// Shortest signed difference `to - from` in degrees, in `(-180, 180]`.
 fn shortest_delta_deg(from: f32, to: f32) -> f32 {
     let delta = (to - from + 180.0).rem_euclid(360.0) - 180.0;
@@ -213,6 +356,14 @@ fn mat3_mul(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
         }
     }
     out
+}
+
+fn mat3_mul_vec(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
 }
 
 fn transpose(m: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
@@ -387,5 +538,115 @@ mod tests {
         assert_eq!(src.aspect, 1.0);
         let plan = WarpPlan::between(src, WarpSource::new(CameraPose::new(10.0, 5.0), 0.0));
         assert!(plan.homography().iter().flatten().all(|v| v.is_finite()));
+    }
+
+    /// Projection with an explicit camera position, used as the oracle.
+    fn project_from(
+        pose: CameraPose,
+        aspect: f32,
+        camera: [f32; 3],
+        world: [f32; 3],
+    ) -> ([f32; 2], f32) {
+        let r = rotation(pose);
+        let v = [
+            world[0] - camera[0],
+            world[1] - camera[1],
+            world[2] - camera[2],
+        ];
+        let x = r[0][0] * v[0] + r[1][0] * v[1] + r[2][0] * v[2];
+        let y = r[0][1] * v[0] + r[1][1] * v[1] + r[2][1] * v[2];
+        let z = r[0][2] * v[0] + r[1][2] * v[1] + r[2][2] * v[2];
+        let f = focal(pose);
+        ([x / z * f / aspect, y / z * f], z)
+    }
+
+    #[test]
+    fn translation_reprojection_matches_direct_projection() {
+        let old = source(0.0, 0.0, 60.0, 16.0 / 9.0);
+        let new = source(0.0, 0.0, 60.0, 16.0 / 9.0);
+        let delta = [0.6_f32, -0.25, 0.0];
+        let warp = DepthWarp::between(old, new, delta);
+        assert_eq!(warp.camera_delta_m(), delta);
+        assert!(!warp.is_pure_rotation(0.1));
+
+        // Near, mid and far geometry, off-axis in both directions.
+        let worlds = [
+            [0.0_f32, 0.0, 10.0],
+            [2.0, 1.0, 8.0],
+            [-3.0, -1.0, 20.0],
+            [1.5, -0.5, 100.0],
+            [0.2, 0.1, 1.5],
+        ];
+        for world in worlds {
+            let (u_old, z_old) = project_from(old.pose, old.aspect, [0.0; 3], world);
+            let (u_new, _) = project_from(new.pose, new.aspect, delta, world);
+            let warped = warp.reproject(u_old, z_old).expect("in front of both");
+            assert_close(warped, u_new, 2e-3);
+        }
+    }
+
+    #[test]
+    fn zero_translation_matches_the_rotation_homography() {
+        let old = source(0.0, 0.0, 60.0, 16.0 / 9.0);
+        let new = source(9.0, -4.0, 70.0, 16.0 / 9.0);
+        let warp = DepthWarp::between(old, new, [0.0; 3]);
+        let plan = WarpPlan::between(old, new);
+        assert!(warp.is_pure_rotation(0.0));
+
+        for probe in [[0.0, 0.0], [0.7, 0.3], [-0.9, 0.55]] {
+            // With no translation the depth cancels out entirely.
+            let near = warp.reproject(probe, 0.8).expect("near");
+            let far = warp.reproject(probe, 250.0).expect("far");
+            assert_close(near, far, 1e-3);
+            assert_close(near, plan.apply(probe).expect("homography"), 2e-3);
+        }
+    }
+
+    #[test]
+    fn near_geometry_shifts_more_than_far_geometry() {
+        let src = source(0.0, 0.0, 60.0, 1.0);
+        // Camera moved 0.5 m right; the image must move left.
+        let warp = DepthWarp::between(src, src, [0.5, 0.0, 0.0]);
+        let near = warp.shift_ndc(2.0).expect("near");
+        let far = warp.shift_ndc(20.0).expect("far");
+
+        assert!(near[0] < -0.05, "image should move left, got {near:?}");
+        // Shift goes as 1/depth: ten times closer, ten times the shift.
+        assert!((near[0] / far[0] - 10.0).abs() < 1e-3);
+        assert!(near[1].abs() < 1e-6);
+    }
+
+    #[test]
+    fn reprojection_rejects_invalid_depth_and_points_behind() {
+        let src = source(0.0, 0.0, 60.0, 1.0);
+        // Camera moved 5 m forward, so anything closer than 5 m is behind it.
+        let warp = DepthWarp::between(src, src, [0.0, 0.0, 5.0]);
+
+        assert!(warp.reproject([0.0, 0.0], 0.0).is_none());
+        assert!(warp.reproject([0.0, 0.0], -1.0).is_none());
+        assert!(warp.reproject([0.0, 0.0], f32::NAN).is_none());
+        assert!(warp.reproject([0.0, 0.0], 2.0).is_none());
+        assert!(warp.reproject([0.0, 0.0], 10.0).is_some());
+    }
+
+    #[test]
+    fn border_margin_covers_the_shift_at_the_nearest_depth() {
+        let src = source(0.0, 0.0, 60.0, 16.0 / 9.0);
+        let warp = DepthWarp::between(src, src, [0.5, 0.0, 0.0]);
+
+        let margin = warp.border_margin_ndc(3.0);
+        let centre = warp.shift_ndc(3.0).expect("centre");
+        assert!(margin[0] >= centre[0].abs() - 1e-5);
+        // Closer geometry needs a wider band; very far geometry needs almost none.
+        assert!(warp.border_margin_ndc(1.0)[0] > margin[0]);
+        assert!(warp.border_margin_ndc(1000.0)[0] < 0.01);
+    }
+
+    #[test]
+    fn border_margin_gives_up_when_probes_go_behind_the_camera() {
+        let src = source(0.0, 0.0, 60.0, 1.0);
+        // 10 m forward with 1 m of geometry left: every corner is behind.
+        let warp = DepthWarp::between(src, src, [0.0, 0.0, 10.0]);
+        assert_eq!(warp.border_margin_ndc(1.0), [2.0, 2.0]);
     }
 }

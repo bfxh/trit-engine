@@ -140,6 +140,7 @@ M0 只做这件事的**地基**：把“坐标、帧、区域、时间”做成�
 - 相机独立时基：`CameraPose` + `CameraDrive`（灵敏度、pitch 钳制 89.9°、yaw 归一化、按 `sample_ns` 去重）+ `ViewAdapter::poll_camera` 在 tick 之后、提交之前读最新样本；`latch_camera_rotation` 只改旋转与镜头，不动实例表（`transform_m` 是相机位置相对的）。
 - `TimeBase` 把本进程的 `Instant` 桥到 host 纳秒轴，`FrameClock::mark_sample` 让 `Marker::Input` 直接用样本自己的时间戳；晚锁存帧的 `input age` 结构上为 0，真实信息在 `input_lead()` 和报告的 `late latch: N/M` 行。
 - 旋转 warp：`crates/trit-view-adapter/src/warp.rs`，纯旋转单应 `H = K_new·(R_newᵀ·R_old)·K_old⁻¹`，不需要深度、不需要 inpainting，只有边缘洞；`guard_band()` 给出需额外保留的视场。
+- 平移 warp 骨架：`DepthWarp` 做逐像素重投影（`x_new = R_newᵀ·R_old·x_old − R_newᵀ·Δ`），`shift_ndc` 给位移、`border_margin_ndc` 给边界余量；深度取线性 `+Z` 米，内部遮挡洞不填。
 - 渲染侧三条（`desired_maximum_frame_latency = 1`、flip model + waitable object、persistent mapped 相机 UBO）不在本仓，交换链归 LSSMJ。
 
 ## 明确不在 M0
@@ -268,8 +269,8 @@ origin rebase                  landing 世界坐标 before == after，preserved=
 
 ## 验收
 
-- `cargo test --workspace`：121 项通过（32 内核单测 + 1 无头演示回归 + 4 store 单测 + 5 CAS/GC + 6 cold queue + 11 CommitCoordinator + 15 Journal/lock/reader/GC + 1 multi-zone + 5 Snapshot + 2 zone GC + 1 online GC + 3 GC scheduler + 20 view-adapter + 15 latency）。
-- `cargo test --workspace --features trit-store/sqlite`：126 项通过（默认 121 + 5 个 `cold.rs` SQLite 冷层测试）。
+- `cargo test --workspace`：127 项通过（32 内核单测 + 1 无头演示回归 + 4 store 单测 + 5 CAS/GC + 6 cold queue + 11 CommitCoordinator + 15 Journal/lock/reader/GC + 1 multi-zone + 5 Snapshot + 2 zone GC + 1 online GC + 3 GC scheduler + 26 view-adapter + 15 latency）。
+- `cargo test --workspace --features trit-store/sqlite`：132 项通过（默认 127 + 5 个 `cold.rs` SQLite 冷层测试）。
 - `cargo test -p trit-store --features duckdb --test cold_duckdb`：5 项通过（DuckDB 冷层 catalog）。
 - `cargo clippy --workspace --all-targets -- -D warnings`：通过。
 - `cargo clippy -p trit-store --features sqlite --all-targets -- -D warnings`：通过。
