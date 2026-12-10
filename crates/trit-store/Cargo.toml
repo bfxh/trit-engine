@@ -12,12 +12,16 @@ default = []
 sqlite = ["dep:rusqlite"]
 duckdb = ["dep:duckdb", "duckdb/bundled"]
 postgres = ["dep:postgres"]
+# Hardware-assisted CRC32 (pclmulqdq). Bit-identical results, so it is a pure
+# speed switch: journal records do not care (164 B), MiB-scale snapshots do.
+crc-hw = ["dep:crc32fast"]
 
 [dependencies]
 trit-kernel.workspace = true
 rusqlite = { version = "0.37", features = ["bundled"], optional = true }
 duckdb = { version = "1.20001", default-features = false, optional = true }
 postgres = { version = "0.19", optional = true }
+crc32fast = { version = "1", optional = true }
 
 [[example]]
 name = "journal_bench"

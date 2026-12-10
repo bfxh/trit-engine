@@ -80,12 +80,25 @@ pub(crate) fn crc32(bytes: &[u8]) -> u32 {
     crc32_parts(&[bytes])
 }
 
+/// With `crc-hw` this is the pclmulqdq implementation; without it, slicing-by-8.
+/// Both are CRC32/IEEE with the same init and final xor, so the value is
+/// identical either way and nothing on disk changes when the feature flips.
+#[cfg(not(feature = "crc-hw"))]
 pub(crate) fn crc32_parts(parts: &[&[u8]]) -> u32 {
     let mut crc = 0xFFFF_FFFF;
     for part in parts {
         crc = update(crc, part);
     }
     crc ^ 0xFFFF_FFFF
+}
+
+#[cfg(feature = "crc-hw")]
+pub(crate) fn crc32_parts(parts: &[&[u8]]) -> u32 {
+    let mut hasher = crc32fast::Hasher::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    hasher.finalize()
 }
 
 pub(crate) fn record_crc(lsn: u64, len: u32, payload: &[u8]) -> u32 {
@@ -98,9 +111,11 @@ pub(crate) fn record_crc(lsn: u64, len: u32, payload: &[u8]) -> u32 {
 /// Incremental CRC32 for one-pass readers: feed bytes as they are read, close
 /// once with [`Crc32::finish`]. Same polynomial/init/final-xor as [`crc32_parts`],
 /// so a hasher fed the whole file in chunks equals a CRC of the file prefix.
+#[cfg(not(feature = "crc-hw"))]
 #[derive(Clone, Copy)]
 pub(crate) struct Crc32(u32);
 
+#[cfg(not(feature = "crc-hw"))]
 impl Crc32 {
     pub(crate) fn new() -> Self {
         Self(0xFFFF_FFFF)
@@ -112,6 +127,24 @@ impl Crc32 {
 
     pub(crate) fn finish(self) -> u32 {
         self.0 ^ 0xFFFF_FFFF
+    }
+}
+
+#[cfg(feature = "crc-hw")]
+pub(crate) struct Crc32(crc32fast::Hasher);
+
+#[cfg(feature = "crc-hw")]
+impl Crc32 {
+    pub(crate) fn new() -> Self {
+        Self(crc32fast::Hasher::new())
+    }
+
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    pub(crate) fn finish(self) -> u32 {
+        self.0.finalize()
     }
 }
 
@@ -182,5 +215,25 @@ mod tests {
         let mut other = payload;
         other[127] = 8;
         assert_ne!(a, record_crc(42, 128, &other), "payload must be covered");
+    }
+
+    /// MiB-scale buffers are what snapshots hash; pclmulqdq folds 16-byte blocks
+    /// and only a long buffer exercises the tail handling past the first block.
+    #[test]
+    fn matches_the_bytewise_oracle_on_a_megabyte() {
+        let mut state = 0x0BAD_F00D_u64;
+        let data: Vec<u8> = (0..1024 * 1024)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (state >> 33) as u8
+            })
+            .collect();
+        let parts: [&[u8]; 3] = [&data[..4096], &data[4096..700_000], &data[700_000..]];
+        let chunked = crc32_parts(&parts);
+        let mut oracle = 0xFFFF_FFFF;
+        for part in parts {
+            oracle = update_bytewise(oracle, part);
+        }
+        assert_eq!(chunked, oracle ^ 0xFFFF_FFFF);
     }
 }

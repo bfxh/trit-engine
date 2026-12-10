@@ -332,6 +332,9 @@ impl FileSnapshotStore {
             reason: "snapshot manifest is invalid",
         })?;
 
+        // One `read_exact` on the whole payload, not a `read_to_end` loop: the
+        // big read is ~15% faster than the chunked path even though it pays for
+        // a zeroed buffer first (measured, see docs/MULTI-ZONE-BENCH.md §4.7).
         let mut payload = vec![0_u8; stored_len as usize];
         file.read_exact(&mut payload)
             .map_err(|source| input_error(&path, source))?;
