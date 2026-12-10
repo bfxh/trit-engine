@@ -56,6 +56,22 @@ pub const DEFAULT_TRACE_RING: usize = 600;
 /// `SampleAfterSubmit`.
 pub const MAX_SAMPLE_SKEW_NS: u64 = 100_000;
 
+/// Default ceiling on simulation steps per frame in fixed-step mode.
+///
+/// Eight covers a 120 Hz step at 15 fps; beyond that the loop drops the backlog
+/// instead of trying to catch up (a "spiral of death" guard).
+pub const DEFAULT_MAX_STEPS: u32 = 8;
+
+/// One simulation step handed to the game's tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Step {
+    /// Simulation tick this step runs. Monotonic, and independent of frames.
+    pub tick: Tick,
+    /// Length of this step. Constant in fixed-step mode, the frame delta in
+    /// variable-step mode.
+    pub dt_ns: u64,
+}
+
 /// What one [`Runtime::run_frame`] produced.
 #[derive(Clone, Debug)]
 pub struct FrameOutcome {
@@ -67,6 +83,12 @@ pub struct FrameOutcome {
     pub sample: Option<PointerSample>,
     /// Validated trace for this frame.
     pub trace: FrameTrace,
+    /// Simulation steps this frame ran: 1 in variable-step mode, 0..=`max_steps`
+    /// in fixed-step mode.
+    pub steps: u32,
+    /// Leftover fraction of a step (`0.0..1.0`), the alpha a renderer wants for
+    /// interpolating between the last two states. Zero in variable-step mode.
+    pub alpha: f32,
 }
 
 /// Runtime failure: the adapter or the trace rejected the frame.
@@ -118,7 +140,14 @@ pub struct Runtime {
     camera: WorldPos,
     policy: PresentPolicy,
     interpolation_alpha: f32,
+    /// Fixed step length, or `None` for one variable step per frame.
+    step_ns: Option<u64>,
+    max_steps: u32,
+    accumulator_ns: u64,
+    dropped_steps: u64,
+    next_frame: u64,
     next_tick: u64,
+    last_frame_ns: Option<u64>,
     last_pose: CameraPose,
 }
 
@@ -142,7 +171,13 @@ impl Runtime {
             camera,
             policy: PresentPolicy::LOW_LATENCY,
             interpolation_alpha: 1.0,
+            step_ns: None,
+            max_steps: DEFAULT_MAX_STEPS,
+            accumulator_ns: 0,
+            dropped_steps: 0,
+            next_frame: 0,
             next_tick: 0,
+            last_frame_ns: None,
             last_pose: CameraPose::DEFAULT,
         }
     }
@@ -161,8 +196,45 @@ impl Runtime {
     }
 
     /// Interpolation factor handed to `build_frame` (1.0 = no interpolation).
+    ///
+    /// In fixed-step mode this value is ignored: the loop interpolates instances
+    /// with the accumulator fraction ([`Runtime::alpha`]), which is the only
+    /// correct alpha for a fixed step.
     pub fn with_interpolation(mut self, alpha: f32) -> Self {
         self.interpolation_alpha = alpha;
+        self
+    }
+
+    /// Run the simulation on a fixed step of `hz`.
+    ///
+    /// Frame time is accumulated and turned into whole steps, so the world ticks
+    /// at the same rate whether the frame loop runs at 60, 120 or 144 Hz — this is
+    /// the knob that makes `simulate` frame-rate independent. Without it the loop
+    /// runs exactly one variable-length step per frame and the world speeds up
+    /// and slows down with the frame rate.
+    ///
+    /// The remainder stays in the accumulator and shows up as
+    /// [`Runtime::alpha`]; a long stall is capped at [`Runtime::with_max_steps`]
+    /// steps per frame and the rest is dropped (counted by
+    /// [`Runtime::dropped_steps`]).
+    pub fn with_fixed_step_hz(mut self, hz: f64) -> Self {
+        assert!(hz.is_finite() && hz > 0.0, "step rate must be positive");
+        self.step_ns = Some((1e9 / hz).round().max(1.0) as u64);
+        self
+    }
+
+    /// Fixed step in nanoseconds; see [`Runtime::with_fixed_step_hz`].
+    pub fn with_fixed_step_ns(mut self, step_ns: u64) -> Self {
+        assert!(step_ns > 0, "step must be positive");
+        self.step_ns = Some(step_ns);
+        self
+    }
+
+    /// Ceiling on steps per frame in fixed-step mode. Default
+    /// [`DEFAULT_MAX_STEPS`].
+    pub fn with_max_steps(mut self, max_steps: u32) -> Self {
+        assert!(max_steps > 0, "at least one step per frame must be allowed");
+        self.max_steps = max_steps;
         self
     }
 
@@ -178,7 +250,7 @@ impl Runtime {
         instances: &[InstanceSpec],
         clear_rgba: [f32; 4],
     ) -> Result<FrameOutcome, RuntimeError> {
-        self.run_frame_with(backend, instances, clear_rgba, |_| {})
+        self.run_frame_with(backend, instances, clear_rgba, |_, _| {})
     }
 
     /// One frame with the game's own tick run inside it.
@@ -200,22 +272,85 @@ impl Runtime {
     /// belong there. Doing that work *after* `run_frame` returns would put it
     /// outside the `sim` stage and, worse, after the snapshot was taken, so the
     /// frame would render last tick's camera.
-    pub fn run_frame_with<B: ViewBackend, S: FnOnce(&mut WorldPos)>(
+    pub fn run_frame_with<B: ViewBackend, S: FnMut(&mut WorldPos, Step)>(
         &mut self,
         backend: &mut B,
         instances: &[InstanceSpec],
         clear_rgba: [f32; 4],
         simulate: S,
     ) -> Result<FrameOutcome, RuntimeError> {
-        let tick = self.next_tick;
-        self.next_tick += 1;
-        self.clock.frame(tick);
+        let dt_ns = self.take_frame_dt();
+        self.run_frame_with_dt(backend, instances, clear_rgba, dt_ns, simulate)
+    }
+
+    /// One frame with an explicit frame delta.
+    ///
+    /// Use this when the game already owns its time source (a replay, a
+    /// deterministic test, a server tick); `run_frame_with` measures the delta on
+    /// the loop's own clock instead. The delta only decides how many fixed steps
+    /// this frame owes; it never changes the step length.
+    pub fn run_frame_with_dt<B: ViewBackend, S: FnMut(&mut WorldPos, Step)>(
+        &mut self,
+        backend: &mut B,
+        instances: &[InstanceSpec],
+        clear_rgba: [f32; 4],
+        dt_ns: u64,
+        mut simulate: S,
+    ) -> Result<FrameOutcome, RuntimeError> {
+        let frame_id = self.next_frame;
+        self.next_frame += 1;
+        self.clock.frame(frame_id);
 
         self.clock.mark(Marker::SimStart);
-        simulate(&mut self.camera);
+        let mut steps = 0u32;
+        match self.step_ns {
+            None => {
+                let tick = self.next_tick;
+                self.next_tick += 1;
+                simulate(
+                    &mut self.camera,
+                    Step {
+                        tick: Tick(tick),
+                        dt_ns,
+                    },
+                );
+                steps = 1;
+            }
+            Some(step_ns) => {
+                self.accumulator_ns = self.accumulator_ns.saturating_add(dt_ns);
+                while self.accumulator_ns >= step_ns && steps < self.max_steps {
+                    self.accumulator_ns -= step_ns;
+                    let tick = self.next_tick;
+                    self.next_tick += 1;
+                    simulate(
+                        &mut self.camera,
+                        Step {
+                            tick: Tick(tick),
+                            dt_ns: step_ns,
+                        },
+                    );
+                    steps += 1;
+                }
+                if self.accumulator_ns >= step_ns {
+                    // Spiral guard: drop the backlog rather than run it later.
+                    let dropped = self.accumulator_ns / step_ns;
+                    self.dropped_steps = self.dropped_steps.saturating_add(dropped);
+                    self.accumulator_ns %= step_ns;
+                }
+            }
+        }
+        let alpha = self.alpha();
+        // In fixed-step mode the accumulator fraction is the interpolation alpha;
+        // anything else would render a state the world never had.
+        let interpolation = if self.step_ns.is_some() {
+            alpha
+        } else {
+            self.interpolation_alpha
+        };
+        let snapshot_tick = Tick(self.next_tick.saturating_sub(1));
         let snapshot =
             self.adapter
-                .build_snapshot(Tick(tick), self.camera, self.last_pose, instances)?;
+                .build_snapshot(snapshot_tick, self.camera, self.last_pose, instances)?;
         self.clock.mark(Marker::SimEnd);
 
         // Late latch: the freshest sample is read after the tick and only then
@@ -237,7 +372,7 @@ impl Runtime {
         self.clock.mark(Marker::SubmitStart);
         let mut frame =
             self.adapter
-                .build_frame(snapshot, self.interpolation_alpha, clear_rgba, Vec::new())?;
+                .build_frame(snapshot, interpolation, clear_rgba, Vec::new())?;
         paste_pose(&mut frame, poll.pose)?;
         self.clock.mark(Marker::SubmitEnd);
 
@@ -254,6 +389,8 @@ impl Runtime {
             pose: poll.pose,
             sample: poll.sample,
             trace,
+            steps,
+            alpha,
         })
     }
 
@@ -289,6 +426,41 @@ impl Runtime {
     /// Policy this loop runs under.
     pub fn policy(&self) -> PresentPolicy {
         self.policy
+    }
+
+    /// Fraction of a step left in the accumulator: the alpha to interpolate
+    /// between the last two simulation states. Zero in variable-step mode.
+    pub fn alpha(&self) -> f32 {
+        match self.step_ns {
+            Some(step_ns) if step_ns > 0 => self.accumulator_ns as f32 / step_ns as f32,
+            _ => 0.0,
+        }
+    }
+
+    /// Step length in nanoseconds, or `None` when the loop runs one variable step
+    /// per frame.
+    pub fn step_ns(&self) -> Option<u64> {
+        self.step_ns
+    }
+
+    /// Steps thrown away by the spiral guard since construction.
+    pub fn dropped_steps(&self) -> u64 {
+        self.dropped_steps
+    }
+
+    /// Steps run so far (equals frames in variable-step mode).
+    pub fn tick_count(&self) -> u64 {
+        self.next_tick
+    }
+
+    /// Frame delta measured on the loop's clock since the previous frame.
+    fn take_frame_dt(&mut self) -> u64 {
+        let now = self.clock.host_ns_now();
+        let last = self.last_frame_ns.replace(now);
+        match last {
+            Some(last) if now > last => now - last,
+            _ => self.step_ns.unwrap_or(0),
+        }
     }
 }
 
@@ -371,6 +543,124 @@ mod tests {
     }
 
     #[test]
+    fn fixed_step_runs_one_step_per_step_interval() {
+        let frames = graph();
+        let camera = camera_pos(&frames);
+        let mut runtime = Runtime::new(frames, camera, 0.022, 89.0).with_fixed_step_ns(10_000_000);
+        let mut backend = HashBackend::default();
+        let mut seen = Vec::new();
+
+        for _ in 0..5 {
+            let outcome = runtime
+                .run_frame_with_dt(
+                    &mut backend,
+                    &[],
+                    [0.0, 0.0, 0.0, 1.0],
+                    10_000_000,
+                    |_, step| {
+                        seen.push(step);
+                    },
+                )
+                .expect("frame");
+            assert_eq!(outcome.steps, 1);
+            assert!(outcome.alpha < 1e-6);
+        }
+        assert_eq!(seen.len(), 5);
+        assert_eq!(seen[4].tick, Tick(4));
+        assert_eq!(seen[4].dt_ns, 10_000_000);
+        assert_eq!(runtime.tick_count(), 5);
+    }
+
+    #[test]
+    fn a_long_frame_runs_the_steps_it_owes_and_keeps_the_remainder() {
+        let frames = graph();
+        let camera = camera_pos(&frames);
+        let mut runtime = Runtime::new(frames, camera, 0.022, 89.0).with_fixed_step_ns(10_000_000);
+        let mut backend = HashBackend::default();
+        let mut dts = Vec::new();
+
+        let outcome = runtime
+            .run_frame_with_dt(
+                &mut backend,
+                &[],
+                [0.0, 0.0, 0.0, 1.0],
+                25_000_000,
+                |_, step| {
+                    dts.push(step.dt_ns);
+                },
+            )
+            .expect("25 ms frame");
+        assert_eq!(outcome.steps, 2);
+        assert!((outcome.alpha - 0.5).abs() < 1e-6);
+        assert_eq!(dts, vec![10_000_000, 10_000_000]);
+
+        // 5 ms more completes the third step, and nothing is left over.
+        let outcome = runtime
+            .run_frame_with_dt(
+                &mut backend,
+                &[],
+                [0.0, 0.0, 0.0, 1.0],
+                5_000_000,
+                |_, _| {},
+            )
+            .expect("5 ms frame");
+        assert_eq!(outcome.steps, 1);
+        assert!(outcome.alpha < 1e-6);
+        assert_eq!(runtime.tick_count(), 3);
+    }
+
+    #[test]
+    fn a_stall_is_capped_and_the_backlog_is_dropped() {
+        let frames = graph();
+        let camera = camera_pos(&frames);
+        let mut runtime = Runtime::new(frames, camera, 0.022, 89.0)
+            .with_fixed_step_ns(10_000_000)
+            .with_max_steps(4);
+        let mut backend = HashBackend::default();
+
+        // One second of stall at a 10 ms step owes 100 steps; four run, 96 drop.
+        let outcome = runtime
+            .run_frame_with_dt(
+                &mut backend,
+                &[],
+                [0.0, 0.0, 0.0, 1.0],
+                1_000_000_000,
+                |_, _| {},
+            )
+            .expect("stalled frame");
+        assert_eq!(outcome.steps, 4);
+        assert_eq!(runtime.dropped_steps(), 96);
+        assert!(outcome.alpha < 1e-6);
+        assert_eq!(runtime.tick_count(), 4);
+    }
+
+    #[test]
+    fn variable_step_passes_the_frame_delta() {
+        let frames = graph();
+        let camera = camera_pos(&frames);
+        let mut runtime = Runtime::new(frames, camera, 0.022, 89.0);
+        let mut backend = HashBackend::default();
+        let mut seen = Vec::new();
+
+        let outcome = runtime
+            .run_frame_with_dt(
+                &mut backend,
+                &[],
+                [0.0, 0.0, 0.0, 1.0],
+                7_000_000,
+                |_, step| {
+                    seen.push(step);
+                },
+            )
+            .expect("frame");
+        assert_eq!(outcome.steps, 1);
+        assert_eq!(outcome.alpha, 0.0);
+        assert_eq!(seen[0].dt_ns, 7_000_000);
+        assert_eq!(seen[0].tick, Tick(0));
+        assert_eq!(runtime.step_ns(), None);
+    }
+
+    #[test]
     fn a_few_microseconds_of_device_skew_does_not_reject_the_frame() {
         let frames = graph();
         let camera = camera_pos(&frames);
@@ -424,9 +714,14 @@ mod tests {
         let mut backend = HashBackend::default();
 
         let outcome = runtime
-            .run_frame_with(&mut backend, &instances(), [0.0, 0.0, 0.0, 1.0], |camera| {
-                camera.local_mm = Vec3Mm::new(11_000, 0, 0);
-            })
+            .run_frame_with(
+                &mut backend,
+                &instances(),
+                [0.0, 0.0, 0.0, 1.0],
+                |camera, _step| {
+                    camera.local_mm = Vec3Mm::new(11_000, 0, 0);
+                },
+            )
             .expect("frame");
         // The tick runs before the snapshot, so this frame already renders from
         // the moved camera rather than the previous frame's.
