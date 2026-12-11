@@ -1374,6 +1374,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "trit-input"
+version = "0.1.0"
+dependencies = [
+ "lssmj-view",
+]
+
+[[package]]
 name = "trit-kernel"
 version = "0.1.0"
 
@@ -1386,6 +1393,7 @@ name = "trit-runtime"
 version = "0.1.0"
 dependencies = [
  "trit-check",
+ "trit-input",
  "trit-kernel",
  "trit-latency",
  "trit-sim",

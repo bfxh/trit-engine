@@ -2562,6 +2562,59 @@ headless 60 帧零提交但仍然走了 1 500 mm。暂停帧 5 ns —— 一次�
 - 新增 `crates/trit-runtime/src/state.rs`（6 个单元测试）、`tests/state_machine.rs`（5 个）、
   `tests/layers.rs`（2 个）、`examples/state_demo.rs`、`docs/LAYERS.md`。
 
+## 5.40 M1.62：输入从渲染后端里分出来
+
+M1.61 之后 `trit-sim` 已经不认识帧了，但输入还挂在渲染器上：想跑一帧就得有一个 `ViewBackend`，想喂一段脚本输入就得实现一个假后端。这一节把输入做成一层。
+
+**结论：能做，代价是一个 crate 加三个入口，`ViewBackend` 契约一个字段没改。**
+
+### 5.40.1 三个入口
+
+| 入口 | 输入从哪来 | 用途 |
+| --- | --- | --- |
+| `frame_with` / `frame_with_dt` | `backend.drain_input()` + `backend.latest_pointer()` | 真设备，行为与 M1.61 完全一致 |
+| `frame_with_input(_dt)` | 调用方直接递一个 `InputFrame` | 回放、网络、测试 |
+| `frame_with_source` | `InputSource::poll(host_ns_now())` | 脚本源（`QueueInput`/`NullInput`） |
+
+给了输入，这一帧就**不问后端要**：`drain_input` 与 `latest_pointer` 都不被调用；没给就完全走原路。所以"输入成层"不是把设备通道删掉，而是让它成为一个可替换的来源。
+
+`InputFrame{events, pointer, dropped}` 是值语义的：事件是 `Vec<InputEvent>`，指针是折叠后的一个 `PointerSample`。
+
+### 5.40.2 折叠：1 kHz 喂 120 Hz
+
+`QueueInput` 按时间戳出队，事件按序全给，指针"delta 相加、时间戳取最新"。这样一帧只看见一个样本，`CameraDrive` 的灵敏度不会被帧率放大：
+
+```text
+120 帧 × 8 报告/帧 × 0.5 px = 480 px → 10.5600 deg（0.022 deg/px）
+实测 10.5597 deg
+```
+
+3e-4 度的差是 f32 逐帧累加，不是丢样本：`queue.folded()` 恰好 960 份报告，每帧的 `outcome.sample` 都是 `Some`。
+
+### 5.40.3 实测（`cargo run --release -p trit-runtime --example input_demo`）
+
+120 帧 @120 Hz、固定步 120 Hz、8 报告/帧：
+
+| arm | ticks | steps | events | yaw_deg | 折叠报告 |
+| --- | --- | --- | --- | --- | --- |
+| queue 1 kHz pointer | 120 | 120 | 0 | 10.5597 | 960 |
+| nothing supplied | 120 | 120 | 0 | 0.0000 | 0 |
+| 2 keys/frame，2 steps/frame | 120 | 240 | 240 | 0.0000 | 0 |
+
+第三行是关键：每帧 `2 × STEP_NS` 的 dt 跑两个固定步，240 个事件落在 240 个步里，一个不多一个不少——事件进的是"这一帧的第一个步"，而不是每一步都重放。
+
+### 5.40.4 写测试时踩到的两件事
+
+- **设备时间戳必须落在循环的时间轴上**。第一版脚本把样本打在 `f * FRAME_NS`（毫秒级），trace 立刻报 `SampleAfterSubmit { input: 7_291_662, submit: 6_504 }`：一个输入样本不能比它被提交的那一帧更新。这不是测试的毛病，是 marker 顺序检查在正确地拒绝一张假时间表。改成 `rt.host_ns_now()` 打点就对了。
+- **`with_fixed_step_hz(60)` 的步长是 16_666_667 ns 而不是 16_666_666**：用 `2 * (1e9/60)` 当帧 dt 只会跑 1 步，因为累加器差 1 ns 不够。想稳定跑两步就用 120 Hz 步长 + `2 * (1e9/120)`。
+
+### 5.40.5 诚实缺口
+
+- `InputSource` 是拉取式，设备线程模型没定；真设备仍走 `drain_input`，`trit-input` 现在服务的是回放/脚本/测试。
+- 没有按键重复、IME 组字、多指/触摸、手柄轴，也没有"本帧按下"的边沿查询。
+- `dropped` 计数只有 `QueueInput` 在容量不够时增加，运行时目前只把它带过去、不报警。
+- 没有录制/回放格式：`InputFrame` 能序列化，但没定 schema，也没写往返测试。
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。

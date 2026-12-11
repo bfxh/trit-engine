@@ -1,0 +1,14 @@
+[package]
+name = "trit-input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Layer L1: the device side of input — samples in, one frame out, no renderer required"
+
+[dependencies]
+# Same pinned contract crate the view adapter uses: `InputEvent` and
+# `PointerSample` are the wire types, shared rather than redefined.
+lssmj-view = { git = "https://github.com/bfxh/LSSMJ.git", rev = "a78f5001a0a6c3e59f60fb0ac9cf09e56d6f9a1b" }

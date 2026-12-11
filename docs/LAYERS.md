@@ -11,6 +11,8 @@
              ▲   ▲                    ▲                    ▲
              │   │                    │                    │
   trit-view-adapter (L1) ──────► trit-runtime (L3) ◄────────┘
+                                      ▲   ▲
+                        trit-input (L1)┘   └──── trit-check (L3)
              ▲                    │        ▲
              │                    │        └──── trit-check (L3)
         trit-swrast (L4)          │                    │
@@ -31,8 +33,9 @@
 | L0 | `trit-sched` | 线程优先级、亲和性（唯一 FFI） | 无 | 帧、像素、body |
 | L1 | `trit-spatial` | AABB、网格、视锥、射线、sweep | 无 | body 表、帧、像素 |
 | L1 | `trit-view-adapter` | `SceneFrame` 快照与 `ViewBackend` 契约 | kernel | 谁填充快照、谁画它 |
+| L1 | `trit-input` | `InputFrame`、`InputSource`、队列与折叠 | 无（只用外部 `lssmj-view` 的按键/指针类型） | 帧循环、渲染器、快照 |
 | L2 | `trit-sim` | body 表、扫掠响应、动量交换 | spatial | 帧循环、像素、检查器 |
-| L3 | `trit-runtime` | 帧循环、状态机、输入、固定步、提交 | kernel · latency · view-adapter（生产）/ sim · check（仅测试） | 像素怎么来 |
+| L3 | `trit-runtime` | 帧循环、状态机、固定步、提交、把输入接进 tick | kernel · latency · view-adapter · input（生产）/ sim · check（仅测试） | 像素怎么来、按键从哪个设备来 |
 | L3 | `trit-check` | 只看位置的场景体检 | spatial | 帧循环、渲染器 |
 | L3 | `trit-store` | Journal / Snapshot / CAS / GC | kernel | 帧内的一切 |
 | L4 | `trit-swrast` | 把 `SceneFrame` 变成真像素 | view-adapter · spatial | body、tick、循环 |
@@ -43,7 +46,8 @@
 1. **只能向下依赖。** 上层知道下层，下层不知道上层存在。`sim` 里出现 `SceneFrame`、`swrast` 里出现 `Sim`，都算破坏。
 2. **渲染不碰世界。** 渲染器拿到 `SceneFrame`（值语义、只读），画完返回 `FrameOutput`；它没有可变借用到任何 body，也不推进 tick。
 3. **动力学不碰像素。** `trit-sim` 的单位只有毫米和纳秒，返回值是位置与统计；它不知道屏幕多大、有没有屏幕。
-4. **平台只在 `trit-sched`。** 六个 crate 都是 `#![forbid(unsafe_code)]`，`unsafe` 只在这一处，且是 `io::Result` 的薄封装。
+4. **输入不经过渲染器。** `trit-input` 只产出 `InputFrame`（值语义）；它不认识帧循环，也不认识任何后台。运行时既可以从 `ViewBackend::drain_input` 取输入（真设备），也可以由调用方直接递一帧进来（回放、网络、测试）——两条路在运行时里汇合成同一个 `pending_events`。
+5. **平台只在 `trit-sched`。** 六个 crate 都是 `#![forbid(unsafe_code)]`，`unsafe` 只在这一处，且是 `io::Result` 的薄封装。
 
 ## 4. 怎么保证它不腐化
 
@@ -103,7 +107,16 @@ Boot ──► Running ──► Paused
 - **渲染线程还在 `trit-swrast` 里面**（`RenderThread`），和逻辑同进程、同步提交。它解决的是"光栅别占循环"，不是进程隔离；真要分离得先把 `SceneFrame` 变成可跨进程的字节或共享内存。
 - **`trit-check` 认识 `trit-spatial` 的 `Grid`**：它需要宽相位来跑得动，这是"认识几何"，不是"认识动力学"。可以接受，但记在这里。
 - **`trit-store` 和引擎同进程**：它默认不在帧内（快照是帧末的可选动作），但要"存储进程"还差一层 IPC。
-- **输入只有轮询契约**：`ViewBackend::latest_pointer` + `drain_input`，设备侧的线程模型没定，所以输入层还没成为独立的一层。
+- **输入层只有"一帧输入"，没有设备线程模型**：`InputSource` 是拉取式（`poll(now_ns)`），谁在什么线程上采集、要不要自己的环形缓冲，都没定。真设备仍然走 `ViewBackend::drain_input` / `latest_pointer`；`trit-input` 目前服务于回放、脚本和测试。
+- **输入层只有指针 + 事件，没有输入语义**：没有按键重复、没有 IME 组字态、没有多指/触摸、没有手柄轴，也没有"这一帧按下了什么"的边沿查询——那些要么进 `InputFrame`，要么进下一层（绑定/动作映射），现在都不存在。
+
+## 7.1 M1.62 实际动了什么：输入成为一层
+
+- **新 crate `trit-input`（L1）**：`InputFrame{events,pointer,dropped}`、`InputSource`（`poll(&mut self, now_ns) -> InputFrame`）、`NullInput`、`QueueInput`。`QueueInput` 按时间戳出队，指针按"delta 相加、时间戳取最新"折叠——1 kHz 的报告喂 120 Hz 的循环，一帧只看见一个合并样本。
+- **运行时的第二条入口**：`frame_with_input` / `frame_with_input_dt` / `frame_with_source`。给了输入就不再问后端要（`drain_input` 与 `latest_pointer` 这一帧都不被调用），没给就完全走原来的路。`ViewBackend` 契约一个字段没改。
+- **指针晚锁存**：`supplied_pointer` 和真设备的指针走同一个 `CameraDrive::apply`，在提交前消费一次；同一帧里既有的 `sample_ns` 去重规则继续生效。
+- **不 tick 的帧丢弃输入**：`Paused`/`Boot` 帧递进来的输入不会排队，恢复时也不会"补放"——暂停的世界不该因为攒了 3 秒的鼠标而转一个角度。
+- **守门表**：`("trit-input", &[])`，且禁止它提 `trit_runtime` / `trit_swrast` / `SceneFrame` / `ViewBackend`。runtime 的允许依赖加了 `trit-input`。
 
 ## 8. 新增一个 crate 的清单
 

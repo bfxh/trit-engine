@@ -1,4 +1,4 @@
-# TRIT Engine · M0 + M1.61
+# TRIT Engine · M0 + M1.62
 
 > 远端：[`bfxh/trit-engine`](https://github.com/bfxh/trit-engine)
 
@@ -33,9 +33,9 @@ M0 只做这件事的**地基**：把“坐标、帧、区域、时间”做成�
 | 层 | crate | 一句话 |
 | --- | --- | --- |
 | L0 | `trit-kernel` · `trit-latency` · `trit-sched` | 坐标系、计时、平台（唯一 FFI） |
-| L1 | `trit-spatial` · `trit-view-adapter` | 几何与空间；快照与 backend 契约 |
+| L1 | `trit-spatial` · `trit-view-adapter` · `trit-input` | 几何与空间；快照与 backend 契约；输入帧与折叠 |
 | L2 | `trit-sim` | body 表、扫掠响应、动量交换 |
-| L3 | `trit-runtime` · `trit-check` · `trit-store` | 帧循环与状态机；场景体检；持久化 |
+| L3 | `trit-runtime` · `trit-check` · `trit-store` | 帧循环与状态机（输入可从 backend 或调用方来）；场景体检；持久化 |
 | L4 | `trit-swrast` | 把 `SceneFrame` 变成像素 |
 
 状态机（M1.61）把"这一帧该不该发生"变成迁移表：`Boot → Running ⇄ Paused`、`Running ⇄ Headless`、
@@ -213,7 +213,8 @@ trit-engine/
 │  ├─ trit-store/         # Journal + 协调器 + 共享 reader + Snapshot v3 + CAS/GC + 冷层 catalog + 基准
 │  ├─ trit-view-adapter/  # D-03 v0：引擎→视图契约适配器 + 晚锁存 + 旋转 warp + HashBackend golden case
 │  ├─ trit-latency/       # 六段延迟 marker、环形缓冲、p50/p90/p99 报告与 PresentPolicy
-│  ├─ trit-runtime/       # 游戏帧循环：tick → 快照 → 晚锁存 → 提交 → 出报告（--example runtime_demo、collision_demo、spaces_demo、state_demo）
+│  ├─ trit-input/         # 设备输入层：InputFrame / InputSource / QueueInput（折叠 1 kHz 指针，不经过渲染器）
+│  ├─ trit-runtime/       # 游戏帧循环：tick → 快照 → 晚锁存 → 提交 → 出报告（--example runtime_demo、collision_demo、spaces_demo、state_demo、input_demo）
 │  ├─ trit-swrast/        # 参考软件光栅化器 + 渲染线程：SceneFrame 进、真像素出（--example render_demo / render_thread_demo / camera_lag_demo）
 │  ├─ trit-check/         # 只看位置的场景检查：七项 + 多场景（--example health_demo / scene_demo）
 │  ├─ trit-spatial/       # 零依赖几何与空间：Aabb/Grid/Frustum/Ray/sweep（--example spatial_demo / sweep_demo）
@@ -230,7 +231,7 @@ trit-engine/
 │  ├─ CAS-GC.md           # CAS 分块、manifest、dry-run GC 与基准
 │  ├─ COLD-DB.md          # 冷层 SQLite / DuckDB catalog 与 DB adapter 边界
 │  ├─ LAYERS.md           # 分层：依赖图、每种 crate 的职责、状态机与两条守门测试
-│  ├─ LATENCY.md          # 镜头延迟六段预算、marker 定义、M1.16–M1.61 落地与验收
+│  ├─ LATENCY.md          # 镜头延迟六段预算、marker 定义、M1.16–M1.62 落地与验收
 │  ├─ NOISE-STABILITY.md  # 噪声稳定性：判断规则与领域映射（跨项目参考，非特性）
 │  ├─ MULTI-ZONE-BENCH.md # 多 Zone / 1M 回放基准
 │  ├─ journal-bench-raw.txt
@@ -330,8 +331,8 @@ origin rebase                  landing 世界坐标 before == after，preserved=
 
 ## 验收
 
-- `cargo test --workspace`：307 项通过（32 内核单测 + 1 无头演示回归 + 8 store 单测 + 5 CAS/GC + 6 cold queue + 5 cold start + 11 CommitCoordinator + 22 Journal/reader/GC + 1 multi-zone + 6 Snapshot + 2 zone GC + 1 online GC + 3 GC scheduler + 58 view-adapter + 16 latency + 50 runtime（含 6 状态机单元 + 5 状态集成 + 2 分层）+ 16 swrast + 3 swrast 集成 + 4 sched + 19 check + 13 spatial + 25 sim）。
-- `cargo test --workspace --features trit-store/sqlite`：312 项通过（默认 307 + 5 个 `cold.rs` SQLite 冷层测试）；`--features trit-store/crc-soft` 同样 307 项（回 slicing-by-8，值逐位相同）。`crc-hw` 自 M1.29 起默认开。
+- `cargo test --workspace`：317 项通过（32 内核单测 + 1 无头演示回归 + 8 store 单测 + 5 CAS/GC + 6 cold queue + 5 cold start + 11 CommitCoordinator + 22 Journal/reader/GC + 1 multi-zone + 6 Snapshot + 2 zone GC + 1 online GC + 3 GC scheduler + 58 view-adapter + 16 latency + 5 input + 55 runtime（含 6 状态机单元 + 5 状态集成 + 2 分层 + 5 输入接帧）+ 16 swrast + 3 swrast 集成 + 4 sched + 19 check + 13 spatial + 25 sim）。
+- `cargo test --workspace --features trit-store/sqlite`：322 项通过（默认 317 + 5 个 `cold.rs` SQLite 冷层测试）；`--features trit-store/crc-soft` 同样 317 项（回 slicing-by-8，值逐位相同）。`crc-hw` 自 M1.29 起默认开。
 - `cargo test -p trit-store --features duckdb --test cold_duckdb`：5 项通过（DuckDB 冷层 catalog）。
 - `TRIT_PG_URL=... cargo test -p trit-store --features postgres --test cold_postgres -- --ignored`：5 项通过（Ubuntu 22.04 + PostgreSQL 14.25，`--test-threads=8`）。不带 `TRIT_PG_URL` 时同一命令报 5 ignored，不是通过。
 - `cargo clippy -p trit-store --features postgres --all-targets -- -D warnings`：通过。
@@ -349,6 +350,6 @@ origin rebase                  landing 世界坐标 before == after，preserved=
 
 M0 之后才进入 M1：把 `FrameGraph` / `ZoneGraph` 接到 LSSMJ 提供的原生前端/渲染接口（窗口、交换链、相机、一个行星级网格），本仓不再自建 `trit-view` / `trit-gfx`，只保留适配层；同时保持“渲染不是权威”的边界。`trit-scan` 仍不搬进本仓库；需要穿透/隧穿/轨迹/信号时，以独立依赖或服务接入。
 
-存储侧已过 M1.6–M1.14：独立 `CommitCoordinator` + `durable_lsn`、Zone 独占写锁 + 共享 reader、在线 `snapshot_meta`/段 GC、writer 存活时的联合 zone GC、Snapshot v3 envelope + prefix CRC、CAS 分块与 dry-run GC、跨层 zone GC、GC 触发水位/后台调度、冷层异步队列、冷层批量事务与队列攒批、协调器 metrics/故障注入、CAS 基准、8 Zone / 1M 条回放基准，以及 SQLite / DuckDB / PostgreSQL 三种冷层 catalog 均已完成（默认 307 个测试、SQLite 312、DuckDB feature 5；PostgreSQL 5 个 `#[ignore]` 测试已在 Linux + PG 14 上真跑通过）。Journal 的 CRC 已换成 slicing-by-8（925 → ~460 ns/条），每记录一次的 272 ns 分配也已用 `replay_visit`（复用缓冲、回调式消费）去掉，1 Zone 回放现在 **123–128 ns/条**；冷启动（尾部 LSN + 全量校验 + manifest）也收成一遍扫描，`cold_manifest()` 比 `latest_lsn` + `snapshot_meta` + `validate_snapshot_meta` 快 **2.5–3.2×**（1 Zone 125k：91 → 19 ms，见 §4.3–§4.5）。快照读写已建基准（8 Zone × 16 MiB，§4.7）：`crc-hw` 把 16 MiB 加载从 17.4–19.0 压到 10.8–11.3 ms（Linux 76.9 → 65.0 ms），而 Linux 上剩下的钱主要花在 `Arc::from(Vec<u8>)` 那次整块拷贝上；M1.28 把它换成 `Arc::new(Vec)` 后，Linux 加载 76.9 → 15.0 ms（`crc-hw` 4.4 ms，§4.8）。冷启动现在也有库侧的多 Zone 入口 `cold_open_zones`（Linux 8 Zone 430 → 77.6 ms，§4.10）。冷启动已收成引擎级入口 `cold_start_zone(s)`：Linux 8 Zone 1 线程 520 → 2 线程 304 ms（§4.11）；M1.32 把「证两遍 journal」改成拿已证过的 manifest 校验快照后，同一 bench 降到 2 线程 257.5–267.3 ms、1 线程 437.4 ms，Windows 8 线程 77.0 → 47.8 ms，快照段重新跟 payload 走（1 MiB 对照 Linux 15.0 → 5.0 ms，§4.12）。下一批是回放侧的多 Zone 入口、Parquet analytics、Linux NVMe 复跑、PostgreSQL 连接池与 `COPY` 批量导入；不要先做 DB adapter，再回来补 tick 热路径。
+存储侧已过 M1.6–M1.14：独立 `CommitCoordinator` + `durable_lsn`、Zone 独占写锁 + 共享 reader、在线 `snapshot_meta`/段 GC、writer 存活时的联合 zone GC、Snapshot v3 envelope + prefix CRC、CAS 分块与 dry-run GC、跨层 zone GC、GC 触发水位/后台调度、冷层异步队列、冷层批量事务与队列攒批、协调器 metrics/故障注入、CAS 基准、8 Zone / 1M 条回放基准，以及 SQLite / DuckDB / PostgreSQL 三种冷层 catalog 均已完成（默认 317 个测试、SQLite 322、DuckDB feature 5；PostgreSQL 5 个 `#[ignore]` 测试已在 Linux + PG 14 上真跑通过）。Journal 的 CRC 已换成 slicing-by-8（925 → ~460 ns/条），每记录一次的 272 ns 分配也已用 `replay_visit`（复用缓冲、回调式消费）去掉，1 Zone 回放现在 **123–128 ns/条**；冷启动（尾部 LSN + 全量校验 + manifest）也收成一遍扫描，`cold_manifest()` 比 `latest_lsn` + `snapshot_meta` + `validate_snapshot_meta` 快 **2.5–3.2×**（1 Zone 125k：91 → 19 ms，见 §4.3–§4.5）。快照读写已建基准（8 Zone × 16 MiB，§4.7）：`crc-hw` 把 16 MiB 加载从 17.4–19.0 压到 10.8–11.3 ms（Linux 76.9 → 65.0 ms），而 Linux 上剩下的钱主要花在 `Arc::from(Vec<u8>)` 那次整块拷贝上；M1.28 把它换成 `Arc::new(Vec)` 后，Linux 加载 76.9 → 15.0 ms（`crc-hw` 4.4 ms，§4.8）。冷启动现在也有库侧的多 Zone 入口 `cold_open_zones`（Linux 8 Zone 430 → 77.6 ms，§4.10）。冷启动已收成引擎级入口 `cold_start_zone(s)`：Linux 8 Zone 1 线程 520 → 2 线程 304 ms（§4.11）；M1.32 把「证两遍 journal」改成拿已证过的 manifest 校验快照后，同一 bench 降到 2 线程 257.5–267.3 ms、1 线程 437.4 ms，Windows 8 线程 77.0 → 47.8 ms，快照段重新跟 payload 走（1 MiB 对照 Linux 15.0 → 5.0 ms，§4.12）。下一批是回放侧的多 Zone 入口、Parquet analytics、Linux NVMe 复跑、PostgreSQL 连接池与 `COPY` 批量导入；不要先做 DB adapter，再回来补 tick 热路径。
 
 存储与 GPU 的下一层设计见 [`../design/00-主线/trit-engine-v0.5-存储与GPU路线.md`](../design/00-主线/trit-engine-v0.5-存储与GPU路线.md)：热层 Journal + Snapshot、冷层可插拔数据库、LSSMJ 提供的原生渲染接口，以及 `trit-gpu` 只做 lab/金标的边界。

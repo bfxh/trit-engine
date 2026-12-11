@@ -46,10 +46,12 @@ mod state;
 
 pub use pacing::{PaceReport, Pacer, Pacing};
 pub use state::{GameState, StateMachine, TransitionError};
+pub use trit_input::{InputFrame as FrameInput, InputSource as FrameInputSource};
 
+use trit_input::{InputFrame, InputSource};
 use trit_view_adapter::{
-    CameraDrive, CameraPose, FrameOutput, InputEvent, InstanceSpec, PointerSample, SceneFrame,
-    ViewAdapter, ViewBackend,
+    CameraDrive, CameraPoll, CameraPose, FrameOutput, InputEvent, InstanceSpec, PointerSample,
+    SceneFrame, ViewAdapter, ViewBackend,
 };
 
 /// How many frames the report keeps.
@@ -228,6 +230,10 @@ pub struct Runtime {
     /// What the game is doing. Defaults to [`GameState::Running`] so a bare loop
     /// behaves exactly as it did before this existed.
     state: StateMachine,
+    /// Input pushed by the caller for the next frame (see [`Runtime::frame_with_input`]).
+    supplied: Option<InputFrame>,
+    /// Pointer sample of that frame, held until the late latch after the tick.
+    supplied_pointer: Option<PointerSample>,
 }
 
 impl Runtime {
@@ -267,6 +273,8 @@ impl Runtime {
             rendered_frames: 0,
             skipped_frames: 0,
             state: StateMachine::new(),
+            supplied: None,
+            supplied_pointer: None,
         }
     }
 
@@ -441,7 +449,7 @@ impl Runtime {
 
         // Late latch: the freshest sample is read after the tick and only then
         // latched into the frame. Mark the sample with its own timestamp.
-        let poll = self.adapter.poll_camera(backend, &mut self.drive);
+        let poll = self.poll_pointer(backend);
         if let Some(sample) = poll.sample {
             // The sample keeps its own timestamp, but a sub-100 us overshoot from
             // clock skew between the device axis and the loop axis is clamped to
@@ -518,7 +526,7 @@ impl Runtime {
         // Still late-latch: with rendering off the camera must keep following the
         // mouse, or the first frame after re-enabling would jump by every pixel
         // the player moved in between.
-        let poll = self.adapter.poll_camera(backend, &mut self.drive);
+        let poll = self.poll_pointer(backend);
         self.last_pose = poll.pose;
         self.skipped_frames = self.skipped_frames.saturating_add(1);
 
@@ -627,6 +635,79 @@ impl Runtime {
         self
     }
 
+    /// One frame whose input comes from `input` instead of the backend.
+    ///
+    /// This is the other half of the presentation boundary: a replay, a network
+    /// feed or a test can drive the loop without pretending to be a renderer.
+    /// The backend is still used for submission, but its `drain_input` and
+    /// `latest_pointer` are not consulted for this frame.
+    ///
+    /// A frame that does not tick (`Paused`, `Boot`, `Shutdown`) drops the input
+    /// instead of queueing it: nothing may leak across a pause and come out on
+    /// resume.
+    pub fn frame_with_input<B: ViewBackend, S: FnMut(&mut WorldPos, Step<'_>)>(
+        &mut self,
+        backend: &mut B,
+        input: InputFrame,
+        instances: &[InstanceSpec],
+        clear_rgba: [f32; 4],
+        simulate: S,
+    ) -> Result<Option<FrameOutcome>, RuntimeError> {
+        self.supply(input);
+        self.frame_with(backend, instances, clear_rgba, simulate)
+    }
+
+    /// [`Runtime::frame_with_input`] with an explicit frame delta.
+    pub fn frame_with_input_dt<B: ViewBackend, S: FnMut(&mut WorldPos, Step<'_>)>(
+        &mut self,
+        backend: &mut B,
+        input: InputFrame,
+        instances: &[InstanceSpec],
+        clear_rgba: [f32; 4],
+        dt_ns: u64,
+        simulate: S,
+    ) -> Result<Option<FrameOutcome>, RuntimeError> {
+        self.supply(input);
+        self.frame_with_dt(backend, instances, clear_rgba, dt_ns, simulate)
+    }
+
+    /// Push a frame's input through a source, then run the frame.
+    ///
+    /// `now_ns` is the loop's own clock axis (see [`Runtime::host_ns_now`]); a
+    /// source that keeps its own timestamps filters against it.
+    pub fn frame_with_source<B: ViewBackend, I: InputSource, S: FnMut(&mut WorldPos, Step<'_>)>(
+        &mut self,
+        backend: &mut B,
+        input: &mut I,
+        instances: &[InstanceSpec],
+        clear_rgba: [f32; 4],
+        simulate: S,
+    ) -> Result<Option<FrameOutcome>, RuntimeError> {
+        let now = self.host_ns_now();
+        let frame = input.poll(now);
+        self.frame_with_input(backend, frame, instances, clear_rgba, simulate)
+    }
+
+    fn supply(&mut self, input: InputFrame) {
+        if self.state.state().ticks() {
+            self.supplied = Some(input);
+        }
+        // Not ticking: the input is dropped on purpose (see frame_with_input).
+    }
+
+    /// Late-latched pointer: the frame's own sample if it carried one, else the
+    /// backend's freshest.
+    fn poll_pointer<B: ViewBackend>(&mut self, backend: &B) -> CameraPoll {
+        if let Some(sample) = self.supplied_pointer.take() {
+            let applied = self.drive.apply(sample);
+            return CameraPoll {
+                pose: self.drive.pose(),
+                sample: applied.then_some(sample),
+            };
+        }
+        self.adapter.poll_camera(backend, &mut self.drive)
+    }
+
     /// What the game is doing right now.
     pub fn state(&self) -> GameState {
         self.state.state()
@@ -681,7 +762,13 @@ impl Runtime {
         // Input can only be *applied* by a step, and above the step rate many
         // frames run none. Queue instead of dropping: a key press pulled off the
         // backend on a 0-step frame would otherwise vanish.
-        let drained = self.adapter.drain_input(backend);
+        let drained = match self.supplied.take() {
+            Some(frame) => {
+                self.supplied_pointer = frame.pointer;
+                frame.events
+            }
+            None => self.adapter.drain_input(backend),
+        };
         if !drained.is_empty() {
             self.pending_events.extend(drained);
             if self.pending_events.len() > MAX_PENDING_EVENTS {
