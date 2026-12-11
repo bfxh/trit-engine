@@ -11,10 +11,10 @@
              ▲   ▲                    ▲                    ▲
              │   │                    │                    │
   trit-view-adapter (L1) ──────► trit-runtime (L3) ◄────────┘
-                                      ▲   ▲
-                        trit-input (L1)┘   └──── trit-check (L3)
-             ▲                    │        ▲
-             │                    │        └──── trit-check (L3)
+                                      ▲   ▲   ▲
+                        trit-input (L1)┘   │   └──── trit-check (L3)
+                                          │
+                        trit-world (L2) ◄─┘ (sim + spatial 之下)
         trit-swrast (L4)          │                    │
              │                    ▼                    ▼
              └──────────► trit-spatial (L1) ◄──── trit-sim (L2)
@@ -35,7 +35,8 @@
 | L1 | `trit-view-adapter` | `SceneFrame` 快照与 `ViewBackend` 契约 | kernel | 谁填充快照、谁画它 |
 | L1 | `trit-input` | `InputFrame`、`InputSource`、队列与折叠 | 无（只用外部 `lssmj-view` 的按键/指针类型） | 帧循环、渲染器、快照 |
 | L2 | `trit-sim` | body 表、扫掠响应、动量交换 | spatial | 帧循环、像素、检查器 |
-| L3 | `trit-runtime` | 帧循环、状态机、固定步、提交、把输入接进 tick | kernel · latency · view-adapter · input（生产）/ sim · check（仅测试） | 像素怎么来、按键从哪个设备来 |
+| L2 | `trit-world` | zone（场景）、body、静态体、每 tick 重建的网格 | sim · spatial | 帧循环、渲染器、快照 |
+| L3 | `trit-runtime` | 帧循环、状态机、固定步、提交、输入接 tick、拥有世界 | kernel · latency · view-adapter · input · world（生产）/ sim · check（仅测试） | 像素怎么来、按键从哪个设备来 |
 | L3 | `trit-check` | 只看位置的场景体检 | spatial | 帧循环、渲染器 |
 | L3 | `trit-store` | Journal / Snapshot / CAS / GC | kernel | 帧内的一切 |
 | L4 | `trit-swrast` | 把 `SceneFrame` 变成真像素 | view-adapter · spatial | body、tick、循环 |
@@ -47,7 +48,8 @@
 2. **渲染不碰世界。** 渲染器拿到 `SceneFrame`（值语义、只读），画完返回 `FrameOutput`；它没有可变借用到任何 body，也不推进 tick。
 3. **动力学不碰像素。** `trit-sim` 的单位只有毫米和纳秒，返回值是位置与统计；它不知道屏幕多大、有没有屏幕。
 4. **输入不经过渲染器。** `trit-input` 只产出 `InputFrame`（值语义）；它不认识帧循环，也不认识任何后台。运行时既可以从 `ViewBackend::drain_input` 取输入（真设备），也可以由调用方直接递一帧进来（回放、网络、测试）——两条路在运行时里汇合成同一个 `pending_events`。
-5. **平台只在 `trit-sched`。** 六个 crate 都是 `#![forbid(unsafe_code)]`，`unsafe` 只在这一处，且是 `io::Result` 的薄封装。
+5. **世界不知道帧。** `trit-world` 只产出 `Body`（中心、半长、速度），运行时把它映射成实例；世界里出现快照或绘制实例，测试就失败。
+6. **平台只在 `trit-sched`。** 六个 crate 都是 `#![forbid(unsafe_code)]`，`unsafe` 只在这一处，且是 `io::Result` 的薄封装。
 
 ## 4. 怎么保证它不腐化
 
@@ -108,6 +110,8 @@ Boot ──► Running ──► Paused
 - **`trit-check` 认识 `trit-spatial` 的 `Grid`**：它需要宽相位来跑得动，这是"认识几何"，不是"认识动力学"。可以接受，但记在这里。
 - **`trit-store` 和引擎同进程**：它默认不在帧内（快照是帧末的可选动作），但要"存储进程"还差一层 IPC。
 - **输入层只有"一帧输入"，没有设备线程模型**：`InputSource` 是拉取式（`poll(now_ns)`），谁在什么线程上采集、要不要自己的环形缓冲，都没定。真设备仍然走 `ViewBackend::drain_input` / `latest_pointer`；`trit-input` 目前服务于回放、脚本和测试。
+- **世界只有盒子，且串行**：没有球/胶囊/凸包/三角网格；8 个 zone 顺序 tick；网格每 tick 全量重建（128 体约 115 µs/tick，见 §5.41.4），没有睡眠体或脏区增量。
+- **zone 不卸载**：按需创建，但没有"离得远就休眠/流式加载"。
 - **输入层只有指针 + 事件，没有输入语义**：没有按键重复、没有 IME 组字态、没有多指/触摸、没有手柄轴，也没有"这一帧按下了什么"的边沿查询——那些要么进 `InputFrame`，要么进下一层（绑定/动作映射），现在都不存在。
 
 ## 7.1 M1.62 实际动了什么：输入成为一层
@@ -117,6 +121,13 @@ Boot ──► Running ──► Paused
 - **指针晚锁存**：`supplied_pointer` 和真设备的指针走同一个 `CameraDrive::apply`，在提交前消费一次；同一帧里既有的 `sample_ns` 去重规则继续生效。
 - **不 tick 的帧丢弃输入**：`Paused`/`Boot` 帧递进来的输入不会排队，恢复时也不会"补放"——暂停的世界不该因为攒了 3 秒的鼠标而转一个角度。
 - **守门表**：`("trit-input", &[])`，且禁止它提 `trit_runtime` / `trit_swrast` / `SceneFrame` / `ViewBackend`。runtime 的允许依赖加了 `trit-input`。
+
+## 7.2 M1.63 实际动了什么：输入可录制，世界归调用方之上的一层
+
+- **`trit-input` 加录制**：`Record` / `RecordedFrame` / `Replay`，文本格式 `trit-input 1`（`frame` + `event` 行，`\\`/`\n`/`\t` 三个转义，空串 `\0`）。60 帧的会话写出去再读回来，重放出来的 `ticks`/`steps`/`events`/`yaw` 与原始运行逐位相同。
+- **新 crate `trit-world`（L2）**：zone = 场景，自带 statics、bodies、grid；`tick(dt_ns)` 调 `Sim::step`、把求解器的答案抄回 `Body`、再全量重建该 zone 的网格。body id 是世界级自增，不是 zone 内编号。
+- **运行时侧**：`with_world` / `world` / `world_mut`，`frame_owned(_dt)` 与 `advance_owned_dt`。拥有世界时循环每固定步 tick 一次，并自己生成实例列表；`RuntimeError::NoWorld` 是"要了拥有世界的帧但没有世界"的答案。
+- **守门表**：`("trit-world", &["trit-sim", "trit-spatial"])`，禁止它提 `trit_runtime` / `trit_swrast` / `SceneFrame` / `InstanceSpec`；runtime 的允许依赖加 `trit-world`。
 
 ## 8. 新增一个 crate 的清单
 

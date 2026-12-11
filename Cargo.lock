@@ -1399,6 +1399,7 @@ dependencies = [
  "trit-sim",
  "trit-spatial",
  "trit-view-adapter",
+ "trit-world",
 ]
 
 [[package]]
@@ -1450,6 +1451,14 @@ version = "0.1.0"
 dependencies = [
  "lssmj-view",
  "trit-kernel",
+]
+
+[[package]]
+name = "trit-world"
+version = "0.1.0"
+dependencies = [
+ "trit-sim",
+ "trit-spatial",
 ]
 
 [[package]]

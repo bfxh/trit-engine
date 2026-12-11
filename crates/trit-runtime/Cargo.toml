@@ -13,6 +13,7 @@ trit-kernel = { workspace = true }
 trit-view-adapter = { path = "../trit-view-adapter" }
 trit-latency = { path = "../trit-latency" }
 trit-input = { path = "../trit-input" }
+trit-world = { path = "../trit-world" }
 
 [dev-dependencies]
 trit-spatial = { path = "../trit-spatial" }

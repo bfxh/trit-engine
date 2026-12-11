@@ -47,6 +47,7 @@ mod state;
 pub use pacing::{PaceReport, Pacer, Pacing};
 pub use state::{GameState, StateMachine, TransitionError};
 pub use trit_input::{InputFrame as FrameInput, InputSource as FrameInputSource};
+pub use trit_world::{Body, World};
 
 use trit_input::{InputFrame, InputSource};
 use trit_view_adapter::{
@@ -161,6 +162,8 @@ pub enum RuntimeError {
     Trace(trit_latency::TraceError),
     /// The loop was asked to run a frame while shut down. See [`GameState`].
     State(GameState),
+    /// An owned-world frame was requested but the runtime has no [`World`].
+    NoWorld,
 }
 
 impl fmt::Display for RuntimeError {
@@ -169,6 +172,7 @@ impl fmt::Display for RuntimeError {
             Self::Adapter(error) => write!(f, "adapter: {error}"),
             Self::Trace(error) => write!(f, "trace: {error}"),
             Self::State(state) => write!(f, "frame refused: the loop is {}", state.name()),
+            Self::NoWorld => write!(f, "no world: call Runtime::with_world first"),
         }
     }
 }
@@ -178,7 +182,7 @@ impl Error for RuntimeError {
         match self {
             Self::Adapter(error) => Some(error),
             Self::Trace(error) => Some(error),
-            Self::State(_) => None,
+            Self::State(_) | Self::NoWorld => None,
         }
     }
 }
@@ -230,6 +234,9 @@ pub struct Runtime {
     /// What the game is doing. Defaults to [`GameState::Running`] so a bare loop
     /// behaves exactly as it did before this existed.
     state: StateMachine,
+    /// The world the loop owns, if any. When present it is ticked once per fixed
+    /// step and its bodies are what the frame draws.
+    world: Option<World>,
     /// Input pushed by the caller for the next frame (see [`Runtime::frame_with_input`]).
     supplied: Option<InputFrame>,
     /// Pointer sample of that frame, held until the late latch after the tick.
@@ -273,6 +280,7 @@ impl Runtime {
             rendered_frames: 0,
             skipped_frames: 0,
             state: StateMachine::new(),
+            world: None,
             supplied: None,
             supplied_pointer: None,
         }
@@ -633,6 +641,104 @@ impl Runtime {
     pub fn with_rendering(mut self, enabled: bool) -> Self {
         self.render_enabled = enabled;
         self
+    }
+
+    /// Give the loop a world to own.
+    ///
+    /// With a world the loop ticks it once per fixed step and builds the frame's
+    /// instances from its bodies, so the caller no longer passes a body list. The
+    /// instance pair handed to the renderer is `(prev_center, center)` from before
+    /// this frame's steps: one frame of latency, which is exactly the pair the
+    /// interpolating renderer wants.
+    pub fn with_world(mut self, world: World) -> Self {
+        self.world = Some(world);
+        self
+    }
+
+    /// The owned world, if there is one.
+    pub fn world(&self) -> Option<&World> {
+        self.world.as_ref()
+    }
+
+    /// The owned world, mutably (spawning, statics, velocities).
+    pub fn world_mut(&mut self) -> Option<&mut World> {
+        self.world.as_mut()
+    }
+
+    /// One frame driven by the owned world: tick it, draw its bodies.
+    ///
+    /// `asset` is the asset id every body is drawn with; a real engine would map
+    /// body kinds to assets, which is a game-side table, not a loop concern.
+    pub fn frame_owned<B: ViewBackend, S: FnMut(&mut WorldPos, Step<'_>)>(
+        &mut self,
+        backend: &mut B,
+        clear_rgba: [f32; 4],
+        asset: u64,
+        simulate: S,
+    ) -> Result<Option<FrameOutcome>, RuntimeError> {
+        let dt_ns = self.take_frame_dt();
+        self.frame_owned_dt(backend, clear_rgba, asset, dt_ns, simulate)
+    }
+
+    /// [`Runtime::frame_owned`] with an explicit frame delta.
+    pub fn frame_owned_dt<B: ViewBackend, S: FnMut(&mut WorldPos, Step<'_>)>(
+        &mut self,
+        backend: &mut B,
+        clear_rgba: [f32; 4],
+        asset: u64,
+        dt_ns: u64,
+        mut simulate: S,
+    ) -> Result<Option<FrameOutcome>, RuntimeError> {
+        if self.world.is_none() {
+            return Err(RuntimeError::NoWorld);
+        }
+        let instances = self.owned_instances(asset);
+        let mut world = self.world.take().ok_or(RuntimeError::NoWorld)?;
+        let result = self.frame_with_dt(backend, &instances, clear_rgba, dt_ns, |camera, step| {
+            world.tick(step.dt_ns);
+            simulate(camera, step);
+        });
+        self.world = Some(world);
+        result
+    }
+
+    /// Logic-only frame over the owned world (no submission).
+    pub fn advance_owned_dt<B: ViewBackend>(
+        &mut self,
+        backend: &mut B,
+        dt_ns: u64,
+    ) -> Result<LogicOutcome, RuntimeError> {
+        let mut world = self.world.take().ok_or(RuntimeError::NoWorld)?;
+        let outcome = self.advance_with_dt(backend, dt_ns, |_, step| {
+            world.tick(step.dt_ns);
+        });
+        self.world = Some(world);
+        Ok(outcome)
+    }
+
+    /// One instance per body, in zone order, in the world's frame.
+    fn owned_instances(&self, asset: u64) -> Vec<InstanceSpec> {
+        let Some(world) = self.world.as_ref() else {
+            return Vec::new();
+        };
+        let frame = self.camera.frame;
+        let mut instances = Vec::with_capacity(world.body_count());
+        for body in world.bodies() {
+            let at = Vec3Mm::new(body.center_mm[0], body.center_mm[1], body.center_mm[2]);
+            let was = Vec3Mm::new(
+                body.prev_center_mm[0],
+                body.prev_center_mm[1],
+                body.prev_center_mm[2],
+            );
+            instances.push(InstanceSpec {
+                id: body.id,
+                asset,
+                position: WorldPos::new(frame, at),
+                prev_position: Some(WorldPos::new(frame, was)),
+                flags: 0,
+            });
+        }
+        instances
     }
 
     /// One frame whose input comes from `input` instead of the backend.

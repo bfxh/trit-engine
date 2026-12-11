@@ -1,0 +1,10 @@
+[package]
+name = "trit-world"
+version = "0.1.0"
+edition = "2021"
+description = "L2 world: zones, bodies, statics and per-tick grids"
+publish = false
+
+[dependencies]
+trit-sim = { path = "../trit-sim" }
+trit-spatial = { path = "../trit-spatial" }

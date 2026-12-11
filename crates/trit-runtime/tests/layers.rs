@@ -34,6 +34,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("trit-sim", &["trit-spatial"]),
     ("trit-view-adapter", &["trit-kernel"]),
     ("trit-input", &[]),
+    ("trit-world", &["trit-sim", "trit-spatial"]),
     ("trit-store", &["trit-kernel"]),
     ("trit-headless", &["trit-kernel"]),
     ("trit-check", &["trit-spatial"]),
@@ -44,6 +45,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "trit-latency",
             "trit-view-adapter",
             "trit-input",
+            "trit-world",
             "trit-sim",
         ],
     ),
@@ -118,6 +120,18 @@ const FORBIDDEN: &[(&str, &[(&str, &str)])] = &[
             ("trit_swrast", "the device layer must not know a renderer"),
             ("SceneFrame", "input never sees a frame"),
             ("ViewBackend", "input must not be a renderer method"),
+        ],
+    ),
+    (
+        "trit-world",
+        &[
+            ("trit_runtime", "the world must not know the loop"),
+            ("trit_swrast", "the world must not know a renderer"),
+            ("SceneFrame", "the world never sees a frame"),
+            (
+                "InstanceSpec",
+                "the world is not drawable; the loop maps it",
+            ),
         ],
     ),
 ];

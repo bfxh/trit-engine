@@ -1,0 +1,410 @@
+//! **L2 · world** — the thing the loop owns: zones, bodies, statics and grids.
+//!
+//! Until now the *caller* owned the world: a demo kept its body list, rebuilt its
+//! grid, called the solver, and only then handed the frame loop a list of
+//! instances. That works for one demo and fails for an engine, because "which
+//! scene is the camera in", "who rebuilds the broad phase" and "what does the
+//! renderer get" end up spread across the caller.
+//!
+//! [`World`] is that ownership moved down one layer:
+//!
+//! - **Zones are scenes.** Each zone has its own statics, bodies and grid; zones
+//!   never see each other. Zone ids are the caller's, created on first use.
+//! - **The grid is rebuilt, not patched.** Bodies move every tick, and a stale
+//!   broad phase is a wrong answer that looks like a physics bug; rebuilding is
+//!   the same trade the view adapter already made for its frame snapshot (§5.29 measured the
+//!   cost).
+//! - **The world does not know what a frame is.** No frame snapshot, no draw
+//!   instance, no clock: `tick(dt_ns)` in, [`Body`]s out, and the loop above
+//!   decides what to draw.
+//!
+//! What it does *not* own: rendering, input, the frame clock, or persistence.
+//! Those are the layers above and below.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+use trit_sim::{Sim, StepStats};
+use trit_spatial::{Aabb, Grid};
+
+/// The world: zones, their statics, their bodies.
+///
+/// Bodies are stored twice on purpose — the authoritative [`Body`] record here,
+/// and the solver's mover in [`Sim`] — and [`World::tick`] copies the solver's
+/// answer back. The alternative (one copy behind an accessor) would make every
+/// read take a lock on the solver's internals; the copy is 48 bytes per body.
+#[derive(Debug)]
+pub struct World {
+    sim: Sim,
+    cell_mm: i64,
+    zones: Vec<Zone>,
+    ticks: u64,
+    grid_rebuilds: u64,
+    next_body: u64,
+}
+
+/// One scene: statics, bodies, broad phase.
+#[derive(Debug)]
+pub struct Zone {
+    id: u64,
+    bodies: Vec<Body>,
+    statics: Vec<Aabb>,
+    grid: Grid,
+}
+
+/// A body the world owns.
+///
+/// Millimetres and millimetres per second throughout; `mass` is the solver's
+/// (0 = infinite, i.e. immovable but still a body).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Body {
+    /// Stable id inside the zone.
+    pub id: u64,
+    /// Half-extents in millimetres.
+    pub half_mm: [i64; 3],
+    /// Centre at the end of the last tick.
+    pub center_mm: [i64; 3],
+    /// Centre at the end of the tick before that (for interpolation).
+    pub prev_center_mm: [i64; 3],
+    /// Velocity the solver ended the tick with (contacts change it).
+    pub velocity_mm_s: [i64; 3],
+    /// Mass; 0 means immovable.
+    pub mass: u32,
+}
+
+impl Body {
+    /// The body as a box.
+    pub fn aabb(&self) -> Aabb {
+        Aabb::new(
+            [
+                self.center_mm[0] - self.half_mm[0],
+                self.center_mm[1] - self.half_mm[1],
+                self.center_mm[2] - self.half_mm[2],
+            ],
+            [
+                self.center_mm[0] + self.half_mm[0],
+                self.center_mm[1] + self.half_mm[1],
+                self.center_mm[2] + self.half_mm[2],
+            ],
+        )
+    }
+}
+
+/// What one [`World::tick`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorldStats {
+    /// Ticks run so far.
+    pub ticks: u64,
+    /// Bodies across all zones.
+    pub bodies: u64,
+    /// Zones whose grid was rebuilt by this tick.
+    pub grid_rebuilds: u64,
+    /// The solver's own counters for the step.
+    pub solver: StepStats,
+}
+
+impl Default for World {
+    fn default() -> Self {
+        Self::new(2_000)
+    }
+}
+
+impl World {
+    /// An empty world whose per-zone grids use `cell_mm` cells.
+    pub fn new(cell_mm: i64) -> Self {
+        Self {
+            sim: Sim::new(cell_mm),
+            cell_mm: cell_mm.max(trit_sim::SKIN_MM * 2),
+            zones: Vec::new(),
+            ticks: 0,
+            grid_rebuilds: 0,
+            next_body: 1,
+        }
+    }
+
+    /// The solver, for settings (`swept`, `push_passes`, …) that are not per zone.
+    pub fn sim(&self) -> &Sim {
+        &self.sim
+    }
+
+    /// The zone for `id`, created empty on first use — the same on-demand rule the
+    /// solver uses, so a scene that was never touched costs nothing.
+    pub fn zone_mut(&mut self, id: u64) -> &mut Zone {
+        if let Some(index) = self.zones.iter().position(|zone| zone.id == id) {
+            return &mut self.zones[index];
+        }
+        self.zones.push(Zone {
+            id,
+            bodies: Vec::new(),
+            statics: Vec::new(),
+            grid: Grid::new(self.cell_mm),
+        });
+        self.zones.last_mut().expect("just pushed")
+    }
+
+    /// The zone for `id`, if it exists.
+    pub fn zone(&self, id: u64) -> Option<&Zone> {
+        self.zones.iter().find(|zone| zone.id == id)
+    }
+
+    /// Every zone, in creation order.
+    pub fn zones(&self) -> &[Zone] {
+        &self.zones
+    }
+
+    /// Ticks run so far.
+    pub fn ticks(&self) -> u64 {
+        self.ticks
+    }
+
+    /// Grid rebuilds since creation (one per zone per tick).
+    pub fn grid_rebuilds(&self) -> u64 {
+        self.grid_rebuilds
+    }
+
+    /// Every body in every zone.
+    pub fn bodies(&self) -> impl Iterator<Item = &Body> {
+        self.zones.iter().flat_map(|zone| zone.bodies.iter())
+    }
+
+    /// How many bodies the world holds.
+    pub fn body_count(&self) -> usize {
+        self.zones.iter().map(|zone| zone.bodies.len()).sum()
+    }
+
+    /// Add a static box to `zone` (created on demand).
+    pub fn add_static(&mut self, zone: u64, aabb: Aabb) {
+        self.zone_mut(zone).statics.push(aabb);
+        // The zone's list is for gameplay queries; the solver keeps its own copy
+        // in the static grid. Forgetting this line is exactly the bug the wall
+        // test caught: the body sailed through at 3.4 m.
+        self.sim.space_mut(zone).add_static(aabb);
+    }
+
+    /// Spawn a body in `zone` and get its id.
+    pub fn spawn(&mut self, zone: u64, body: Aabb, velocity_mm_s: [i64; 3], mass: u32) -> u64 {
+        // Ids are world-wide, not per zone: two zones both holding "body 1" would
+        // collide the moment a frame draws both.
+        let id = self.next_body;
+        self.next_body += 1;
+        {
+            let zone = self.zone_mut(zone);
+            let center = body.center();
+            let half = [body.half(0), body.half(1), body.half(2)];
+            zone.bodies.push(Body {
+                id,
+                half_mm: half,
+                center_mm: center,
+                prev_center_mm: center,
+                velocity_mm_s,
+                mass,
+            });
+            zone.grid.insert(body);
+            id
+        };
+        self.sim
+            .space_mut(zone)
+            .add_body_mass(id, body, velocity_mm_s, mass);
+        id
+    }
+
+    /// Remove a body from a zone.
+    pub fn despawn(&mut self, zone: u64, id: u64) -> bool {
+        let removed = {
+            let Some(zone) = self.zones.iter_mut().find(|z| z.id == zone) else {
+                return false;
+            };
+            let before = zone.bodies.len();
+            zone.bodies.retain(|body| body.id != id);
+            zone.bodies.len() != before
+        };
+        if !removed {
+            return false;
+        }
+        self.sim.space_mut(zone).remove_body(id);
+        true
+    }
+
+    /// Set a body's velocity by id.
+    pub fn set_velocity(&mut self, zone: u64, id: u64, velocity_mm_s: [i64; 3]) -> bool {
+        let found = {
+            let Some(zone) = self.zones.iter_mut().find(|z| z.id == zone) else {
+                return false;
+            };
+            match zone.bodies.iter_mut().find(|body| body.id == id) {
+                Some(body) => {
+                    body.velocity_mm_s = velocity_mm_s;
+                    true
+                }
+                None => false,
+            }
+        };
+        found && self.sim.space_mut(zone).set_velocity(id, velocity_mm_s)
+    }
+
+    /// Advance every zone by `dt_ns`, then rebuild its grid.
+    pub fn tick(&mut self, dt_ns: u64) -> WorldStats {
+        let solver = self.sim.step(dt_ns);
+        self.ticks += 1;
+        let mut rebuilds = 0u64;
+        let mut bodies = 0u64;
+        for zone in &mut self.zones {
+            let Some(space) = self.sim.space(zone.id) else {
+                continue;
+            };
+            for body in &mut zone.bodies {
+                let Some(mover) = space.mover(body.id) else {
+                    continue;
+                };
+                body.prev_center_mm = body.center_mm;
+                body.center_mm = mover.body().center();
+                body.velocity_mm_s = mover.velocity();
+                bodies += 1;
+            }
+            zone.grid.clear();
+            for body in &zone.bodies {
+                zone.grid.insert(body.aabb());
+            }
+            rebuilds += 1;
+        }
+        self.grid_rebuilds += rebuilds;
+        WorldStats {
+            ticks: self.ticks,
+            bodies,
+            grid_rebuilds: rebuilds,
+            solver,
+        }
+    }
+}
+
+impl Zone {
+    /// This zone's id.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Bodies, in spawn order.
+    pub fn bodies(&self) -> &[Body] {
+        &self.bodies
+    }
+
+    /// Statics, in insertion order.
+    pub fn statics(&self) -> &[Aabb] {
+        &self.statics
+    }
+
+    /// The broad phase over this zone's bodies, as of the end of the last tick.
+    pub fn grid(&self) -> &Grid {
+        &self.grid
+    }
+
+    /// A body by id.
+    pub fn body(&self, id: u64) -> Option<&Body> {
+        self.bodies.iter().find(|body| body.id == id)
+    }
+
+    /// A body's velocity, as a convenience for readers.
+    pub fn velocity_of(&self, id: u64) -> Option<[i64; 3]> {
+        self.body(id).map(|body| body.velocity_mm_s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn box_at(center: [i64; 3], half: i64) -> Aabb {
+        Aabb::new(
+            [center[0] - half, center[1] - half, center[2] - half],
+            [center[0] + half, center[1] + half, center[2] + half],
+        )
+    }
+
+    #[test]
+    fn a_body_moves_and_the_grid_follows_it() {
+        let mut world = World::new(2_000);
+        let id = world.spawn(1, box_at([0, 0, 0], 250), [1_000, 0, 0], 1);
+
+        let stats = world.tick(100_000_000);
+        assert_eq!(stats.bodies, 1);
+        assert_eq!(stats.grid_rebuilds, 1);
+        let body = world.zone(1).unwrap().body(id).expect("body");
+        assert_eq!(body.center_mm[0], 100, "1 m/s for 100 ms");
+        assert_eq!(body.prev_center_mm[0], 0);
+
+        let hits = world.zone(1).unwrap().grid().query(box_at([100, 0, 0], 10));
+        assert_eq!(hits.len(), 1, "grid was rebuilt at the new position");
+        assert_eq!(world.grid_rebuilds(), 1);
+    }
+
+    #[test]
+    fn zones_do_not_collide_with_each_other() {
+        let mut world = World::new(500);
+        let mut ids = Vec::new();
+        for zone in 0..2u64 {
+            ids.push(world.spawn(zone, box_at([0, 0, 0], 250), [1_000, 0, 0], 1));
+        }
+        let stats = world.tick(100_000_000);
+        assert_eq!(stats.bodies, 2);
+        assert_eq!(stats.solver.spaces, 2);
+        for (zone, id) in ids.iter().enumerate() {
+            let body = world.zone(zone as u64).unwrap().body(*id).unwrap();
+            assert_eq!(body.center_mm[0], 100, "zone {zone} moved on its own");
+        }
+    }
+
+    #[test]
+    fn a_wall_stops_a_body_and_the_solver_reports_it() {
+        let mut world = World::new(500);
+        world.add_static(7, box_at([900, 0, 0], 100)); // inner face at x = 800
+        let id = world.spawn(7, box_at([0, 0, 0], 100), [1_000, 0, 0], 1);
+        let mut blocked = 0;
+        // 1 m/s with integer millimetres per step: give it plenty of steps.
+        for _ in 0..200 {
+            blocked += world.tick(16_666_666).solver.blocked;
+        }
+        let body = world.zone(7).unwrap().body(id).unwrap();
+        // The solver keeps SKIN_MM of clearance, so "touching" is 680, not 700.
+        assert_eq!(body.center_mm[0], 700 - trit_sim::SKIN_MM);
+        assert!(blocked >= 1, "the solver counted the blocked steps");
+    }
+
+    #[test]
+    fn despawning_removes_it_from_the_solver_too() {
+        let mut world = World::new(500);
+        let id = world.spawn(1, box_at([0, 0, 0], 100), [0, 0, 0], 1);
+        assert!(world.despawn(1, id));
+        assert_eq!(world.body_count(), 0);
+        assert!(world.sim().space(1).unwrap().mover(id).is_none());
+        assert!(!world.despawn(1, id));
+    }
+
+    #[test]
+    fn setting_a_velocity_shows_up_next_tick() {
+        let mut world = World::new(500);
+        let id = world.spawn(3, box_at([0, 0, 0], 100), [0, 0, 0], 1);
+        assert!(world.set_velocity(3, id, [0, 0, 2_000]));
+        world.tick(50_000_000);
+        let body = world.zone(3).unwrap().body(id).unwrap();
+        assert_eq!(body.center_mm[2], 100, "2 m/s for 50 ms");
+    }
+
+    #[test]
+    fn an_impulse_changes_the_velocity_the_world_reports() {
+        // Two equal bodies, one moving: after the contact both should be moving,
+        // and the copy in `Body` must follow the solver, not the spawn value.
+        let mut world = World::new(500);
+        world.spawn(1, box_at([0, 0, 0], 100), [1_000, 0, 0], 1);
+        world.spawn(1, box_at([300, 0, 0], 100), [0, 0, 0], 1);
+        for _ in 0..10 {
+            world.tick(16_666_666);
+        }
+        let second = world.zone(1).unwrap().body(2).unwrap();
+        assert!(
+            second.center_mm[0] > 300,
+            "pushed to {}",
+            second.center_mm[0]
+        );
+        assert!(second.velocity_mm_s[0] > 0, "and kept the momentum");
+    }
+}

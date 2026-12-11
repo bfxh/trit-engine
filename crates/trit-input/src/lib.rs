@@ -29,6 +29,9 @@ use std::collections::VecDeque;
 
 pub use lssmj_view::{InputEvent, InputKind, PointerSample};
 
+mod record;
+pub use record::{Record, RecordError, RecordedFrame, Replay};
+
 /// Everything one frame's worth of devices produced.
 ///
 /// `events` is ordered as the device reported it and is meant to be applied once

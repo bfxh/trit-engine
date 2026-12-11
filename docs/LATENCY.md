@@ -2615,6 +2615,76 @@ M1.61 之后 `trit-sim` 已经不认识帧了，但输入还挂在渲染器上�
 - `dropped` 计数只有 `QueueInput` 在容量不够时增加，运行时目前只把它带过去、不报警。
 - 没有录制/回放格式：`InputFrame` 能序列化，但没定 schema，也没写往返测试。
 
+## 5.41 M1.63：输入能写下来，世界归运行时
+
+两件事一起做，因为它们是同一个问题的两端：上一节把输入变成了值，这一节先把值存成文件，再把"世界"从调用方移到循环里。
+
+### 5.41.1 录制格式：给人看的文本
+
+```text
+trit-input 1
+frame 0 dropped=0 pointer=1200000,0.5,-0.25
+event key 7 - -
+event text 7 - hello world
+frame 8333333
+```
+
+`frame <at_ns>` 起一帧（`dropped=` / `pointer=` 可选、顺序无关），`event <kind> <frame_id> <hit|-> <text|->` 往上加事件；`text` 一直到行尾，所以空格不用引号，只有 `\\`、`\n`、`\t` 三个转义，空串写成 `\0`。选文本不选二进制，是因为"这段输入改了哪个键"应该能在 diff 里看见。
+
+`Replay` 实现 `InputSource`：一次 `poll(now_ns)` 交出自上次以来所有到期的帧，折叠规则与设备完全一致（事件按序拼接、delta 相加、时间戳取最新、`dropped` 相加）。
+
+### 5.41.2 往返实测
+
+`cargo test -p trit-runtime --test record_replay`，两条：
+
+| 测试 | 断言 |
+| --- | --- |
+| `a_text_recording_replays_into_the_same_session` | 60 帧、120 事件、60 个指针样本 → 文本 → 解析：结构体相等；回放（**按回放循环自己的时钟 poll**）120 个事件一个不少，yaw 与原运行差 < 1e-4 |
+| `changing_one_recorded_byte_changes_the_replay` | 把记录的 delta 全清零再回放，yaw 必须是 0.0 —— 防"回放其实什么也没读"的假通过 |
+
+不比较 `ticks`/`steps`：回放循环按自己的时钟能跑多快跑多快，直到录制放完，帧数本来就和录制那次不同；该逐位相同的是**输入本身**（事件数与 yaw）。第一版想连 ticks 一起比，结果是把"回放"当成了"重演同一次执行"——那不是这条链能保证的事。
+
+不过这条测试在 Windows 上第一次跑就红了：`Trace(SampleAfterSubmit { input: 139_500, submit: 37_500 })`。原因是回放的时间戳属于**录制那台机器的轴**——录制进程已经跑了 139 µs，而回放进程才 37 µs，于是"输入比提交它的帧还新"。这不是测试的毛病，是回放语义缺了一条：`Replay` 现在在第一个到期帧上定一个偏移（`loop_ns − recorded_ns`），之后交出的每个样本都按这个偏移平移，**录制内部的间隔保留，绝对时间归回放的循环**；样本还会被钳到交付它的那次 poll，因为回放可能跑得比录制时的墙钟快。
+
+修完仍红了一次，原因更基础：测试拿**录制里的时间戳**去 poll 回放（`replay.poll(at_i)`），那些时刻属于另一台进程的轴，永远大于本进程的 submit marker。正解不是再改 `Replay`，而是改用法——**回放必须用正在播放的循环的时钟 poll**（`rt.host_ns_now()`），录制按自己的节奏放出来。测试因此不再比 ticks，只比"事件一个不少 + yaw 差 < 1e-4"。Linux 上恰好顺序对所以先绿，两次都是跨平台才暴露。
+
+另外 8 条单元测试在 `trit-input` 里：字段往返、二次写出字节稳定、坏 header 带行号、"回放从第一次 poll 开始"、掉帧时折叠、时间戳重定基、样本不新于交付它的那次 poll、`dropped` 累加。
+
+### 5.41.3 世界归运行时（`trit-world`，L2）
+
+之前每个 demo 自己拿着 body 表、自己 `Sim::step`、自己重建网格，再把手搓的实例列表交给循环。`World` 把这件事移到 L2：
+
+- **zone 就是场景**：每 zone 自己的 statics、bodies、grid，zone 之间互不可见，id 由调用方给、按需创建。
+- **网格每 tick 重建**，不做增量修补：一个过期的宽相位是"看起来像物理 bug"的错误答案，重建的代价是可测的。
+- **它不知道帧是什么**：没有快照、没有绘制实例、没有时钟；`tick(dt_ns)` 进，`Body` 出。
+- 运行时的 `frame_owned` / `frame_owned_dt` / `advance_owned_dt` 每固定步 tick 一次世界，并按 body 生成实例；`frame_owned` 不存在的世界返回 `RuntimeError::NoWorld`，不是画一个空场景。
+
+`Body` 里同时存 `center_mm` 与 `prev_center_mm`：交给渲染器的是这一对，插值由渲染器做，延迟正好一帧——这是刻意的，不是漏了同步。
+
+### 5.41.4 实测（`cargo run --release -p trit-runtime --example world_demo`）
+
+| 形状 | tick 均值 | 最差 | 说明 |
+| --- | --- | --- | --- |
+| 8 zone × 16 body = 128 | 115–128 µs | 222–809 µs | 默认 |
+| 1 zone × 128 body = 128 | 139 µs | 186 µs | 和 8 zone 打平：zone 数量不是成本 |
+| 8 zone × 4 body = 32 | 21 µs | 69 µs | 体数才是成本，约 0.9 µs/body/tick |
+
+循环侧（同一 demo）：120 帧 @120 Hz → 120 步、world ticks 720（600 次无头 tick + 120 帧）、submits 120；暂停 30 帧后 world ticks **仍是 720**、grid rebuilds 5 760（= 720 × 8 zone）、skipped 30。也就是说"暂停时世界不动"是结构保证，不是约定。
+
+### 5.41.5 这一节新抓到的两个 bug
+
+- **静态体只进了 zone 列表，没进求解器**：`add_static` 忘了给 `sim.space_mut(...)` 也塞一份，结果墙测试里 body 直接穿过去跑到 3 400 mm。修好后停在 699 mm（700 − `SKIN_MM` = 1）。测试叫 `a_wall_stops_a_body_and_the_solver_reports_it`。
+- **body id 是 zone 内的**：一开始每 zone 都从 1 开始编号，8 个 zone 一起画时 id 全撞。改成 world 全局自增，并加了一条"实例 id 去重后仍是 128 个"的断言。
+
+### 5.41.6 诚实缺口
+
+- **网格每 tick 全量重建**：128 体 115 µs 里有一半是这件事；真正的引擎会做睡眠体、脏区增量，这里没做。
+- **只有盒子**：没有球、胶囊、凸包、三角网格；`Body` 只有半长和中心。
+- **单线程**：8 个 zone 串行 tick；要并行得先给 `Sim` 分片，没做。
+- **没有 zone 流式加载**：zone 按需创建，但不会卸载，也没有"离相机太远就休眠"。
+- **录制格式没有版本迁移**：`trit-input 1` 之外没有 reader，改格式就是改断点。
+- **世界与渲染仍是同进程**：`trit-world` 只保证"渲染器看不到 body"，不保证"渲染器在另一个进程"。
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。
