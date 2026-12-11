@@ -3271,6 +3271,94 @@ door stops inside the body: 0 sweeps, 1 overlaps
 - **没有旋转几何**：盒子沿直线移动，仅此。
 - **Gate 看不见 sweep**：用 `Gate` 的循环需要在帧后自己多调一次 `check_world` 或 `Checker` 才能覆盖这一类。
 
+#### 5.56 M1.78：碰撞层——两层掩码都要过，才叫“会碰”
+
+到 M1.77 为止，世界里的一切都会碰一切：子弹会停在墙上，摄像机碰撞体被自己的触发器挡住，掉落物和玩家互推。这不是“少一个开关”，而是**求解器和体检各自都缺同一条规则**。
+
+**规则只有一条，双向都过才算互动**：
+
+```text
+(a.layer & b.mask) != 0 && (b.layer & a.mask) != 0
+```
+
+单向下滤（只要一方愿意就碰）看起来更省事，但结果取决于求解器先访问哪一方：同一对物体，换个插入顺序就换一个答案。所以两边都得同意。默认 `layer = 1`、`mask = u16::MAX`，没设过滤的调用方行为逐位不变。
+
+**改动集中在三处，各管一段**：
+
+- `trit-sim`：`LayerFilter<'a> { statics, layer, mask }` 只持静态盒列表（网格只存盒子，层在盒子上，插入顺序一致），`Slider::slide_filtered` 走它；`slide_with` / `park_flush` / `depenetrate` 的每个 `grid.query_into` 候选都先问 `allows(id)`。`Mover` / `StaticBox` 各加 `layer/mask` 与 `interacts_with`，`set_body_filter` / `set_static_filter` 下一步生效。`swept_pass`、`resolve_pushes`、`observe_contacts` 的 pair 循环都加了同一个判断——**只过滤滑动而不过滤推挤和接触，等于半条规则**（子弹会被“推”出墙）。
+- `trit-world`：`Body`/`StaticBox` 带同样的字段；`spawn_filtered` / `add_static_filtered` / `set_body_filter` / `set_static_filter`；`overlaps_filtered` / `raycast_filtered`（网格只能回答“最近的全体”，过滤后要重投，射线擦面会让第二次投射从盒子内部出发，所以过滤版走线性扫描，结果精确、代价 O(zone)）；`move_static` 重建盒子时**保留原层与掩码**，`collect_sweeps` 只对会互动的 body 记账。
+- `trit-check`：`Body` / `StaticBody` 加 `with_filter`，`check_with` 的 body-body、swept、body-static 三个循环都跳过不互动的对。`check_world` / `Checker` / `Gate` 从世界体与几何复制层和掩码——否则求解器放行、体检照报，报告立刻失去可信度。
+
+**实测（`--example platform_demo`，Linux release）**：
+
+```text
+bullet inside a wall it ignores: static-overlap x0 (static pairs 0)
+```
+
+同一对盒子去掉过滤就是 1 条 `static-overlap`，`static_pairs` 也从 0 变 1：不是“报浅了”，是这一对根本没进入窄相位。
+
+**测试账**：+5 sim（穿过、被挡、单方愿意不算、不接触、不互推）、+5 world（穿墙、被挡、单方、过滤查询、移动静态体保层）、+3 check（忽略层不互穿、子弹在墙里不算、`check_world` 携带世界过滤），默认 **417 → 430**。
+
+**缺口与取舍**：
+
+- **层是 16 位**，够用但不是无限；需要“组”时由调用方自己分配位。
+- **过滤器不参与宽相位**：网格仍按几何把对拉出来，层只决定窄相位要不要算。密度极高的分层场景（大量互相忽略的体堆在一格）仍会付候选成本。
+- **`raycast_filtered` 是线性的**；每帧成百上千条射线时才需要按层建第二张网格，现在没做。
+- **触发器没有层**：`Trigger` 是非实心体积，本来就不参与碰撞，加层等于加一个没人问的维度。
+
+#### 5.57 M1.79：越界——唯一一条“几何之外”的检查
+
+穿模检查的都是“两个东西占了同一块体积”。但游戏里最常见的一种坏局面不是重叠：**东西掉出了关卡**。地板有缝、传送坐标写错、出生点在墙外——这些场景里没有任何一对盒子重叠，`clean` 是诚实的，也是没用的。
+
+- 世界侧新增 `World::set_bounds(zone, Option<Aabb>)` / `bounds(zone)` / `bounds_all()`。边界**不是几何**：求解器不会对它施力推挤，所以一个越界的 body 会一直越界，直到玩法层自己处理。这正是它需要独立检查的原因。
+- 体检侧新增第 11 项 `Kind::OutOfBounds`（error），入口 `check_bounded(bodies, statics, bounds, camera, config)`；`check_with` 委托给它并传空 bounds，旧调用方语义不变。判定是“body 的盒子不完全在边界内”，`amount_mm` 取三轴上最大越界距离。
+- `Gate` 新增 `GateVerdict::OutOfBounds { bodies, zone }`，优先级高于 residual / unexplained：**没有任何一次推挤能解释越界**，把它混进重叠四态会让 `unexplained` 的含义变脏。`Gate::out_of_bounds()` 计次，`is_ok` 要求为 0。
+
+**实测（同一 demo）**：
+
+```text
+body past the edge: out-of-bounds x1 (400 mm out)
+gate: out-of-bounds
+```
+
+**测试账**：+2 world（存取/清除、按 zone 排序）、+4 check（越界距离、贴边不算、跨 zone 不算、Gate 判名），默认 **430 → 436**。
+
+**缺口**：
+
+- **边界不阻挡**：这是有意的分层——边界是关卡规则，挡人是几何的活。要“掉不下去”就放一块真地板。
+- **只按轴对齐盒子判**，没有“形状边界”或凸包。
+- **`Scene` 那层还没有 bounds**：多场景的每场景边界得等 `Scene` 拥有自己的世界配置时再加，现在只有 `World` 有。
+
+#### 5.58 M1.80：kinematic 平台——第一件“不被推也会动”的东西
+
+`move_static`（M1.75）是瞬移：没有速度、不载人、穿过谁只记一条 sweep。电梯、移动地板、横向平台都需要另一件事——**按速度连续移动，并且把站在上面的人带走**。
+
+- `World::add_platform(zone, aabb, velocity_mm_s, layer, mask)` 返回静态盒 id；`set_platform_velocity` / `platform(id)`。平台就是静态盒（可查询、可删除、有层），只是多了一条速度。
+- `tick` 第一步 `advance_platforms(dt)`：按 `velocity * dt` 求位移（i128 中间量，避免大速度乘大 dt 溢出），以**旧盒子**找乘客——底面贴平台顶面 2 mm 内（`RIDE_SKIN_MM`）、footprint 有重叠、且层上会互动；乘客按同一位移平移。随后才进求解器：先载人再积分，否则每次上升都从“身体陷进地板一个 delta”开始，整个 step 花在去穿透上。
+- **载人是位置搬运，不是速度**：`SpaceSim::place_body` 只改盒子、不改速度，求解器之后仍按 body 自己的速度积分。世界侧的 `prev_center_mm` 保留搬运前的位置，所以体检仍能看见“这一 tick 被搬了多远”——载人没有被伪装成“没动”。
+- **乘客不记 sweep**：被载是平台的本意，不是穿过。`collect_sweeps` 接一个 `except` 列表；非乘客被平台扫过仍照常记 `StaticSweep`（门撞人依旧是一条缺陷）。
+- 顺序上，平台位移写进 `pending_sweeps` 后才 `take`，所以平台这一 tick 的扫过**当 tick 就能被 `static_sweeps()` 读到**，与手动 `move_static` 的一 tick 延迟不同——平台是 tick 自己产生的编辑，不是外部编辑。
+
+**实测（同一 demo）**：
+
+```text
+lift after 100 ms at 1 m/s: body bottom 140 mm, platform top 140 mm, sweeps 0
+platform through a body: sweeps x1, first contact after 160 mm
+check after the pass: static-sweep x1, interpenetration x0
+```
+
+第一行：平台顶 40 → 140，乘客底面 40 → 140，同一位移、零 sweep。第二行：同一平台改为向上穿过一个悬空 body，首次接触在 160 mm（平台顶到 body 底面），体检把它记成 `static-sweep` 而不是重叠。
+
+**测试账**：+5 world（上升载人、横向载人、高处不载、穿过记 sweep、普通静态体不能设速度且删除会注销平台），默认 **436 → 441**。
+
+**缺口**：
+
+- **没有摩擦、没有转矩、没有“平台抽走后人留在原地”的惯性**：乘客严格跟随位移；平台横向加速时人不会滑。
+- **乘客判定只看上一 tick 的站位**，平台一 tick 移动超过自身宽度时，站在落点上的新乘客不会被载（也不会被“扫”到，因为 sweep 已记）。
+- **多个平台同时载同一个 body**：按平台 id 顺序各搬一次，会叠加；正常关卡里不该出现，代码没有断言。
+- **平台速度不参与接触冲量**：撞到人时只记 sweep，不施加动量。
+
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。

@@ -60,12 +60,15 @@
 use std::fmt;
 
 use trit_spatial::{sweep_toi, Aabb, Grid};
+use trit_world::interacts;
 
 mod inspector;
 mod owned;
 mod scene;
 pub use inspector::{FrameInspection, InspectionMode, Inspector};
-pub use owned::{bodies_of, check_world, statics_of, Checker, Gate, GateVerdict, ZoneGate};
+pub use owned::{
+    bodies_of, bounds_of, check_world, statics_of, Checker, Gate, GateVerdict, ZoneGate,
+};
 pub use scene::{Scene, World, WorldFinding, WorldKind, WorldReport};
 
 /// A point or offset in millimetres, integer like the rest of the engine.
@@ -111,6 +114,10 @@ pub struct Body {
     pub prev_center_mm: Option<Point>,
     /// Half extent, millimetres, assumed equal on all three axes.
     pub half_mm: i64,
+    /// Collision category bits.
+    pub layer: u16,
+    /// Collision mask bits: which layers this body reacts to.
+    pub mask: u16,
 }
 
 impl Body {
@@ -122,7 +129,20 @@ impl Body {
             center_mm,
             prev_center_mm: None,
             half_mm,
+            layer: 1,
+            mask: u16::MAX,
         }
+    }
+
+    /// Put the body on an explicit collision layer and mask.
+    ///
+    /// A pair is checked only when both sides' masks include the other's layer.
+    /// Two overlapping bodies that ignore each other are not an interpenetration:
+    /// reporting them would make a bullet passing a wall a bug.
+    pub fn with_filter(mut self, layer: u16, mask: u16) -> Self {
+        self.layer = layer;
+        self.mask = mask;
+        self
     }
 
     /// Attach the previous step's centre.
@@ -161,12 +181,49 @@ pub struct StaticBody {
     pub space: u64,
     /// The box, millimetres.
     pub aabb: Aabb,
+    /// Collision category bits.
+    pub layer: u16,
+    /// Collision mask bits.
+    pub mask: u16,
 }
 
 impl StaticBody {
     /// Geometry occupying `aabb` in `space`.
     pub fn new(id: u64, space: u64, aabb: Aabb) -> Self {
-        Self { id, space, aabb }
+        Self {
+            id,
+            space,
+            aabb,
+            layer: 1,
+            mask: u16::MAX,
+        }
+    }
+
+    /// Geometry on an explicit collision layer and mask.
+    pub fn with_filter(mut self, layer: u16, mask: u16) -> Self {
+        self.layer = layer;
+        self.mask = mask;
+        self
+    }
+}
+
+/// The box a body has to stay inside, in its reference space.
+///
+/// Not geometry: nothing pushes against it. A level's playable volume is defined
+/// once, and leaving it is a bug in the level (a hole in the floor) or in the
+/// spawn table, not a collision the solver should resolve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bounds {
+    /// Reference space the box is measured in; compared only inside it.
+    pub space: u64,
+    /// The allowed volume, millimetres.
+    pub aabb: Aabb,
+}
+
+impl Bounds {
+    /// Bounds occupying `aabb` in `space`.
+    pub fn new(space: u64, aabb: Aabb) -> Self {
+        Self { space, aabb }
     }
 }
 
@@ -213,11 +270,18 @@ pub enum Kind {
     /// Only the world bridge can report this — a checker looking at one frame has
     /// no old box, so this kind never comes out of a body list alone.
     StaticSweep,
+    /// A body is (partly) outside the level's bounds: it walked off the edge, fell
+    /// through the floor's seam, or was spawned in the void.
+    ///
+    /// Bounds are not geometry: nothing in the solver pushes a body back, so a
+    /// body outside them stays outside until gameplay notices. That is exactly
+    /// why it needs a check of its own rather than a wall.
+    OutOfBounds,
 }
 
 impl Kind {
     /// Every kind, in report order.
-    pub const ALL: [Kind; 10] = [
+    pub const ALL: [Kind; 11] = [
         Kind::Interpenetration,
         Kind::StaticOverlap,
         Kind::PassThrough,
@@ -228,6 +292,7 @@ impl Kind {
         Kind::CameraLow,
         Kind::Teleport,
         Kind::Floating,
+        Kind::OutOfBounds,
     ];
 
     /// Short name for tables and logs.
@@ -243,6 +308,7 @@ impl Kind {
             Kind::PassThrough => "pass-through",
             Kind::StaticPassThrough => "static-pass-through",
             Kind::StaticSweep => "static-sweep",
+            Kind::OutOfBounds => "out-of-bounds",
         }
     }
 
@@ -257,7 +323,8 @@ impl Kind {
             | Kind::CameraLow
             | Kind::PassThrough
             | Kind::StaticPassThrough
-            | Kind::StaticSweep => Severity::Error,
+            | Kind::StaticSweep
+            | Kind::OutOfBounds => Severity::Error,
         }
     }
 
@@ -273,6 +340,7 @@ impl Kind {
             Kind::PassThrough => 7,
             Kind::StaticPassThrough => 8,
             Kind::StaticSweep => 9,
+            Kind::OutOfBounds => 10,
         }
     }
 }
@@ -487,8 +555,8 @@ impl Report {
 #[derive(Clone, Debug, Default)]
 pub struct Health {
     frames: u64,
-    counts: [u64; 10],
-    worst: [i64; 10],
+    counts: [u64; 11],
+    worst: [i64; 11],
     suppressed: u64,
     pairs: u64,
     static_pairs: u64,
@@ -594,6 +662,20 @@ pub fn check_with(
     camera: Option<&Camera>,
     config: &CheckConfig,
 ) -> Report {
+    check_bounded(bodies, statics, &[], camera, config)
+}
+
+/// [`check_with`] plus the volume each body has to stay inside.
+///
+/// Bounds are separate from `statics` because they answer a different question:
+/// geometry can be walked around, bounds cannot be walked out of without a bug.
+pub fn check_bounded(
+    bodies: &[Body],
+    statics: &[StaticBody],
+    bounds: &[Bounds],
+    camera: Option<&Camera>,
+    config: &CheckConfig,
+) -> Report {
     let mut report = Report {
         bodies: bodies.len() as u64,
         statics: statics.len() as u64,
@@ -690,7 +772,7 @@ pub fn check_with(
     for (ia, ib) in pairs {
         let (a, b) = (&bodies[ia], &bodies[ib]);
         {
-            if a.space != b.space {
+            if a.space != b.space || !interacts(a.layer, a.mask, b.layer, b.mask) {
                 continue;
             }
             report.tested_pairs += 1;
@@ -728,7 +810,7 @@ pub fn check_with(
     // pair even when neither end overlaps.
     for (ia, ib) in swept_pairs(bodies, config) {
         let (a, b) = (&bodies[ia], &bodies[ib]);
-        if a.space != b.space {
+        if a.space != b.space || !interacts(a.layer, a.mask, b.layer, b.mask) {
             continue;
         }
         let (mover, prev, other) = match (a.prev_center_mm, b.prev_center_mm) {
@@ -783,7 +865,9 @@ pub fn check_with(
     for body in bodies {
         let now = body.aabb();
         for geometry in statics {
-            if geometry.space != body.space {
+            if geometry.space != body.space
+                || !interacts(body.layer, body.mask, geometry.layer, geometry.mask)
+            {
                 continue;
             }
             report.static_pairs += 1;
@@ -838,6 +922,35 @@ pub fn check_with(
                         },
                     );
                 }
+            }
+        }
+    }
+
+    // Bounds last: they are not geometry, so nothing in the solver ever pushed a
+    // body back inside them; the only place that can see the violation is here.
+    for bounds in bounds {
+        for body in bodies {
+            if body.space != bounds.space {
+                continue;
+            }
+            let box_now = body.aabb();
+            let mut overshoot = 0;
+            for axis in 0..3 {
+                overshoot = overshoot
+                    .max((bounds.aabb.min[axis] - box_now.min[axis]).max(0))
+                    .max((box_now.max[axis] - bounds.aabb.max[axis]).max(0));
+            }
+            if overshoot > 0 {
+                push(
+                    &mut report,
+                    Finding {
+                        kind: Kind::OutOfBounds,
+                        severity: Kind::OutOfBounds.severity(),
+                        id: body.id,
+                        other: None,
+                        amount_mm: overshoot,
+                    },
+                );
             }
         }
     }
@@ -1026,21 +1139,10 @@ mod tests {
     fn a_body_that_crosses_a_thin_wall_is_reported_as_pass_through() {
         // 20 mm body at z = -100 moving to z = +100, a 20 mm wall at z = 0..20:
         // the two ends of the tick are both clear, the path is not.
-        let wall = Body {
-            id: 2,
-            space: 1,
-            center_mm: Point::new(0, 500, 10),
-            prev_center_mm: None,
-            half_mm: 500,
-        };
         let body =
             Body::new(1, 1, Point::new(0, 500, 100), 10).moved_from(Point::new(0, 500, -100));
-        // The wall is a 1 m cube, so shrink it: only the 20 mm slab matters.
-        let thin = Body {
-            half_mm: 10,
-            center_mm: Point::new(0, 500, 10),
-            ..wall
-        };
+        // A 20 mm slab at z = 0..20: only the slab matters to the sweep.
+        let thin = Body::new(2, 1, Point::new(0, 500, 10), 10);
 
         let report = check(&[body, thin], None, &CheckConfig::default());
         assert_eq!(report.count(Kind::PassThrough), 1, "{}", report.summary());

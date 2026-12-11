@@ -242,6 +242,34 @@ Boot ──► Running ──► Paused
 - `Gate` 仍然只判重叠与推力：扫过可以以零重叠收尾，硬塞进四态会让 `clean` 变含糊。这是有意的“不覆盖”，不是遗漏——§5.55.4 写明。
 - 几何与 body 的边界没变：body 之间、body 与几何、几何扫 body，三种关系三种来源（求解器接触 / 位置检查 / 编辑历史），没有一类被塞进别人的出口。
 
+## 7.17 M1.78 实际动了什么：一条规则，两个执行者
+
+碰撞层看起来是“碰撞代码里加个 if”，真正的工作是让**求解器和体检用同一条规则**，否则报告会说谎：求解器放行的子弹，体检照样报“在墙里”。
+
+- 规则写在 `trit-sim::interacts(a_layer, a_mask, b_layer, b_mask)`，双向都要过。单向的版本会让一对物体的结果取决于求解器先访问谁。
+- 过滤发生在三个层次，各有各的入口：`Slider::slide_filtered`（滑动，含 `park_flush`/`depenetrate` 的候选）、`swept_pass`/`resolve_pushes`/`observe_contacts` 的 pair 循环（扫掠、推挤、接触）、`check_with` 的三个窄相位循环（体检）。**只改滑动不改推挤，等于子弹还是会被墙“推”出去**。
+- `trit-world` 是唯一知道“层和盒子怎么对齐”的地方：网格只存盒子，层存在 `StaticBox`/`Body` 上，`LayerFilter` 拿同一个列表按索引查。世界重建盒子（`move_static`、平台）时必须**复制原层**，否则一次移动就把门变成全碰撞。
+- 渲染仍然一无所知：`trit-swrast` 不认识 layer/mask，也不需要认识——它画的是 `Body` 的位置，不是碰撞关系。这一轮没有给渲染加任何字段。
+- 默认值 `layer = 1`、`mask = u16::MAX` 让“没有层”的世界逐位保持旧行为；所有旧测试一行未改仍然过。
+
+## 7.18 M1.79 实际动了什么：边界不是几何
+
+越界检查放在 `trit-check`，存储放在 `trit-world`，两者都不是碰撞：
+
+- `World` 只记 `zone -> Aabb`，`tick` 完全不读它：边界不阻挡、不推挤、不产生接触。把它塞进 `statics` 会让求解器对一面看不见的墙施力，那才是真正的分层错误。
+- `check_bounded` 是新的体检入口，`check_with` 委托并传空 bounds；`Kind::OutOfBounds` 与 `Kind::StaticOverlap` 的区别是“没有东西可重叠，只是位置不合法”。
+- `Gate` 单独给一态 `OutOfBounds`：门面原来只有重叠四态，硬塞进 `Unexplained` 会让“重叠但没推”这条最有用的信号变含混。层级上这仍是“调用方手里的工具”，`Runtime` 不知道。
+
+## 7.19 M1.80 实际动了什么：kinematic 平台横跨两层，但没打穿它们
+
+平台是静态盒 + 速度：几何归 `trit-world` 的静态列表（可查询、有 id、有层），运动归 `World::tick` 的 `advance_platforms`，位置写入归求解器（`SpaceSim::place_body`）。
+
+- **没有新 crate，没有新依赖**，也没有把平台做成“会动的 body”：那会让它进入质量/冲量/接触那套规则，而电梯不需要被子弹推动。
+- 载人只改位置、不改速度，`prev_center_mm` 仍是搬运前的位置：体检于是能看见“这一 tick 被搬了多远”，而不是被伪装成没动。
+- `collect_sweeps` 接 `except`：乘客不算穿过，非乘客照常记。**“被载”和“被碾过”必须是两条记录**，否则电梯一上升就报一堆穿透。
+- 渲染照旧只读 `Body`：平台是静态盒，本来就不在实例列表里，画它是场景/实例的事，不是碰撞层的事。
+
+
 ## 8. 新增一个 crate 的清单
 
 1. 在 `crates/trit-runtime/tests/layers.rs` 的 `ALLOWED` 里加一行（写清它允许依赖谁）。

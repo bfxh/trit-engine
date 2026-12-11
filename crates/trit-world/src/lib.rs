@@ -26,7 +26,7 @@
 
 use std::collections::HashMap;
 
-pub use trit_sim::{Contact, ContactOther, StaticBox};
+pub use trit_sim::{interacts, Contact, ContactOther, StaticBox, LAYER_DEFAULT};
 use trit_sim::{Sim, SpaceStats, StepStats};
 use trit_spatial::{sweep_toi, Grid};
 pub use trit_spatial::{Aabb, Ray};
@@ -100,6 +100,10 @@ pub struct World {
     pending_sweeps: Vec<StaticSweep>,
     /// The crossings the most recent tick took responsibility for.
     static_sweeps: Vec<StaticSweep>,
+    /// The volume each zone's bodies must stay inside; absent means unbounded.
+    bounds: HashMap<u64, Aabb>,
+    /// Static boxes that move every tick and carry what stands on them.
+    platforms: HashMap<u64, Platform>,
 }
 
 /// One scene: statics, bodies, broad phase.
@@ -132,6 +136,10 @@ pub struct Body {
     pub velocity_mm_s: [i64; 3],
     /// Mass; 0 means immovable.
     pub mass: u32,
+    /// Collision category bits.
+    pub layer: u16,
+    /// Collision mask bits: which layers this body reacts to.
+    pub mask: u16,
 }
 
 impl Body {
@@ -344,14 +352,24 @@ fn rebuild_static_grid(zone: &mut Zone) {
 /// box travelled from `old` to `new`, did it reach that body?" Bodies inside
 /// either end box are excluded — those are overlaps, and the checker already has
 /// a kind for them; reporting them here too would double-count one defect.
-fn collect_sweeps(
+struct SweepEdit {
     zone: u64,
     geometry: u64,
     old: Aabb,
     new: Aabb,
-    bodies: &[Body],
-    out: &mut Vec<StaticSweep>,
-) {
+    layer: u16,
+    mask: u16,
+}
+
+fn collect_sweeps(edit: SweepEdit, bodies: &[Body], except: &[u64], out: &mut Vec<StaticSweep>) {
+    let SweepEdit {
+        zone,
+        geometry,
+        old,
+        new,
+        layer,
+        mask,
+    } = edit;
     let from = old.center();
     let to = new.center();
     let delta = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
@@ -359,6 +377,9 @@ fn collect_sweeps(
         return;
     }
     for body in bodies {
+        if except.contains(&body.id) || !interacts(layer, mask, body.layer, body.mask) {
+            continue;
+        }
         let target = body.aabb();
         if target.overlaps(&old) || target.overlaps(&new) {
             continue;
@@ -379,6 +400,26 @@ fn collect_sweeps(
             travelled_mm: travelled as i64,
         });
     }
+}
+
+/// How close a body's bottom has to be to a platform's top face to ride it.
+pub const RIDE_SKIN_MM: i64 = 2;
+
+/// A static box that moves every tick and carries the bodies standing on it.
+///
+/// This is the first thing in the world that moves without being pushed: its
+/// velocity is level animation, not physics. A rider is translated by the same
+/// delta the platform moves (no friction, no torque, no standing still while the
+/// floor slides out), and a body the platform sweeps through is recorded as a
+/// [`StaticSweep`] exactly like a hand-moved door.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Platform {
+    /// Zone it belongs to.
+    pub zone: u64,
+    /// Static box id, usable with [`World::remove_static`].
+    pub id: u64,
+    /// Velocity, millimetres per second.
+    pub velocity_mm_s: [i64; 3],
 }
 
 impl World {
@@ -402,6 +443,8 @@ impl World {
             contact_events: Vec::new(),
             pending_sweeps: Vec::new(),
             static_sweeps: Vec::new(),
+            bounds: HashMap::new(),
+            platforms: HashMap::new(),
         }
     }
 
@@ -413,6 +456,76 @@ impl World {
         self.sim
             .space(zone)
             .map(|space| ZoneSolve::of(space.last()))
+    }
+
+    /// Set (or clear) the volume `zone`'s bodies must stay inside.
+    ///
+    /// Bounds are a level rule, not geometry: the solver never pushes against
+    /// them, so a body outside them keeps going. The checker reports it as
+    /// `out-of-bounds`; a game that wants a floor under the void adds real
+    /// geometry or teleports the body back itself.
+    pub fn set_bounds(&mut self, zone: u64, bounds: Option<Aabb>) {
+        match bounds {
+            Some(aabb) => {
+                self.bounds.insert(zone, aabb);
+            }
+            None => {
+                self.bounds.remove(&zone);
+            }
+        }
+    }
+
+    /// The volume `zone`'s bodies must stay inside, if one was set.
+    pub fn bounds(&self, zone: u64) -> Option<Aabb> {
+        self.bounds.get(&zone).copied()
+    }
+
+    /// Every zone's bounds, in zone id order.
+    pub fn bounds_all(&self) -> Vec<(u64, Aabb)> {
+        let mut all: Vec<(u64, Aabb)> = self.bounds.iter().map(|(k, v)| (*k, *v)).collect();
+        all.sort_unstable_by_key(|(zone, _)| *zone);
+        all
+    }
+
+    /// Add a moving platform: a static box with a velocity and riders.
+    ///
+    /// `velocity_mm_s` is applied every tick; `[0; 3]` is an ordinary static box
+    /// that happens to be listed as a platform. Riders are found by standing on
+    /// the top face at the start of the tick, so a platform that moves out from
+    /// under a body leaves it where it is.
+    pub fn add_platform(
+        &mut self,
+        zone: u64,
+        aabb: Aabb,
+        velocity_mm_s: [i64; 3],
+        layer: u16,
+        mask: u16,
+    ) -> u64 {
+        let id = self.add_static_filtered(zone, aabb, layer, mask);
+        self.platforms.insert(
+            id,
+            Platform {
+                zone,
+                id,
+                velocity_mm_s,
+            },
+        );
+        id
+    }
+
+    /// Change a platform's velocity. `false` for an id that is not one.
+    pub fn set_platform_velocity(&mut self, id: u64, velocity_mm_s: [i64; 3]) -> bool {
+        if let Some(platform) = self.platforms.get_mut(&id) {
+            platform.velocity_mm_s = velocity_mm_s;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The platform with `id`, if that static box is one.
+    pub fn platform(&self, id: u64) -> Option<Platform> {
+        self.platforms.get(&id).copied()
     }
 
     /// The solver, for settings (`swept`, `push_passes`, …) that are not per zone.
@@ -453,6 +566,19 @@ impl World {
     /// static grid, so neither waits for a tick. Empty for an unknown zone.
     /// Results are indices into the body table / static list, not copies.
     pub fn overlaps(&self, zone: u64, query: Aabb) -> ZoneOverlap {
+        self.overlaps_inner(zone, query, None)
+    }
+
+    /// [`World::overlaps`] for a query on `layer` that reacts to `mask`.
+    ///
+    /// The filter is the query's, not the boxes': a camera on its own layer can
+    /// ask what it would collide with and get the same answer the solver would
+    /// give a body that size.
+    pub fn overlaps_filtered(&self, zone: u64, query: Aabb, layer: u16, mask: u16) -> ZoneOverlap {
+        self.overlaps_inner(zone, query, Some((layer, mask)))
+    }
+
+    fn overlaps_inner(&self, zone: u64, query: Aabb, filter: Option<(u16, u16)>) -> ZoneOverlap {
         let Some(zone_ref) = self.zone(zone) else {
             return ZoneOverlap {
                 zone,
@@ -463,13 +589,23 @@ impl World {
             .grid
             .query(query)
             .into_iter()
-            .filter_map(|index| zone_ref.bodies.get(index as usize).map(|body| body.id))
+            .filter_map(|index| zone_ref.bodies.get(index as usize))
+            .filter(|body| match filter {
+                Some((layer, mask)) => interacts(body.layer, body.mask, layer, mask),
+                None => true,
+            })
+            .map(|body| body.id)
             .collect();
         let statics = zone_ref
             .static_grid
             .query(query)
             .into_iter()
-            .filter_map(|index| zone_ref.statics.get(index as usize).map(StaticBox::id))
+            .filter_map(|index| zone_ref.statics.get(index as usize))
+            .filter(|wall| match filter {
+                Some((layer, mask)) => wall.interacts_with(layer, mask),
+                None => true,
+            })
+            .map(StaticBox::id)
             .collect();
         ZoneOverlap {
             zone,
@@ -499,6 +635,65 @@ impl World {
                     .get(index as usize)
                     .map(|wall| (wall.id(), t))
             });
+        Self::nearest_ray_hit(zone, body, wall)
+    }
+
+    /// [`World::raycast`] for a ray on `layer` that reacts to `mask`.
+    ///
+    /// Walks the zone's boxes instead of the grid: the grid can only answer
+    /// "nearest of everything", so skipping a filtered hit would need a second
+    /// cast from just past it, and a ray grazing a face makes that cast start
+    /// inside the next box. Linear is slower but exact; a game that casts on its
+    /// own layer does it a few times a frame, not per pixel.
+    pub fn raycast_filtered(
+        &self,
+        zone: u64,
+        ray: &Ray,
+        max_t: f32,
+        layer: u16,
+        mask: u16,
+    ) -> Option<RayHit> {
+        let zone_ref = self.zone(zone)?;
+        let mut best: Option<(HitTarget, f32)> = None;
+        let mut consider = |target: HitTarget, t: f32| {
+            if t > max_t {
+                return;
+            }
+            // A body wins a tie: standing exactly on a wall is still the thing
+            // the ray reached first, same rule as the unfiltered cast.
+            let replace = match best {
+                None => true,
+                Some((HitTarget::Static(_), best_t)) => t <= best_t,
+                Some((HitTarget::Body(_), best_t)) => t < best_t,
+            };
+            if replace {
+                best = Some((target, t));
+            }
+        };
+        for wall in &zone_ref.statics {
+            if !wall.interacts_with(layer, mask) {
+                continue;
+            }
+            if let Some(t) = ray.hit(&wall.aabb()) {
+                consider(HitTarget::Static(wall.id()), t);
+            }
+        }
+        for body in &zone_ref.bodies {
+            if !interacts(body.layer, body.mask, layer, mask) {
+                continue;
+            }
+            if let Some(t) = ray.hit(&body.aabb()) {
+                consider(HitTarget::Body(body.id), t);
+            }
+        }
+        best.map(|(target, t)| RayHit { zone, target, t })
+    }
+
+    fn nearest_ray_hit(
+        zone: u64,
+        body: Option<(u64, f32)>,
+        wall: Option<(u64, f32)>,
+    ) -> Option<RayHit> {
         match (body, wall) {
             (Some((_, t)), Some((index, wall_t))) if wall_t < t => Some(RayHit {
                 zone,
@@ -589,17 +784,25 @@ impl World {
     /// The id is world-wide, not per zone. Removing another static never renames
     /// this one, so a door or a destructible wall can be held by id.
     pub fn add_static(&mut self, zone: u64, aabb: Aabb) -> u64 {
+        self.add_static_filtered(zone, aabb, LAYER_DEFAULT, u16::MAX)
+    }
+
+    /// Add level geometry on an explicit layer and mask.
+    pub fn add_static_filtered(&mut self, zone: u64, aabb: Aabb, layer: u16, mask: u16) -> u64 {
         let id = self.next_static;
         self.next_static += 1;
         {
             let zone_ref = self.zone_mut(zone);
-            zone_ref.statics.push(StaticBox::new(id, aabb));
+            zone_ref
+                .statics
+                .push(StaticBox::new_filtered(id, aabb, layer, mask));
             zone_ref.static_grid.insert(aabb);
         }
         // The zone's list is for gameplay queries; the solver keeps its own copy
         // in the static grid. Forgetting this line is exactly the bug the wall
         // test caught: the body sailed through at 3.4 m.
         self.sim.space_mut(zone).add_static_id(id, aabb);
+        self.sim.space_mut(zone).set_static_filter(id, layer, mask);
         id
     }
 
@@ -626,6 +829,7 @@ impl World {
             return false;
         }
         self.sim.space_mut(zone).remove_static(id);
+        self.platforms.remove(&id);
         true
     }
 
@@ -644,10 +848,24 @@ impl World {
             let Some(index) = zone_ref.statics.iter().position(|wall| wall.id() == id) else {
                 return false;
             };
-            let old = zone_ref.statics[index].aabb();
-            zone_ref.statics[index] = StaticBox::new(id, aabb);
+            let previous = zone_ref.statics[index];
+            let old = previous.aabb();
+            zone_ref.statics[index] =
+                StaticBox::new_filtered(id, aabb, previous.layer(), previous.mask());
             rebuild_static_grid(zone_ref);
-            collect_sweeps(zone, id, old, aabb, &zone_ref.bodies, &mut sweeps);
+            collect_sweeps(
+                SweepEdit {
+                    zone,
+                    geometry: id,
+                    old,
+                    new: aabb,
+                    layer: previous.layer(),
+                    mask: previous.mask(),
+                },
+                &zone_ref.bodies,
+                &[],
+                &mut sweeps,
+            );
             true
         };
         if !moved {
@@ -718,8 +936,25 @@ impl World {
         &self.trigger_events
     }
 
-    /// Spawn a body in `zone` and get its id.
+    /// Spawn a body in `zone` and get its id. Reacts to every layer.
     pub fn spawn(&mut self, zone: u64, body: Aabb, velocity_mm_s: [i64; 3], mass: u32) -> u64 {
+        self.spawn_filtered(zone, body, velocity_mm_s, mass, LAYER_DEFAULT, u16::MAX)
+    }
+
+    /// Spawn a body on an explicit layer and mask.
+    ///
+    /// A pair reacts only when each side's mask contains the other's layer, so a
+    /// bullet that should pass a wall still has to be on a layer the wall has in
+    /// its mask — otherwise the wall's answer alone decides.
+    pub fn spawn_filtered(
+        &mut self,
+        zone: u64,
+        body: Aabb,
+        velocity_mm_s: [i64; 3],
+        mass: u32,
+        layer: u16,
+        mask: u16,
+    ) -> u64 {
         // Ids are world-wide, not per zone: two zones both holding "body 1" would
         // collide the moment a frame draws both.
         let id = self.next_body;
@@ -735,6 +970,8 @@ impl World {
                 prev_center_mm: center,
                 velocity_mm_s,
                 mass,
+                layer,
+                mask,
             });
             zone.grid.insert(body);
             id
@@ -742,6 +979,7 @@ impl World {
         self.sim
             .space_mut(zone)
             .add_body_mass(id, body, velocity_mm_s, mass);
+        self.sim.space_mut(zone).set_body_filter(id, layer, mask);
         id
     }
 
@@ -774,6 +1012,44 @@ impl World {
         }
     }
 
+    /// Change which layers a body is and reacts to; next tick onwards.
+    pub fn set_body_filter(&mut self, zone: u64, id: u64, layer: u16, mask: u16) -> bool {
+        let found = {
+            let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == zone) else {
+                return false;
+            };
+            let Some(body) = zone_ref.bodies.iter_mut().find(|body| body.id == id) else {
+                return false;
+            };
+            body.layer = layer;
+            body.mask = mask;
+            true
+        };
+        if found {
+            self.sim.space_mut(zone).set_body_filter(id, layer, mask);
+        }
+        found
+    }
+
+    /// Change which layers a static box is and reacts to; next tick onwards.
+    pub fn set_static_filter(&mut self, zone: u64, id: u64, layer: u16, mask: u16) -> bool {
+        let found = {
+            let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == zone) else {
+                return false;
+            };
+            let Some(index) = zone_ref.statics.iter().position(|wall| wall.id() == id) else {
+                return false;
+            };
+            zone_ref.statics[index] =
+                StaticBox::new_filtered(id, zone_ref.statics[index].aabb(), layer, mask);
+            true
+        };
+        if found {
+            self.sim.space_mut(zone).set_static_filter(id, layer, mask);
+        }
+        found
+    }
+
     /// Set a body's velocity by id.
     pub fn set_velocity(&mut self, zone: u64, id: u64, velocity_mm_s: [i64; 3]) -> bool {
         let found = {
@@ -793,6 +1069,10 @@ impl World {
 
     /// Advance every zone by `dt_ns`, then rebuild its grid.
     pub fn tick(&mut self, dt_ns: u64) -> WorldStats {
+        // Platforms move first: a rider has to be carried before the solver
+        // integrates it, or every lift starts with the body one delta inside the
+        // floor and the step spends itself depenetrating.
+        self.advance_platforms(dt_ns);
         // The edits made since the previous tick become this tick's record, the
         // same one-tick shape contacts use: a tick that saw no edits reports none.
         self.static_sweeps = std::mem::take(&mut self.pending_sweeps);
@@ -839,6 +1119,100 @@ impl World {
         };
         self.last_stats = Some(stats);
         stats
+    }
+
+    /// Move every platform by `velocity * dt` and carry its riders.
+    ///
+    /// Riders are found on the *old* box: a body whose bottom sits on the top face
+    /// and whose footprint overlaps it. They move by the platform's delta, not by
+    /// its velocity — the carry is positional, and the solver still integrates
+    /// each body's own velocity on top. A body the platform sweeps through
+    /// without standing on it is not carried; it becomes a [`StaticSweep`].
+    fn advance_platforms(&mut self, dt_ns: u64) {
+        if self.platforms.is_empty() || dt_ns == 0 {
+            return;
+        }
+        let mut ids: Vec<u64> = self.platforms.keys().copied().collect();
+        ids.sort_unstable();
+        let mut sweeps = Vec::new();
+        let mut moved: Vec<(u64, u64, Aabb)> = Vec::new();
+        let mut carried: Vec<(u64, Vec<(u64, Aabb)>)> = Vec::new();
+        for id in ids {
+            let Some(platform) = self.platforms.get(&id).copied() else {
+                continue;
+            };
+            let delta = platform
+                .velocity_mm_s
+                .map(|v| (v as i128 * dt_ns as i128 / 1_000_000_000) as i64);
+            if delta == [0, 0, 0] {
+                continue;
+            }
+            let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == platform.zone) else {
+                continue;
+            };
+            let Some(index) = zone_ref.statics.iter().position(|wall| wall.id() == id) else {
+                continue;
+            };
+            let previous = zone_ref.statics[index];
+            let old = previous.aabb();
+            let mut new = old;
+            for axis in 0..3 {
+                new.min[axis] += delta[axis];
+                new.max[axis] += delta[axis];
+            }
+            let mut riders: Vec<(u64, Aabb)> = Vec::new();
+            for body in &zone_ref.bodies {
+                if !interacts(previous.layer(), previous.mask(), body.layer, body.mask) {
+                    continue;
+                }
+                let box_now = body.aabb();
+                let standing = (box_now.min[1] - old.max[1]).abs() <= RIDE_SKIN_MM
+                    && box_now.max[0] > old.min[0]
+                    && box_now.min[0] < old.max[0]
+                    && box_now.max[2] > old.min[2]
+                    && box_now.min[2] < old.max[2];
+                if standing {
+                    let mut carried = box_now;
+                    for axis in 0..3 {
+                        carried.min[axis] += delta[axis];
+                        carried.max[axis] += delta[axis];
+                    }
+                    riders.push((body.id, carried));
+                }
+            }
+            let rider_ids: Vec<u64> = riders.iter().map(|(id, _)| *id).collect();
+            zone_ref.statics[index] =
+                StaticBox::new_filtered(id, new, previous.layer(), previous.mask());
+            rebuild_static_grid(zone_ref);
+            collect_sweeps(
+                SweepEdit {
+                    zone: platform.zone,
+                    geometry: id,
+                    old,
+                    new,
+                    layer: previous.layer(),
+                    mask: previous.mask(),
+                },
+                &zone_ref.bodies,
+                &rider_ids,
+                &mut sweeps,
+            );
+            carried.push((platform.zone, riders));
+            moved.push((platform.zone, id, new));
+        }
+        for (zone, id, aabb) in moved {
+            self.sim.space_mut(zone).set_static_aabb(id, aabb);
+        }
+        // Positions live in the solver; the world's own copies catch up at the
+        // end of `tick`. Moving them here as well would make the solver overwrite
+        // the carry in the same tick.
+        for (zone, riders) in carried {
+            let space = self.sim.space_mut(zone);
+            for (id, aabb) in riders {
+                space.place_body(id, aabb);
+            }
+        }
+        self.pending_sweeps.extend(sweeps);
     }
 
     /// Diff every trigger against the tick that just ran.

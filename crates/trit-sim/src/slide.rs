@@ -19,6 +19,8 @@
 
 use trit_spatial::{Aabb, Grid, Ray};
 
+use crate::sim::StaticBox;
+
 /// Gap left between a mover and the surface it stopped at, in millimetres.
 ///
 /// Without it, the next frame starts exactly flush, `sweep_toi` reports `t = 0`,
@@ -61,7 +63,45 @@ const DEPENETRATE_PASSES: u8 = 4;
 /// it never ends up inside anything, it just does not get to finish the move.
 pub fn move_and_slide(grid: &Grid, start: Aabb, delta: [i64; 3], max_slides: u8) -> MoveResult {
     let mut ids = Vec::new();
-    slide_with(&mut ids, grid, start, delta, max_slides)
+    slide_with(&mut ids, grid, start, delta, max_slides, None)
+}
+
+/// Which of a grid's boxes a mover has to care about.
+///
+/// The grid only stores boxes; the layers live on the [`StaticBox`] list it was
+/// built from, in the same insertion order. `None` (the default everywhere) means
+/// "every box", so a caller with no layers keeps the old behaviour bit for bit.
+///
+/// A pair interacts when each side's mask has the other side's layer:
+/// `(a.layer & b.mask) != 0 && (b.layer & a.mask) != 0`. Both halves are needed —
+/// a bullet that ignores walls is not a wall that ignores bullets.
+#[derive(Clone, Copy, Debug)]
+pub struct LayerFilter<'a> {
+    statics: &'a [StaticBox],
+    layer: u16,
+    mask: u16,
+}
+
+impl<'a> LayerFilter<'a> {
+    /// A filter for a mover on `layer` that reacts to `mask`.
+    pub fn new(statics: &'a [StaticBox], layer: u16, mask: u16) -> Self {
+        Self {
+            statics,
+            layer,
+            mask,
+        }
+    }
+
+    /// Whether the box at `index` is in the filter.
+    ///
+    /// An index the list does not have is let through: the grid and the list are
+    /// built together, so a missing entry means a caller passed a bare grid, and
+    /// silently dropping every obstacle would be worse than a wrong pair.
+    fn allows(&self, index: u32) -> bool {
+        self.statics
+            .get(index as usize)
+            .is_none_or(|wall| wall.interacts_with(self.layer, self.mask))
+    }
 }
 
 /// One scratch buffer, many bodies: the per-frame path.
@@ -91,7 +131,23 @@ impl Slider {
         delta: [i64; 3],
         max_slides: u8,
     ) -> MoveResult {
-        slide_with(&mut self.ids, grid, start, delta, max_slides)
+        slide_with(&mut self.ids, grid, start, delta, max_slides, None)
+    }
+
+    /// [`Slider::slide`] against only the boxes the mover interacts with.
+    ///
+    /// The filter carries the statics list, so this is the entry a caller with
+    /// collision layers wants: a bullet can pass a wall it has no business
+    /// stopping at, while the wall still stops everything that does.
+    pub fn slide_filtered(
+        &mut self,
+        grid: &Grid,
+        start: Aabb,
+        delta: [i64; 3],
+        max_slides: u8,
+        filter: LayerFilter<'_>,
+    ) -> MoveResult {
+        slide_with(&mut self.ids, grid, start, delta, max_slides, Some(&filter))
     }
 }
 
@@ -101,6 +157,7 @@ fn slide_with(
     start: Aabb,
     delta: [i64; 3],
     max_slides: u8,
+    filter: Option<&LayerFilter>,
 ) -> MoveResult {
     let mut pos = start;
     let mut remaining = delta;
@@ -113,6 +170,9 @@ fn slide_with(
         let mut best: Option<(f32, usize)> = None;
         grid.query_into(swept, ids);
         for &id in ids.iter() {
+            if filter.is_some_and(|filter| !filter.allows(id)) {
+                continue;
+            }
             let Some(obstacle) = grid.get(id) else {
                 continue;
             };
@@ -140,6 +200,9 @@ fn slide_with(
             let mut blocked: Option<(i64, usize)> = None;
             grid.query_into(destination, ids);
             for &id in ids.iter() {
+                if filter.is_some_and(|filter| !filter.allows(id)) {
+                    continue;
+                }
                 let Some(obstacle) = grid.get(id) else {
                     continue;
                 };
@@ -154,7 +217,7 @@ fn slide_with(
                     hit = true;
                     remaining[axis] = 0;
                     slides += 1;
-                    pushed_mm += depenetrate(ids, grid, &mut pos);
+                    pushed_mm += depenetrate(ids, grid, &mut pos, filter);
                 }
                 None => {
                     pos = destination;
@@ -181,15 +244,15 @@ fn slide_with(
         ];
         // Park one skin short of every face that just became flush, not only the
         // one the sweep named: a diagonal into a corner touches two at once.
-        park_flush(ids, grid, &mut pos, &mut remaining);
+        park_flush(ids, grid, &mut pos, &mut remaining, filter);
         remaining[axis] = 0;
         slides += 1;
-        pushed_mm += depenetrate(ids, grid, &mut pos);
+        pushed_mm += depenetrate(ids, grid, &mut pos, filter);
     }
 
     // Anything left after the last slide still cannot be walked into: if the mover
     // is overlapping, push it out; never advance it through.
-    pushed_mm += depenetrate(ids, grid, &mut pos);
+    pushed_mm += depenetrate(ids, grid, &mut pos, filter);
 
     MoveResult {
         from: start,
@@ -207,11 +270,20 @@ fn slide_with(
 
 /// Retract one skin from every face the mover is flush against while still
 /// pushing into it, and drop that axis from `remaining`.
-fn park_flush(ids: &mut Vec<u32>, grid: &Grid, pos: &mut Aabb, remaining: &mut [i64; 3]) {
+fn park_flush(
+    ids: &mut Vec<u32>,
+    grid: &Grid,
+    pos: &mut Aabb,
+    remaining: &mut [i64; 3],
+    filter: Option<&LayerFilter>,
+) {
     for _ in 0..DEPENETRATE_PASSES {
         let mut nudged = false;
         grid.query_into(pos.expanded(SKIN_MM), ids);
         for &id in ids.iter() {
+            if filter.is_some_and(|filter| !filter.allows(id)) {
+                continue;
+            }
             let Some(obstacle) = grid.get(id) else {
                 continue;
             };
@@ -285,12 +357,20 @@ fn axis_offset(axis: usize, amount: i64) -> [i64; 3] {
 }
 
 /// Push `pos` out of anything it overlaps, cheapest axis first.
-fn depenetrate(ids: &mut Vec<u32>, grid: &Grid, pos: &mut Aabb) -> i64 {
+fn depenetrate(
+    ids: &mut Vec<u32>,
+    grid: &Grid,
+    pos: &mut Aabb,
+    filter: Option<&LayerFilter>,
+) -> i64 {
     let mut pushed = 0i64;
     for _ in 0..DEPENETRATE_PASSES {
         let mut moved = false;
         grid.query_into(*pos, ids);
         for &id in ids.iter() {
+            if filter.is_some_and(|filter| !filter.allows(id)) {
+                continue;
+            }
             let Some(obstacle) = grid.get(id) else {
                 continue;
             };

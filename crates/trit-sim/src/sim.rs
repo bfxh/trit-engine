@@ -20,7 +20,7 @@
 
 use trit_spatial::{sweep_toi_axis, Aabb, Grid};
 
-use crate::{MoveResult, Slider, SKIN_MM};
+use crate::{LayerFilter, MoveResult, Slider, SKIN_MM};
 
 /// One body that moves: its box, its velocity, and what the last step did.
 #[derive(Clone, Debug)]
@@ -30,6 +30,10 @@ pub struct Mover {
     prev: Aabb,
     velocity_mm_s: [i64; 3],
     mass: u32,
+    /// Collision category bits (which layers this body *is*).
+    layer: u16,
+    /// Collision mask bits (which layers this body *reacts to*).
+    mask: u16,
     asked: [i64; 3],
     /// What the body sweep allowed, before statics had their say.
     plan: [i64; 3],
@@ -60,6 +64,21 @@ impl Mover {
     /// Mass used when this body trades momentum with another (0 = immovable).
     pub fn mass(&self) -> u32 {
         self.mass
+    }
+
+    /// Collision category bits.
+    pub fn layer(&self) -> u16 {
+        self.layer
+    }
+
+    /// Collision mask bits.
+    pub fn mask(&self) -> u16 {
+        self.mask
+    }
+
+    /// Whether this body reacts to `other`'s layer, and it to this body's.
+    pub fn interacts_with(&self, other: &Mover) -> bool {
+        interacts(self.layer, self.mask, other.layer, other.mask)
     }
 
     /// What the last step did to this mover.
@@ -142,12 +161,57 @@ pub struct Contact {
 pub struct StaticBox {
     id: u64,
     aabb: Aabb,
+    layer: u16,
+    mask: u16,
+}
+
+/// The default layer: everything with no filter reacts to it.
+pub const LAYER_DEFAULT: u16 = 1;
+
+/// Whether two layer/mask pairs react to each other.
+///
+/// Both directions must agree, which is the rule every engine with this feature
+/// uses: a bullet that ignores walls is not a wall that ignores bullets, and
+/// letting one side opt out alone makes the pair's outcome depend on which body
+/// the solver happened to visit first.
+pub fn interacts(a_layer: u16, a_mask: u16, b_layer: u16, b_mask: u16) -> bool {
+    (a_layer & b_mask) != 0 && (b_layer & a_mask) != 0
 }
 
 impl StaticBox {
-    /// A box with the caller's id.
+    /// A box with the caller's id, reacting to everything.
     pub fn new(id: u64, aabb: Aabb) -> Self {
-        Self { id, aabb }
+        Self {
+            id,
+            aabb,
+            layer: LAYER_DEFAULT,
+            mask: u16::MAX,
+        }
+    }
+
+    /// A box with an explicit layer and mask.
+    pub fn new_filtered(id: u64, aabb: Aabb, layer: u16, mask: u16) -> Self {
+        Self {
+            id,
+            aabb,
+            layer,
+            mask,
+        }
+    }
+
+    /// Collision category bits.
+    pub fn layer(&self) -> u16 {
+        self.layer
+    }
+
+    /// Collision mask bits.
+    pub fn mask(&self) -> u16 {
+        self.mask
+    }
+
+    /// Whether this box reacts to `layer` / `mask`.
+    pub fn interacts_with(&self, layer: u16, mask: u16) -> bool {
+        interacts(self.layer, self.mask, layer, mask)
     }
 
     /// Stable id, assigned by the space or by the caller.
@@ -335,6 +399,8 @@ impl SpaceSim {
             prev: body,
             velocity_mm_s,
             mass,
+            layer: LAYER_DEFAULT,
+            mask: u16::MAX,
             asked: [0; 3],
             plan: [0; 3],
             last: empty,
@@ -352,6 +418,20 @@ impl SpaceSim {
         }
     }
 
+    /// Put a mover's box somewhere else without touching its velocity.
+    ///
+    /// This is a carry, not a move: the previous box is left alone so the next
+    /// step's sweep starts from where the body actually was, and the caller that
+    /// carried it (a platform) is responsible for not putting it inside a wall.
+    pub fn place_body(&mut self, id: u64, body: Aabb) -> bool {
+        if let Some(mover) = self.movers.iter_mut().find(|mover| mover.id == id) {
+            mover.body = body;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Change a mover's mass.
     pub fn set_mass(&mut self, id: u64, mass: u32) -> bool {
         if let Some(mover) = self.movers.iter_mut().find(|mover| mover.id == id) {
@@ -360,6 +440,35 @@ impl SpaceSim {
         } else {
             false
         }
+    }
+
+    /// Change which layers a mover is and reacts to.
+    ///
+    /// Takes effect on the next step; a contact already made this step stands.
+    pub fn set_body_filter(&mut self, id: u64, layer: u16, mask: u16) -> bool {
+        if let Some(mover) = self.movers.iter_mut().find(|mover| mover.id == id) {
+            mover.layer = layer;
+            mover.mask = mask;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Change which layers a static box is and reacts to.
+    ///
+    /// Takes effect on the next step; queries see the old filter until the grid
+    /// is rebuilt, which is what the world's own static grid handles.
+    pub fn set_static_filter(&mut self, id: u64, layer: u16, mask: u16) -> bool {
+        let mut found = false;
+        for wall in &mut self.statics {
+            if wall.id == id {
+                wall.layer = layer;
+                wall.mask = mask;
+                found = true;
+            }
+        }
+        found
     }
 
     /// Drop a mover by id.
@@ -408,10 +517,17 @@ impl SpaceSim {
             grid,
             movers,
             slider,
+            statics,
             ..
         } = self;
         for mover in movers.iter_mut() {
-            mover.last = slider.slide(grid, mover.prev, mover.plan, max_slides);
+            mover.last = slider.slide_filtered(
+                grid,
+                mover.prev,
+                mover.plan,
+                max_slides,
+                LayerFilter::new(statics, mover.layer, mover.mask),
+            );
             mover.body = mover.last.to;
             // A static eats the velocity it blocked, not just the millimetres.
             // Without this a body pressed against a wall keeps reporting speed it
@@ -464,6 +580,9 @@ impl SpaceSim {
         for (ia, ib) in self.mover_grid.pairs() {
             let a = &self.movers[ia as usize];
             let b = &self.movers[ib as usize];
+            if !a.interacts_with(b) {
+                continue;
+            }
             let Some((depth, axis)) = a.body.contact(&b.body, eps) else {
                 continue;
             };
@@ -494,6 +613,9 @@ impl SpaceSim {
                 let Some(wall) = statics.get(index as usize) else {
                     continue;
                 };
+                if !wall.interacts_with(mover.layer, mover.mask) {
+                    continue;
+                }
                 let Some((depth, axis)) = mover.body.contact(&wall.aabb(), eps) else {
                     continue;
                 };
@@ -563,6 +685,9 @@ impl SpaceSim {
             for (ia, ib) in pairs {
                 let (ia, ib) = (ia as usize, ib as usize);
                 let (a, b) = (&self.movers[ia], &self.movers[ib]);
+                if !a.interacts_with(b) {
+                    continue;
+                }
                 let rel = [
                     a.plan[0] - b.plan[0],
                     a.plan[1] - b.plan[1],
@@ -697,6 +822,9 @@ impl SpaceSim {
             let mut any = false;
             for (ia, ib) in pairs {
                 let (ia, ib) = (ia as usize, ib as usize);
+                if !self.movers[ia].interacts_with(&self.movers[ib]) {
+                    continue;
+                }
                 let (a, b) = (self.movers[ia].body, self.movers[ib].body);
                 let Some((depth, axis, sign)) = b.separation(&a) else {
                     continue;
@@ -729,6 +857,7 @@ impl SpaceSim {
             grid,
             movers,
             slider,
+            statics,
             ..
         } = self;
         let mut count = 0;
@@ -739,7 +868,13 @@ impl SpaceSim {
             count += 1;
             // A push can put a mover inside a wall; zero-delta slide is the
             // depenetration pass, and it must not pretend the mover moved.
-            let clamp = slider.slide(grid, mover.body, [0; 3], max_slides);
+            let clamp = slider.slide_filtered(
+                grid,
+                mover.body,
+                [0; 3],
+                max_slides,
+                LayerFilter::new(statics, mover.layer, mover.mask),
+            );
             mover.body = clamp.to;
             mover.last.to = clamp.to;
             mover.last.pushed_mm += clamp.pushed_mm;
@@ -1031,6 +1166,100 @@ fn scale(velocity_mm_s: [i64; 3], dt_ns: u64) -> [i64; 3] {
         axis(velocity_mm_s[1]),
         axis(velocity_mm_s[2]),
     ]
+}
+
+#[cfg(test)]
+mod layers {
+    use trit_spatial::Aabb;
+
+    use crate::{Sim, LAYER_DEFAULT};
+
+    const WALL: u16 = 2;
+    const BULLET: u16 = 4;
+
+    fn cube(center: [i64; 3], half: i64) -> Aabb {
+        Aabb::new(
+            [center[0] - half, center[1] - half, center[2] - half],
+            [center[0] + half, center[1] + half, center[2] + half],
+        )
+    }
+
+    /// One tick of 100 ms at 60 m/s: 6 m, several times the wall.
+    fn fly(sim: &mut Sim) {
+        sim.step(100_000_000);
+    }
+
+    fn arena() -> Sim {
+        let mut sim = Sim::new(2_000);
+        sim.space_mut(7)
+            .add_static_id(9, cube([3_000, 500, 0], 250));
+        assert!(sim.space_mut(7).set_static_filter(9, WALL, u16::MAX));
+        sim.space_mut(7)
+            .add_body(1, cube([0, 500, 0], 300), [60_000, 0, 0]);
+        sim
+    }
+
+    #[test]
+    fn a_bullet_passes_a_wall_it_ignores() {
+        let mut sim = arena();
+        assert!(sim.space_mut(7).set_body_filter(1, BULLET, LAYER_DEFAULT));
+        fly(&mut sim);
+        let body = sim.space(7).unwrap().mover(1).unwrap().body();
+        assert!(body.min[0] > 3_000, "bullet stopped at {:?}", body);
+    }
+
+    #[test]
+    fn a_body_on_a_layer_the_wall_reacts_to_is_stopped() {
+        let mut sim = arena();
+        fly(&mut sim);
+        let body = sim.space(7).unwrap().mover(1).unwrap().body();
+        assert!(body.max[0] <= 2_750, "body reached {:?}", body);
+    }
+
+    #[test]
+    fn one_side_ignoring_is_not_enough() {
+        // The bullet reacts to the wall, the wall does not react to the bullet:
+        // the pair still does not interact. Otherwise the outcome would depend
+        // on which body the solver visited first.
+        let mut sim = Sim::new(2_000);
+        sim.space_mut(7)
+            .add_static_id(9, cube([3_000, 500, 0], 250));
+        assert!(sim.space_mut(7).set_static_filter(9, WALL, 1));
+        sim.space_mut(7)
+            .add_body(1, cube([0, 500, 0], 300), [60_000, 0, 0]);
+        assert!(sim.space_mut(7).set_body_filter(1, BULLET, u16::MAX));
+        fly(&mut sim);
+        let body = sim.space(7).unwrap().mover(1).unwrap().body();
+        assert!(body.min[0] > 3_000, "bullet stopped at {:?}", body);
+    }
+
+    #[test]
+    fn ignored_pairs_do_not_touch() {
+        let mut sim = Sim::new(2_000).with_contacts(true);
+        sim.space_mut(7)
+            .add_body_mass(1, cube([500, 500, 0], 300), [0; 3], 0);
+        sim.space_mut(7)
+            .add_body_mass(2, cube([700, 500, 0], 300), [0; 3], 0);
+        assert!(sim.space_mut(7).set_body_filter(1, 1, 1));
+        assert!(sim.space_mut(7).set_body_filter(2, 2, 2));
+        sim.step(8_333_333);
+        assert!(sim.space(7).unwrap().contacts().is_empty());
+    }
+
+    #[test]
+    fn ignored_pairs_do_not_push() {
+        let mut sim = Sim::new(2_000);
+        sim.space_mut(7)
+            .add_body_mass(1, cube([500, 500, 0], 300), [0; 3], 1);
+        sim.space_mut(7)
+            .add_body_mass(2, cube([700, 500, 0], 300), [0; 3], 1);
+        assert!(sim.space_mut(7).set_body_filter(1, 1, 1));
+        assert!(sim.space_mut(7).set_body_filter(2, 2, 2));
+        sim.step(8_333_333);
+        let space = sim.space(7).unwrap();
+        assert_eq!(space.mover(1).unwrap().body().center(), [500, 500, 0]);
+        assert_eq!(space.mover(2).unwrap().body().center(), [700, 500, 0]);
+    }
 }
 
 #[cfg(test)]

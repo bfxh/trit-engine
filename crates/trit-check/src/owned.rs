@@ -35,7 +35,9 @@
 
 use trit_world::{World, Zone};
 
-use crate::{check_with, Body, Camera, CheckConfig, Health, Kind, Point, Report, StaticBody};
+use crate::{
+    check_bounded, Body, Bounds, Camera, CheckConfig, Health, Kind, Point, Report, StaticBody,
+};
 
 /// The check bodies behind a world, in zone order.
 ///
@@ -64,9 +66,24 @@ pub fn statics_of(world: &World) -> Vec<StaticBody> {
     statics
 }
 
+/// The volume each zone's bodies must stay inside, in zone order.
+pub fn bounds_of(world: &World) -> Vec<Bounds> {
+    world
+        .bounds_all()
+        .into_iter()
+        .map(|(zone, aabb)| Bounds::new(zone, aabb))
+        .collect()
+}
+
 /// Run the whole check set over an owned world, geometry included.
 pub fn check_world(world: &World, camera: Option<&Camera>, config: &CheckConfig) -> Report {
-    let mut report = check_with(&bodies_of(world), &statics_of(world), camera, config);
+    let mut report = check_bounded(
+        &bodies_of(world),
+        &statics_of(world),
+        &bounds_of(world),
+        camera,
+        config,
+    );
     record_sweeps(world, None, config, &mut report);
     report
 }
@@ -105,6 +122,7 @@ fn record_sweeps(world: &World, only_zone: Option<u64>, config: &CheckConfig, re
 pub struct Checker {
     scratch: Vec<Body>,
     geometry: Vec<StaticBody>,
+    bounds: Vec<Bounds>,
     report: Report,
     health: Health,
     cursor: usize,
@@ -128,11 +146,15 @@ impl Checker {
     ) -> &Report {
         self.scratch.clear();
         self.geometry.clear();
+        self.bounds.clear();
         for zone in world.zones() {
             push_zone(zone, &mut self.scratch);
             push_zone_statics(zone, &mut self.geometry);
+            if let Some(aabb) = world.bounds(zone.id()) {
+                self.bounds.push(Bounds::new(zone.id(), aabb));
+            }
         }
-        self.report = check_with(&self.scratch, &self.geometry, camera, config);
+        self.report = check_bounded(&self.scratch, &self.geometry, &self.bounds, camera, config);
         record_sweeps(world, None, config, &mut self.report);
         self.health.observe(&self.report);
         self.zone_checks += world.zones().len() as u64;
@@ -153,13 +175,19 @@ impl Checker {
     ) -> &Report {
         self.scratch.clear();
         self.geometry.clear();
+        self.bounds.clear();
         if let Some(zone) = world.zones().get(index) {
             push_zone(zone, &mut self.scratch);
             push_zone_statics(zone, &mut self.geometry);
-            self.report = check_with(&self.scratch, &self.geometry, camera, config);
+            if let Some(aabb) = world.bounds(zone.id()) {
+                self.bounds.push(Bounds::new(zone.id(), aabb));
+            }
+            self.report =
+                check_bounded(&self.scratch, &self.geometry, &self.bounds, camera, config);
             record_sweeps(world, Some(zone.id()), config, &mut self.report);
         } else {
-            self.report = check_with(&self.scratch, &self.geometry, camera, config);
+            self.report =
+                check_bounded(&self.scratch, &self.geometry, &self.bounds, camera, config);
         }
         self.health.observe(&self.report);
         self.zone_checks += 1;
@@ -230,7 +258,8 @@ impl Checker {
 fn push_zone(zone: &Zone, out: &mut Vec<Body>) {
     for body in zone.bodies() {
         let center = Point::new(body.center_mm[0], body.center_mm[1], body.center_mm[2]);
-        let mut checked = Body::new(body.id, zone.id(), center, smallest_half(body.half_mm));
+        let mut checked = Body::new(body.id, zone.id(), center, smallest_half(body.half_mm))
+            .with_filter(body.layer, body.mask);
         if body.prev_center_mm != body.center_mm {
             checked = checked.moved_from(Point::new(
                 body.prev_center_mm[0],
@@ -248,7 +277,10 @@ fn smallest_half(half_mm: [i64; 3]) -> i64 {
 
 fn push_zone_statics(zone: &Zone, out: &mut Vec<StaticBody>) {
     for geometry in zone.statics() {
-        out.push(StaticBody::new(geometry.id(), zone.id(), geometry.aabb()));
+        out.push(
+            StaticBody::new(geometry.id(), zone.id(), geometry.aabb())
+                .with_filter(geometry.layer(), geometry.mask()),
+        );
     }
 }
 
@@ -273,6 +305,13 @@ pub enum GateVerdict {
         /// Zone holding the deepest unaccounted overlap.
         zone: Option<u64>,
     },
+    /// A body is outside the zone's bounds. No push can ever account for this:
+    /// bounds are not geometry, so nothing in the solver pushes against them.
+    OutOfBounds {
+        bodies: u64,
+        /// Zone whose bounds were left.
+        zone: Option<u64>,
+    },
 }
 
 impl GateVerdict {
@@ -283,6 +322,7 @@ impl GateVerdict {
             GateVerdict::Resolved => "resolved",
             GateVerdict::Residual { .. } => "residual",
             GateVerdict::Unexplained { .. } => "unexplained",
+            GateVerdict::OutOfBounds { .. } => "out-of-bounds",
         }
     }
 
@@ -318,10 +358,12 @@ pub struct Gate {
     config: CheckConfig,
     scratch: Vec<Body>,
     geometry: Vec<StaticBody>,
+    bounds: Vec<Bounds>,
     ticks: u64,
     resolved: u64,
     residual: u64,
     unexplained: u64,
+    out_of_bounds: u64,
     worst_residual_mm: i64,
     worst_unexplained_mm: i64,
     last_tick: Option<u64>,
@@ -344,10 +386,12 @@ impl Gate {
             config,
             scratch: Vec::new(),
             geometry: Vec::new(),
+            bounds: Vec::new(),
             ticks: 0,
             resolved: 0,
             residual: 0,
             unexplained: 0,
+            out_of_bounds: 0,
             worst_residual_mm: 0,
             worst_unexplained_mm: 0,
             last_tick: None,
@@ -394,12 +438,26 @@ impl Gate {
         for zone in world.zones() {
             self.scratch.clear();
             self.geometry.clear();
+            self.bounds.clear();
             push_zone(zone, &mut self.scratch);
             push_zone_statics(zone, &mut self.geometry);
-            let report = check_with(&self.scratch, &self.geometry, None, &self.config);
+            if let Some(aabb) = world.bounds(zone.id()) {
+                self.bounds.push(Bounds::new(zone.id(), aabb));
+            }
+            let report = check_bounded(
+                &self.scratch,
+                &self.geometry,
+                &self.bounds,
+                None,
+                &self.config,
+            );
             let mut pairs = 0u64;
             let mut depth_mm = 0i64;
+            let mut outside = 0u64;
             for finding in report.findings() {
+                if finding.kind == Kind::OutOfBounds {
+                    outside += 1;
+                }
                 // Geometry counts the same as a body pair here: a body left inside
                 // a wall is overlap the solver should have separated, and the whole
                 // point of the gate is to catch it while the scene looks static.
@@ -411,29 +469,36 @@ impl Gate {
             let pushed = world
                 .zone_solve(zone.id())
                 .is_some_and(|solve| solve.pushed > 0);
-            let verdict = match (pairs > 0, pushed) {
-                (false, false) => GateVerdict::Clean,
-                (false, true) => GateVerdict::Resolved,
-                (true, true) => {
-                    if depth_mm > self.worst_residual_mm {
-                        self.worst_residual_mm = depth_mm;
-                        self.worst_residual_zone = Some(zone.id());
-                    }
-                    GateVerdict::Residual {
-                        pairs,
-                        depth_mm,
-                        zone: Some(zone.id()),
-                    }
+            let verdict = if outside > 0 {
+                GateVerdict::OutOfBounds {
+                    bodies: outside,
+                    zone: Some(zone.id()),
                 }
-                (true, false) => {
-                    if depth_mm > self.worst_unexplained_mm {
-                        self.worst_unexplained_mm = depth_mm;
-                        self.worst_unexplained_zone = Some(zone.id());
+            } else {
+                match (pairs > 0, pushed) {
+                    (false, false) => GateVerdict::Clean,
+                    (false, true) => GateVerdict::Resolved,
+                    (true, true) => {
+                        if depth_mm > self.worst_residual_mm {
+                            self.worst_residual_mm = depth_mm;
+                            self.worst_residual_zone = Some(zone.id());
+                        }
+                        GateVerdict::Residual {
+                            pairs,
+                            depth_mm,
+                            zone: Some(zone.id()),
+                        }
                     }
-                    GateVerdict::Unexplained {
-                        pairs,
-                        depth_mm,
-                        zone: Some(zone.id()),
+                    (true, false) => {
+                        if depth_mm > self.worst_unexplained_mm {
+                            self.worst_unexplained_mm = depth_mm;
+                            self.worst_unexplained_zone = Some(zone.id());
+                        }
+                        GateVerdict::Unexplained {
+                            pairs,
+                            depth_mm,
+                            zone: Some(zone.id()),
+                        }
                     }
                 }
             };
@@ -452,6 +517,7 @@ impl Gate {
             GateVerdict::Resolved => self.resolved += 1,
             GateVerdict::Residual { .. } => self.residual += 1,
             GateVerdict::Unexplained { .. } => self.unexplained += 1,
+            GateVerdict::OutOfBounds { .. } => self.out_of_bounds += 1,
         }
         verdict
     }
@@ -494,6 +560,11 @@ impl Gate {
         self.unexplained
     }
 
+    /// Ticks with a body outside its zone's bounds.
+    pub fn out_of_bounds(&self) -> u64 {
+        self.out_of_bounds
+    }
+
     /// Deepest surviving overlap, millimetres.
     pub fn worst_residual_mm(&self) -> i64 {
         self.worst_residual_mm
@@ -521,7 +592,7 @@ impl Gate {
 
     /// Every tick was seen and none ended in a state the solver cannot account for.
     pub fn is_ok(&self) -> bool {
-        self.residual == 0 && self.unexplained == 0 && self.skipped == 0
+        self.residual == 0 && self.unexplained == 0 && self.out_of_bounds == 0 && self.skipped == 0
     }
 
     /// One line for a log.
@@ -533,13 +604,14 @@ impl Gate {
             )
         } else {
             format!(
-                "{} ticks: {} resolved, {} residual (worst {} mm), {} unexplained (worst {} mm), {} skipped",
+                "{} ticks: {} resolved, {} residual (worst {} mm), {} unexplained (worst {} mm), {} out of bounds, {} skipped",
                 self.ticks,
                 self.resolved,
                 self.residual,
                 self.worst_residual_mm,
                 self.unexplained,
                 self.worst_unexplained_mm,
+                self.out_of_bounds,
                 self.skipped
             ) + &format!(", {} zones dirty", self.dirty_zones())
         }
@@ -554,5 +626,7 @@ fn severity(verdict: &GateVerdict) -> (u8, i64, u64) {
         GateVerdict::Resolved => (1, 0, 0),
         GateVerdict::Residual { depth_mm, zone, .. } => (2, depth_mm, zone.unwrap_or(0)),
         GateVerdict::Unexplained { depth_mm, zone, .. } => (3, depth_mm, zone.unwrap_or(0)),
+        // Leaving the level beats every overlap story: no push can undo it.
+        GateVerdict::OutOfBounds { bodies, zone } => (4, bodies as i64, zone.unwrap_or(0)),
     }
 }
