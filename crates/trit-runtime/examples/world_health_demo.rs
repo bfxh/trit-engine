@@ -10,7 +10,9 @@
 
 use std::time::Instant;
 
-use trit_check::{check_world, CheckConfig, Checker, Gate, GateVerdict, Health, Kind};
+use trit_check::{
+    check_world, CheckConfig, Checker, Gate, GateVerdict, Health, InspectionMode, Inspector, Kind,
+};
 use trit_kernel::prelude::*;
 use trit_runtime::{Runtime, World};
 use trit_spatial::Aabb;
@@ -340,4 +342,61 @@ fn main() {
     assert_eq!(gate.zones()[1].verdict.name(), "residual");
     assert_eq!(gate.dirty_zones(), 1);
     assert_eq!(gate.residual(), 1, "one tick, counted once");
+
+    // 8. One switch, three policies.
+    //
+    // Four zones, two bodies each; zones 1 and 3 overlap by 50 mm. Audit sees both
+    // in one frame; rotate sees one dirty turn per cycle; gate needs a tick and
+    // reads each zone's solver counters.
+    let mut planted = OwnedWorld::new(2_000);
+    for zone in 0..4u64 {
+        planted.spawn(zone, cube([0, 100, 0], 100), [0, 0, 0], 1);
+        let x = if zone == 1 || zone == 3 { 150 } else { 400 };
+        planted.spawn(zone, cube([x, 100, 0], 100), [0, 0, 0], 1);
+    }
+    let mut inspector = Inspector::new(config);
+    let audit = inspector.frame(&planted, None);
+    println!(
+        "inspector audit: {} findings in one frame over {} zones",
+        audit.findings(),
+        planted.zones().len()
+    );
+    assert_eq!(audit.findings(), 2);
+
+    inspector.set_mode(InspectionMode::Rotate);
+    let mut dirty_turns = 0;
+    for _ in 0..planted.zones().len() {
+        let frame = inspector.frame(&planted, None);
+        if frame.findings() > 0 {
+            dirty_turns += 1;
+            println!(
+                "inspector rotate turn: zone {:?}, {} findings",
+                frame.zone,
+                frame.findings()
+            );
+        }
+    }
+    println!(
+        "inspector rotate: {} zones covered in {} frames, {} dirty turn(s)",
+        planted.zones().len(),
+        planted.zones().len(),
+        dirty_turns
+    );
+    assert_eq!(dirty_turns, 2, "one turn per dirty zone");
+
+    let mut stuck = OwnedWorld::new(2_000).with_push_passes(0);
+    stuck.spawn(2, cube([0, 100, 0], 100), [0, 0, 0], 1);
+    stuck.spawn(2, cube([150, 100, 0], 100), [0, 0, 0], 1);
+    inspector.set_mode(InspectionMode::Gate);
+    stuck.tick(FRAME_NS);
+    let frame = inspector.frame(&stuck, None);
+    let GateVerdict::Unexplained { zone, .. } = frame.gate.expect("a tick was run") else {
+        panic!("expected unexplained, got {:?}", frame.gate);
+    };
+    println!(
+        "inspector gate: unexplained in zone {zone:?}, gate skipped {}",
+        inspector.gate().skipped()
+    );
+    assert_eq!(zone, Some(2));
+    assert_eq!(inspector.gate().skipped(), 0, "switched in, saw every tick");
 }

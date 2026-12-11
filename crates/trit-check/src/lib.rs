@@ -54,8 +54,10 @@ use std::fmt;
 
 use trit_spatial::{sweep_toi, Aabb, Grid};
 
+mod inspector;
 mod owned;
 mod scene;
+pub use inspector::{FrameInspection, InspectionMode, Inspector};
 pub use owned::{bodies_of, check_world, Checker, Gate, GateVerdict, ZoneGate};
 pub use scene::{Scene, World, WorldFinding, WorldKind, WorldReport};
 

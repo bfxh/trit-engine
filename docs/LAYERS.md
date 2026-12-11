@@ -169,6 +169,13 @@ Boot ──► Running ──► Paused
 - **`trit-world` 出口**：`ZoneSolve { pushed, pushed_mm }` 与 `World::zone_solve(zone)`。`ZoneSolve` 定义在 world，`trit-check` 因此仍不必依赖 `trit-sim`；层表 `check → spatial · world` 不变。
 - **`trit-check::Gate`**：`judge(&World)` 逐 zone check + 本区账本，产出 `ZoneGate { zone, verdict }`、`zones()`、`dirty_zones()`；整体 verdict 取最坏的区。`judge` 不再接收 `WorldStats`（对 §5.45 的签名更正）。
 - **没有新层、没有新依赖**：`Runtime` 仍不依赖 `trit-check`，Gate 仍是 CI/调试工具。
+## 7.8 M1.69 实际动了什么：体检的策略收进一个开关
+
+- **`trit-check::Inspector`**（L3，`trit-check`）：持有 `Checker` 与 `Gate`，`InspectionMode { Audit, Rotate, Gate }` 决定每帧走哪条；`frame(&World, Option<&Camera>) -> FrameInspection` 是唯一入口。`FrameInspection.report` 借 checker 的那份报告，`gate` 只在 gate 模式出现。
+- **模式切换的语义**：切进 `Gate` 时重建 `Gate`（此前那些帧不是 tick，带过来会伪造 `skipped`）；切出去保留上一份 gate 供读取。
+- **没有新层、没有新依赖**：`Inspector` 仍在 `trit-check`（L3），仍只认识 `spatial · world`；`Runtime` 仍不依赖 `trit-check`。"谁来决定用哪种策略"依旧属于调用方，`Inspector` 只是把三个入口收成一个。
+- **不合并语义**：`Gate` 模式不看相机，`Audit` / `Rotate` 不做求解器账本判定——门面只负责选择，不负责把三种证据混成一种。
+
 ## 8. 新增一个 crate 的清单
 
 1. 在 `crates/trit-runtime/tests/layers.rs` 的 `ALLOWED` 里加一行（写清它允许依赖谁）。

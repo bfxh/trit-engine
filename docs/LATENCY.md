@@ -2931,6 +2931,57 @@ Windows 复跑：37 体 Gate **0.79 µs**（0.8× 同一份 check）、133 体 *
 - **跨区仍不比较**：zone 是独立空间（§5.42），两个 zone 坐标重合也不会被判互穿——这是 `trit-check::scene::World`（M1.53）的职责，不是 Gate 的。
 - **`zones()` 是最后一次 judge 的快照**：`observe` 跳过 tick 时不会更新，读它之前先看 `skipped`。
 
+### 5.47. 一个开关，三种体检（M1.69）
+
+#### 5.47.1 问题：三个入口，调用方得自己记住
+
+到 M1.68 为止，`trit-check` 有三种"看世界"的方式，各有各的入口：
+
+- `Checker::observe` —— 每帧全量；
+- `Checker::observe_next` —— 每帧一个区，游标轮转；
+- `Gate::observe` —— 每 tick 一次，逐区读求解器账本。
+
+三者的前置条件、覆盖周期、能回答的问题都不一样，但选择它们的地方在调用方：demo 里就是三段手写代码。选错不会报错，只会看到不一样的东西——拿 `Gate` 在 tick 之前调，得到 `None`；拿 `observe_next` 当全量用，一个区要等一轮才被看见。策略散在调用方，等于没有策略。
+
+#### 5.47.2 形状：`Inspector` 收口，模式只是开关
+
+- `InspectionMode { Audit, Rotate, Gate }`；`Inspector::new(config)` 默认 `Audit`，另有 `with_mode` 与 `set_mode`。
+- 每帧一次 `frame(&World, Option<&Camera>) -> FrameInspection`：
+  `FrameInspection { mode, zone, report: Option<&Report>, gate: Option<GateVerdict> }`。`report` 借的是 checker 自己那份，不复制、不分配；`findings()` 与 `is_clean()` 是两个便捷判断。
+- **切进 `Gate` 时重建 gate**：gate 的 `skipped` 按"它看见的 tick"计，别的模式里过去的帧不是 tick，原样带过来只会制造假的 skipped。切出去时保留上一份 gate，`Inspector::gate()` 仍可读。
+- 门面**不合并语义**：`Audit` / `Rotate` 仍走 `Checker`（相机只在 rotate 的 cycle 首帧查），`Gate` 仍不看相机、只判互穿 + 本区账本。
+
+#### 5.47.3 三种策略本来就不等价
+
+| 模式 | 一帧看什么 | 完整覆盖 | 能回答"求解器修过吗" | 相机 |
+| --- | --- | --- | --- | --- |
+| `Audit` | 全世界 | 1 帧 | 否 | 每帧 |
+| `Rotate` | 一个区 | z 帧 | 否 | 每轮一次 |
+| `Gate` | 一个 tick 的全部区 | 1 tick | 是 | 不看 |
+
+把三者塞进同一个返回类型，是为了让"换策略"只改一个枚举；不是为了假装它们等价。上表就是调用方换模式时接受的交易。
+
+#### 5.47.4 实测（`--example world_health_demo` 第 8 相位）
+
+4 个 zone、每区 2 体，zone 1 与 zone 3 各叠 50 mm：
+
+```
+inspector audit: 2 findings in one frame over 4 zones
+inspector rotate turn: zone Some(1), 1 findings
+inspector rotate turn: zone Some(3), 1 findings
+inspector rotate: 4 zones covered in 4 frames, 2 dirty turn(s)
+inspector gate: unexplained in zone Some(2), gate skipped 0
+```
+
+断言：`audit.findings() == 2`（两个脏区一次看见）；rotate 4 帧的 `zone` 依次为 0/1/2/3、只有两个 turn 有 finding、`cycles() == 1`；gate 跑在 `push_passes = 0` 的两体世界上（叠着推不动），报 `unexplained in zone 2`，且切进 gate 后只经过 1 个 tick，`skipped == 0`。Windows 复跑第 8 相位，四行输出与断言逐项相同。
+
+#### 5.47.5 缺口
+
+- `FrameInspection::report` 是借用，不能跨帧持有；要留存得自己 clone。
+- `Gate` 模式不看相机：相机体检只在 `Audit` / `Rotate` 里发生。
+- 切进 `Gate` 会丢掉之前的 gate 计数；`Checker::health` 里的审计历史与 gate 历史仍是两本账。
+- 没有自动降级（例如 rotate 发现脏区后对该区加审）；模式仍是人选的，只是入口收成了一个。
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。
