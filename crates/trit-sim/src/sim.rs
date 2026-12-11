@@ -98,6 +98,9 @@ pub struct SpaceSim {
     slider: Slider,
     /// Rebuilt every step: movers move every step, so there is nothing to cache.
     mover_grid: Grid,
+    /// What this space's last step did. `Sim::step` sums these, but the sum
+    /// cannot answer "which zone pushed"; the per-space copy can.
+    last: SpaceStats,
 }
 
 impl SpaceSim {
@@ -111,6 +114,7 @@ impl SpaceSim {
             movers: Vec::new(),
             slider: Slider::new(),
             mover_grid: Grid::new(cell_mm),
+            last: SpaceStats::default(),
         }
     }
 
@@ -127,6 +131,11 @@ impl SpaceSim {
     /// Movers, in insertion order.
     pub fn movers(&self) -> &[Mover] {
         &self.movers
+    }
+
+    /// What this space's last step did.
+    pub fn last(&self) -> SpaceStats {
+        self.last
     }
 
     /// One mover by id.
@@ -284,6 +293,7 @@ impl SpaceSim {
         // separation plus anything a wall clamp had to undo. It used to count
         // only the clamp, so a heap of bodies reported `pushed = 10, pushed_mm = 0`.
         stats.pushed_mm += separated_mm;
+        self.last = stats;
         stats
     }
 

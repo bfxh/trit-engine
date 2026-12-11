@@ -288,12 +288,11 @@ fn main() {
     // What the gate costs, when it is used as a CI/debug gate.
     let world = rt.world().expect("world");
     let mut gate = Gate::new(config);
-    let stats = world.last_stats().expect("stats");
     let start = Instant::now();
     for _ in 0..checks {
         // `observe` would return `None` after the first call (same tick) and
         // measure a branch; time the judging itself.
-        std::hint::black_box(gate.judge(world, &stats));
+        std::hint::black_box(gate.judge(world));
     }
     let gate_us = start.elapsed().as_nanos() as f64 / checks as f64 / 1_000.0;
     println!(
@@ -301,4 +300,44 @@ fn main() {
         world.body_count(),
         gate_us / check_us
     );
+
+    // 7. Per-zone judging: a push in one zone cannot excuse a residual in another.
+    //
+    // Zone 1's overlap is gone after one tick (the solver separated it); zone 2's
+    // ten-body heap still overlaps. The overall verdict must be zone 2's.
+    let mut mixed = OwnedWorld::new(2_000);
+    mixed.spawn(1, cube([0, 100, 0], 100), [0, 0, 0], 1);
+    mixed.spawn(1, cube([150, 100, 0], 100), [0, 0, 0], 1);
+    for i in 0..10 {
+        mixed.spawn(2, cube([i * 10, 100, 0], 100), [0, 0, 0], 1);
+    }
+    let mut gate = Gate::new(config);
+    mixed.tick(FRAME_NS);
+    let verdict = gate.judge(&mixed);
+    for zone in gate.zones() {
+        let detail = match zone.verdict {
+            GateVerdict::Residual { depth_mm, .. } => format!(", {depth_mm} mm left"),
+            GateVerdict::Unexplained { depth_mm, .. } => format!(", {depth_mm} mm untouched"),
+            _ => String::new(),
+        };
+        println!("  zone {}: {}{detail}", zone.zone, zone.verdict.name());
+    }
+    let zone_text = match verdict {
+        GateVerdict::Residual {
+            zone: Some(zone), ..
+        }
+        | GateVerdict::Unexplained {
+            zone: Some(zone), ..
+        } => format!("zone {zone}"),
+        _ => "no zone".to_string(),
+    };
+    println!(
+        "per-zone gate: overall {} in {zone_text}, {} zone(s) dirty",
+        verdict.name(),
+        gate.dirty_zones()
+    );
+    assert_eq!(gate.zones()[0].verdict, GateVerdict::Resolved);
+    assert_eq!(gate.zones()[1].verdict.name(), "residual");
+    assert_eq!(gate.dirty_zones(), 1);
+    assert_eq!(gate.residual(), 1, "one tick, counted once");
 }

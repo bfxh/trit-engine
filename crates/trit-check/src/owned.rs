@@ -16,7 +16,7 @@
 //!   frame pays a slice, no frame pays the audit.
 //!
 //! The third mode is a **gate** on one tick: [`Gate::observe`] reads the solver's
-//! own counters ([`WorldStats::solver`]) next to the geometry the tick left
+//! own counters ([`trit_world::ZoneSolve`]) next to the geometry the tick left
 //! behind. That is the difference between "clean because nothing happened" and
 //! "clean because the solver quietly fixed it" — the checker alone cannot tell
 //! those apart.
@@ -30,7 +30,7 @@
 //!   fits inside it. That under-reports an overlap rather than inventing one, and
 //!   it is a real limitation, not a rounding detail.
 
-use trit_world::{World, WorldStats, Zone};
+use trit_world::{World, Zone};
 
 use crate::{check, Body, Camera, CheckConfig, Health, Kind, Point, Report};
 
@@ -247,6 +247,15 @@ impl GateVerdict {
 /// Costs one full check per tick, with a reused body list. That is a debug/CI
 /// tool, not a production per-frame gate; [`Checker::observe_next`] is the cheap
 /// sampler for production.
+/// One zone's verdict from the last tick the gate judged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZoneGate {
+    /// The zone id, as the world assigned it.
+    pub zone: u64,
+    /// That zone's verdict.
+    pub verdict: GateVerdict,
+}
+
 #[derive(Debug)]
 pub struct Gate {
     config: CheckConfig,
@@ -261,6 +270,7 @@ pub struct Gate {
     skipped: u64,
     worst_residual_zone: Option<u64>,
     worst_unexplained_zone: Option<u64>,
+    zones: Vec<ZoneGate>,
 }
 
 impl Default for Gate {
@@ -285,6 +295,7 @@ impl Gate {
             skipped: 0,
             worst_residual_zone: None,
             worst_unexplained_zone: None,
+            zones: Vec::new(),
         }
     }
 
@@ -299,7 +310,7 @@ impl Gate {
     /// A gate that did not see every tick cannot certify the run, so a gap makes
     /// [`Gate::is_ok`] false rather than vanishing.
     pub fn observe(&mut self, world: &World) -> Option<GateVerdict> {
-        let stats = world.last_stats()?;
+        world.last_stats()?;
         let tick = world.ticks();
         if let Some(last) = self.last_tick {
             if tick <= last {
@@ -308,72 +319,90 @@ impl Gate {
             self.skipped += tick - last - 1;
         }
         self.last_tick = Some(tick);
-        Some(self.judge(world, &stats))
+        Some(self.judge(world))
     }
 
-    /// Judge a tick whose stats the caller already holds.
+    /// Judge the world as it stands, one check per zone.
     ///
-    /// For loops that take `World::tick`'s return value directly. Nothing checks
-    /// that the stats and the world belong to the same tick — prefer
-    /// [`Gate::observe`] unless the caller really is the loop that just ticked.
-    pub fn judge(&mut self, world: &World, stats: &WorldStats) -> GateVerdict {
-        self.scratch.clear();
+    /// Each zone is checked against its own solver counters
+    /// ([`trit_world::World::zone_solve`]), so a push in one zone cannot excuse an
+    /// overlap in another. Does not track ticks or skipped work — that is
+    /// [`Gate::observe`]'s job; this entry is for a caller that wants the verdict
+    /// without the bookkeeping.
+    pub fn judge(&mut self, world: &World) -> GateVerdict {
+        self.zones.clear();
+        let mut worst: Option<GateVerdict> = None;
         for zone in world.zones() {
+            self.scratch.clear();
             push_zone(zone, &mut self.scratch);
-        }
-        let report = check(&self.scratch, None, &self.config);
-        let mut pairs = 0u64;
-        let mut depth_mm = 0i64;
-        let mut zone = None;
-        for finding in report.findings() {
-            if finding.kind == Kind::Interpenetration {
-                pairs += 1;
-                if finding.amount_mm > depth_mm {
-                    depth_mm = finding.amount_mm;
-                    // Findings carry body ids, not spaces; the scratch list is
-                    // the bridge. World body ids are unique across zones.
-                    zone = self
-                        .scratch
-                        .iter()
-                        .find(|body| body.id == finding.id)
-                        .map(|body| body.space);
+            let report = check(&self.scratch, None, &self.config);
+            let mut pairs = 0u64;
+            let mut depth_mm = 0i64;
+            for finding in report.findings() {
+                if finding.kind == Kind::Interpenetration {
+                    pairs += 1;
+                    depth_mm = depth_mm.max(finding.amount_mm);
                 }
             }
+            let pushed = world
+                .zone_solve(zone.id())
+                .is_some_and(|solve| solve.pushed > 0);
+            let verdict = match (pairs > 0, pushed) {
+                (false, false) => GateVerdict::Clean,
+                (false, true) => GateVerdict::Resolved,
+                (true, true) => {
+                    if depth_mm > self.worst_residual_mm {
+                        self.worst_residual_mm = depth_mm;
+                        self.worst_residual_zone = Some(zone.id());
+                    }
+                    GateVerdict::Residual {
+                        pairs,
+                        depth_mm,
+                        zone: Some(zone.id()),
+                    }
+                }
+                (true, false) => {
+                    if depth_mm > self.worst_unexplained_mm {
+                        self.worst_unexplained_mm = depth_mm;
+                        self.worst_unexplained_zone = Some(zone.id());
+                    }
+                    GateVerdict::Unexplained {
+                        pairs,
+                        depth_mm,
+                        zone: Some(zone.id()),
+                    }
+                }
+            };
+            self.zones.push(ZoneGate {
+                zone: zone.id(),
+                verdict,
+            });
+            if severity(&verdict) > worst.as_ref().map_or((0, 0, 0), severity) {
+                worst = Some(verdict);
+            }
         }
-
         self.ticks += 1;
-        let pushed = stats.solver.pushed > 0;
-        match (pairs > 0, pushed) {
-            (false, false) => GateVerdict::Clean,
-            (false, true) => {
-                self.resolved += 1;
-                GateVerdict::Resolved
-            }
-            (true, true) => {
-                self.residual += 1;
-                if depth_mm > self.worst_residual_mm {
-                    self.worst_residual_mm = depth_mm;
-                    self.worst_residual_zone = zone;
-                }
-                GateVerdict::Residual {
-                    pairs,
-                    depth_mm,
-                    zone,
-                }
-            }
-            (true, false) => {
-                self.unexplained += 1;
-                if depth_mm > self.worst_unexplained_mm {
-                    self.worst_unexplained_mm = depth_mm;
-                    self.worst_unexplained_zone = zone;
-                }
-                GateVerdict::Unexplained {
-                    pairs,
-                    depth_mm,
-                    zone,
-                }
-            }
+        let verdict = worst.unwrap_or(GateVerdict::Clean);
+        match verdict {
+            GateVerdict::Clean => {}
+            GateVerdict::Resolved => self.resolved += 1,
+            GateVerdict::Residual { .. } => self.residual += 1,
+            GateVerdict::Unexplained { .. } => self.unexplained += 1,
         }
+        verdict
+    }
+
+    /// Each zone's verdict from the last judged tick, in world order.
+    pub fn zones(&self) -> &[ZoneGate] {
+        &self.zones
+    }
+
+    /// Zones whose verdict was not `clean` or `resolved` in the last tick.
+    pub fn dirty_zones(&self) -> u64 {
+        self.zones
+            .iter()
+            .filter(|zone| !zone.verdict.is_ok())
+            .count() as u64
     }
 
     /// Bodies the internal body list can hold without reallocating.
@@ -448,7 +477,18 @@ impl Gate {
                 self.unexplained,
                 self.worst_unexplained_mm,
                 self.skipped
-            )
+            ) + &format!(", {} zones dirty", self.dirty_zones())
         }
+    }
+}
+
+/// Ordering for "worst zone wins": unexplained beats residual beats resolved
+/// beats clean; deeper wins inside a class.
+fn severity(verdict: &GateVerdict) -> (u8, i64, u64) {
+    match *verdict {
+        GateVerdict::Clean => (0, 0, 0),
+        GateVerdict::Resolved => (1, 0, 0),
+        GateVerdict::Residual { depth_mm, zone, .. } => (2, depth_mm, zone.unwrap_or(0)),
+        GateVerdict::Unexplained { depth_mm, zone, .. } => (3, depth_mm, zone.unwrap_or(0)),
     }
 }

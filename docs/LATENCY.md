@@ -2879,6 +2879,58 @@ Windows 复跑：37 体 `judge` **1.17 µs/tick**（1.1×），12 tick 的序列
 - **仍是一次全量 check**：`observe` 判全世界所有 zone，不做逐区 verdict；区归属只标出最深的那一条，不是每区一份报告。千体以上仍应使用 `Checker::observe_next`。
 - **`judge` 仍可被喂错**：这是有意保留的逃生口，签名本身不防呆；默认路径（`observe`）防住了。
 
+## 5.46 M1.68：逐区判定——账本要按区对，顺带把体检变便宜
+
+### 5.46.1 问题：一个全球 `pushed` 说不清是哪个区推的
+
+M1.66/67 的 Gate 一次 `check` 全世界，`pushed` 用的是 `StepStats` 的全球汇总。两个 zone 同时有情况时结论会错得很难查：
+
+- zone A 的求解器推了，zone B 叠着没推 → 全球 `pushed > 0`，Gate 报 `residual`（标签对，但会把 B 的问题算成"推了没推开"）；
+- zone A 叠着、zone B 推了，同样报 `residual`，可 A 其实一次都没被推过，应该是 `unexplained`。
+- 更常见的是：想知道"8 个区里哪个区在抖"，只有一个 `worst ... zone` 的 max，没有每区一份。
+
+### 5.46.2 形状：每区一份账本，每区一次 check
+
+- `trit_sim::SpaceSim` 记住自己最后一步的 `SpaceStats`（`last()`）；`Sim::step` 照旧汇总 `StepStats`，但汇总不再是唯一出口。
+- `trit_world::World::zone_solve(zone) -> Option<ZoneSolve>`，`ZoneSolve { pushed, pushed_mm }`。**`ZoneSolve` 定义在 `trit-world`**，所以 `trit-check` 不需要认识 `trit-sim`——层表仍是 `check → spatial · world`。
+- `Gate::judge(&World)` 改为逐 zone：`push_zone` → `check` → 用**本区**的 `zone_solve` 判四态 → 存进 `ZoneGate { zone, verdict }`。`zones()` 给出这一 tick 每区的判定，`dirty_zones()` 数其中不干净的。
+- 世界整体 verdict = **最坏的区**：`unexplained > residual > resolved > clean`，同类比深度；`residual` / `unexplained` 里的 `zone` 就是那个区。`residual()` / `unexplained()` 仍按 **tick** 计数（一个 tick 里多个脏区也只算一次），不是按区累加。
+
+这轮把 `judge` 的签名从 `judge(&World, &WorldStats)` 改成 `judge(&World)`——账本现在按区从世界里取，全球 `WorldStats` 在 Gate 里已经没有用途。**这是对 §5.45 的明确更正**，`observe(&World)` 不变。
+
+### 5.46.3 意外收获：逐区 check 比整世界 check 便宜
+
+8 zone × 16 体（133 体）的 Gate：
+
+| 版本 | 每 tick | 相对同一份全量 check |
+| --- | --- | --- |
+| M1.66/67（全世界一次 check） | **12.97 µs** | 1.1× |
+| M1.68（逐区 check） | **4.73 µs** | 0.3× |
+
+原因不是算法变快，而是宽相位不再生成跨区对：整世界 133 体的双循环要过 8 700 对，8 个 16 体区各过 120 对，合计 960 对。37 体的 4 zone 形状同样从 1.58 → **0.96 µs**。单区世界不会变便宜（等价于一次 check），而"一个 zone 塞一千体"也照样贵——省钱来自 zone 划分，不是来自 Gate。
+
+### 5.46.4 实测（`--example world_health_demo`，Linux 2 vCPU）
+
+新增第 7 相位，两个 zone：zone 1 两个体重叠 50 mm（一轮就被推开），zone 2 十个体初生互叠（一轮后仍残留 23 mm）：
+
+```
+  zone 1: resolved
+  zone 2: residual, 23 mm left
+per-zone gate: overall residual in zone 2, 1 zone(s) dirty
+```
+
+断言：`zones()[0] == Resolved`、`zones()[1] == Residual`、整体落在 zone 2、`dirty_zones() == 1`、`residual() == 1`（一个 tick 只计一次）。
+
+Windows 复跑：37 体 Gate **0.79 µs**（0.8× 同一份 check）、133 体 **3.28 µs**（0.2×），区归属与计数逐项相同。
+
+### 5.46.5 更正与缺口
+
+- **更正 §5.45.2 / §5.45.5**：`judge(&World, &WorldStats)` 已改为 `judge(&World)`；§5.45 的"逃生口"论述仍成立（只是不再需要递 stats），`observe` 的 skipped 语义不变。
+- **`zone_solve` 只有两个字段**：`pushed` 与 `pushed_mm`。判定只用 `pushed > 0`；`pushed_mm` 目前只是账本，没有参与"推得够不够"的判断。
+- **同区多个缺陷只报最深的一条**：`pairs` 数是该区所有互穿 finding，`depth_mm` 是最大值；没有逐对清单。
+- **跨区仍不比较**：zone 是独立空间（§5.42），两个 zone 坐标重合也不会被判互穿——这是 `trit-check::scene::World`（M1.53）的职责，不是 Gate 的。
+- **`zones()` 是最后一次 judge 的快照**：`observe` 跳过 tick 时不会更新，读它之前先看 `skipped`。
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。

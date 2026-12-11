@@ -24,7 +24,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-use trit_sim::{Sim, StepStats};
+use trit_sim::{Sim, SpaceStats, StepStats};
 use trit_spatial::{Aabb, Grid};
 
 /// The world: zones, their statics, their bodies.
@@ -91,6 +91,28 @@ impl Body {
     }
 }
 
+/// The solver's counters for one zone's last step.
+///
+/// [`WorldStats::solver`] sums every zone, so it can say *that* something was
+/// pushed but not *where*. This is the per-zone slice; a check gate uses it to
+/// judge each zone against its own solver, instead of blaming the world.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ZoneSolve {
+    /// Movers this zone separated from another mover in the last step.
+    pub pushed: u64,
+    /// Depenetration this zone applied in the last step, millimetres.
+    pub pushed_mm: i64,
+}
+
+impl ZoneSolve {
+    fn of(stats: SpaceStats) -> Self {
+        Self {
+            pushed: stats.pushed,
+            pushed_mm: stats.pushed_mm,
+        }
+    }
+}
+
 /// What one [`World::tick`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WorldStats {
@@ -122,6 +144,16 @@ impl World {
             next_body: 1,
             last_stats: None,
         }
+    }
+
+    /// The solver's counters for `zone`'s last step.
+    ///
+    /// `None` means the zone has no solver space (it was never spawned into, or
+    /// was removed); a zone that exists always has one after its first tick.
+    pub fn zone_solve(&self, zone: u64) -> Option<ZoneSolve> {
+        self.sim
+            .space(zone)
+            .map(|space| ZoneSolve::of(space.last()))
     }
 
     /// The solver, for settings (`swept`, `push_passes`, …) that are not per zone.

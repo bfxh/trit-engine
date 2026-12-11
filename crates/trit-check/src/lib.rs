@@ -56,7 +56,7 @@ use trit_spatial::{sweep_toi, Aabb, Grid};
 
 mod owned;
 mod scene;
-pub use owned::{bodies_of, check_world, Checker, Gate, GateVerdict};
+pub use owned::{bodies_of, check_world, Checker, Gate, GateVerdict, ZoneGate};
 pub use scene::{Scene, World, WorldFinding, WorldKind, WorldReport};
 
 /// A point or offset in millimetres, integer like the rest of the engine.

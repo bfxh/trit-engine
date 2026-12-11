@@ -162,6 +162,13 @@ Boot ──► Running ──► Paused
 - **`skipped`**：两次观察之间漏掉的 tick 数量；`is_ok` 要求它为 0（没看全每一 tick 的闸门不能宣布通过）。
 - **区归属**：`GateVerdict::Residual` / `Unexplained` 带 `zone: Option<u64>`，来自 finding 的 body id 在世界体表里反查。世界发的 id 全局唯一；手工体表若跨空间重复 id，只取第一个匹配。
 - **没有新层、没有新依赖**：仍然只用 `trit_world` 的公开出口（`last_stats` / `ticks`），`trit-check` 的依赖仍是 `spatial · world`，`Runtime` 仍不依赖它。
+
+## 7.7 M1.68 实际动了什么：账本按区分，Gate 逐区判
+
+- **`trit-sim` 内部**：`SpaceSim` 记住最后一步的 `SpaceStats`，`last()` 暴露。`Sim::step` 的汇总 `StepStats` 不变；新增的只是"每区一份"的副本，不改变步进语义。
+- **`trit-world` 出口**：`ZoneSolve { pushed, pushed_mm }` 与 `World::zone_solve(zone)`。`ZoneSolve` 定义在 world，`trit-check` 因此仍不必依赖 `trit-sim`；层表 `check → spatial · world` 不变。
+- **`trit-check::Gate`**：`judge(&World)` 逐 zone check + 本区账本，产出 `ZoneGate { zone, verdict }`、`zones()`、`dirty_zones()`；整体 verdict 取最坏的区。`judge` 不再接收 `WorldStats`（对 §5.45 的签名更正）。
+- **没有新层、没有新依赖**：`Runtime` 仍不依赖 `trit-check`，Gate 仍是 CI/调试工具。
 ## 8. 新增一个 crate 的清单
 
 1. 在 `crates/trit-runtime/tests/layers.rs` 的 `ALLOWED` 里加一行（写清它允许依赖谁）。

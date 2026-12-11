@@ -29,9 +29,8 @@ fn heap(spacing: i64, count: i64, passes: u8) -> World {
 fn a_tick_with_nothing_to_do_is_clean() {
     let mut world = heap(400, 8, 16);
     let mut gate = Gate::new(CheckConfig::default());
-    let stats = world.tick(16_666_667);
-    assert_eq!(stats.solver.pushed, 0, "nothing overlaps");
-    assert_eq!(gate.judge(&world, &stats), GateVerdict::Clean);
+    world.tick(16_666_667);
+    assert_eq!(gate.judge(&world), GateVerdict::Clean);
     assert_eq!(gate.ticks(), 1);
     assert_eq!(gate.resolved(), 0);
     assert_eq!(gate.unexplained(), 0);
@@ -42,11 +41,12 @@ fn a_tick_with_nothing_to_do_is_clean() {
 fn a_tick_the_solver_fixed_is_resolved_not_clean() {
     let mut world = heap(150, 2, 16);
     let mut gate = Gate::new(CheckConfig::default());
-    let stats = world.tick(16_666_667);
-    assert_eq!(stats.solver.pushed, 2, "both bodies were separated");
-    assert!(stats.solver.pushed_mm > 0, "the millimetres are reported");
+    world.tick(16_666_667);
+    let solve = world.zone_solve(1).expect("zone 1");
+    assert_eq!(solve.pushed, 2, "both bodies were separated");
+    assert!(solve.pushed_mm > 0, "the millimetres are reported");
     assert_eq!(
-        gate.judge(&world, &stats),
+        gate.judge(&world),
         GateVerdict::Resolved,
         "geometry is clean, but only because the solver worked"
     );
@@ -59,8 +59,8 @@ fn overlap_that_survives_a_push_is_residual() {
     // Ten bodies born 10 mm apart: sixteen Jacobi rounds separate most, not all.
     let mut world = heap(10, 10, 16);
     let mut gate = Gate::new(CheckConfig::default());
-    let stats = world.tick(16_666_667);
-    let verdict = gate.judge(&world, &stats);
+    world.tick(16_666_667);
+    let verdict = gate.judge(&world);
     let GateVerdict::Residual {
         pairs,
         depth_mm,
@@ -85,13 +85,17 @@ fn overlap_no_push_explains_is_unexplained() {
     // could otherwise hide.
     let mut world = heap(10, 10, 0);
     let mut gate = Gate::new(CheckConfig::default());
-    let stats = world.tick(16_666_667);
-    assert_eq!(stats.solver.pushed, 0, "separation is off");
+    world.tick(16_666_667);
+    assert_eq!(
+        world.zone_solve(1).expect("zone 1").pushed,
+        0,
+        "separation is off"
+    );
     let GateVerdict::Unexplained {
         pairs,
         depth_mm,
         zone,
-    } = gate.judge(&world, &stats)
+    } = gate.judge(&world)
     else {
         panic!("expected unexplained");
     };
@@ -110,8 +114,8 @@ fn a_heap_settles_into_clean_ticks() {
     let mut gate = Gate::new(CheckConfig::default());
     let mut verdicts = Vec::new();
     for _ in 0..10 {
-        let stats = world.tick(16_666_667);
-        verdicts.push(gate.judge(&world, &stats).name().to_string());
+        world.tick(16_666_667);
+        verdicts.push(gate.judge(&world).name().to_string());
     }
     assert_eq!(verdicts.last().map(String::as_str), Some("clean"));
     assert!(verdicts.iter().any(|v| v == "residual"), "{verdicts:?}");
@@ -125,12 +129,12 @@ fn a_heap_settles_into_clean_ticks() {
 fn the_gate_reuses_its_scratch() {
     let mut world = heap(400, 32, 16);
     let mut gate = Gate::new(CheckConfig::default());
-    let stats = world.tick(16_666_667);
-    let _ = gate.judge(&world, &stats);
+    world.tick(16_666_667);
+    let _ = gate.judge(&world);
     let capacity = gate.scratch_capacity();
     assert!(capacity >= 32);
-    let stats = world.tick(16_666_667);
-    let _ = gate.judge(&world, &stats);
+    world.tick(16_666_667);
+    let _ = gate.judge(&world);
     assert_eq!(gate.scratch_capacity(), capacity);
 }
 
@@ -199,5 +203,66 @@ fn a_gate_born_mid_run_does_not_invent_skips() {
     world.tick(16_666_667);
     assert_eq!(gate.observe(&world), Some(GateVerdict::Clean));
     assert_eq!(gate.skipped(), 0);
+    assert_eq!(gate.ticks(), 1);
+}
+
+// Per-zone judging: each zone is compared with its own solver counters, so a
+// push in one zone cannot excuse an overlap in another, and the verdict names
+// the zone that is actually dirty.
+
+#[test]
+fn per_zone_verdicts_name_the_dirty_zone() {
+    let mut world = World::new(2_000).with_push_passes(0);
+    world.spawn(1, cube([0, 100, 0], 100), [0, 0, 0], 1);
+    world.spawn(2, cube([0, 100, 0], 100), [0, 0, 0], 1);
+    world.spawn(2, cube([150, 100, 0], 100), [0, 0, 0], 1);
+    let mut gate = Gate::new(CheckConfig::default());
+    world.tick(16_666_667);
+    let verdict = gate.judge(&world);
+    assert_eq!(
+        verdict,
+        GateVerdict::Unexplained {
+            pairs: 1,
+            depth_mm: 50,
+            zone: Some(2)
+        }
+    );
+    assert_eq!(gate.zones().len(), 2);
+    assert_eq!(gate.zones()[0].zone, 1);
+    assert_eq!(gate.zones()[0].verdict, GateVerdict::Clean);
+    assert_eq!(gate.zones()[1].zone, 2);
+    assert!(!gate.zones()[1].verdict.is_ok());
+    assert_eq!(gate.dirty_zones(), 1, "zone 1 is clean");
+}
+
+#[test]
+fn a_push_in_one_zone_does_not_excuse_overlap_in_another() {
+    // Zone 1: two bodies 150 mm apart — the solver separates them, clean after.
+    // Zone 2: ten bodies born 10 mm apart — one tick leaves a residual.
+    let mut world = World::new(2_000);
+    world.spawn(1, cube([0, 100, 0], 100), [0, 0, 0], 1);
+    world.spawn(1, cube([150, 100, 0], 100), [0, 0, 0], 1);
+    for i in 0..10 {
+        world.spawn(2, cube([i * 10, 100, 0], 100), [0, 0, 0], 1);
+    }
+    let mut gate = Gate::new(CheckConfig::default());
+    world.tick(16_666_667);
+    let verdict = gate.judge(&world);
+    assert_eq!(gate.zones()[0].verdict, GateVerdict::Resolved);
+    let GateVerdict::Residual { zone, .. } = verdict else {
+        panic!("zone 2 still overlaps: {verdict:?}");
+    };
+    assert_eq!(zone, Some(2), "the residual belongs to zone 2");
+    assert_eq!(gate.dirty_zones(), 1);
+    assert_eq!(gate.residual(), 1, "one tick, counted once");
+}
+
+#[test]
+fn a_world_with_no_zones_is_clean() {
+    let mut world = World::new(2_000);
+    let mut gate = Gate::new(CheckConfig::default());
+    world.tick(16_666_667);
+    assert_eq!(gate.judge(&world), GateVerdict::Clean);
+    assert!(gate.zones().is_empty());
     assert_eq!(gate.ticks(), 1);
 }
