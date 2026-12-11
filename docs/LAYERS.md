@@ -155,6 +155,13 @@ Boot ──► Running ──► Paused
 - **L2 内部算法变更，不改分层**：`trit-sim::resolve_pushes` 从逐对施力改为 Jacobi（整轮累积再一次施加），默认轮数 2 → 16。这是 `trit-sim` 自己的事，`trit-world` 只透传一个设置项。
 - **计数字段语义**：`StepStats::pushed_mm` 从"墙夹持毫米"扩成"本步施加的总去穿透毫米"；`Mover::last().pushed_mm` 仍是墙夹持。两个字段不再同义，写进 §5.44.5。
 - **为什么 Gate 不放进 `trit-world`**：它要跑完整七项体检（sunk/floating/tunneling…），那是 `trit-check` 的知识；世界只该提供账本，不该长出判定。
+
+## 7.6 M1.67 实际动了什么：Gate 的入口与区归属
+
+- **`Gate::observe(&World)`**（L3，`trit-check`）：统计量从 `World::last_stats()` 读、tick 号从 `World::ticks()` 读，调用方不再能递错账本。`Gate::judge(&World, &WorldStats)` 保留给刚 tick 完的循环，是不防呆的逃生口。
+- **`skipped`**：两次观察之间漏掉的 tick 数量；`is_ok` 要求它为 0（没看全每一 tick 的闸门不能宣布通过）。
+- **区归属**：`GateVerdict::Residual` / `Unexplained` 带 `zone: Option<u64>`，来自 finding 的 body id 在世界体表里反查。世界发的 id 全局唯一；手工体表若跨空间重复 id，只取第一个匹配。
+- **没有新层、没有新依赖**：仍然只用 `trit_world` 的公开出口（`last_stats` / `ticks`），`trit-check` 的依赖仍是 `spatial · world`，`Runtime` 仍不依赖它。
 ## 8. 新增一个 crate 的清单
 
 1. 在 `crates/trit-runtime/tests/layers.rs` 的 `ALLOWED` 里加一行（写清它允许依赖谁）。

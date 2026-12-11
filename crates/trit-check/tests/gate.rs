@@ -31,7 +31,7 @@ fn a_tick_with_nothing_to_do_is_clean() {
     let mut gate = Gate::new(CheckConfig::default());
     let stats = world.tick(16_666_667);
     assert_eq!(stats.solver.pushed, 0, "nothing overlaps");
-    assert_eq!(gate.observe(&world, &stats), GateVerdict::Clean);
+    assert_eq!(gate.judge(&world, &stats), GateVerdict::Clean);
     assert_eq!(gate.ticks(), 1);
     assert_eq!(gate.resolved(), 0);
     assert_eq!(gate.unexplained(), 0);
@@ -46,7 +46,7 @@ fn a_tick_the_solver_fixed_is_resolved_not_clean() {
     assert_eq!(stats.solver.pushed, 2, "both bodies were separated");
     assert!(stats.solver.pushed_mm > 0, "the millimetres are reported");
     assert_eq!(
-        gate.observe(&world, &stats),
+        gate.judge(&world, &stats),
         GateVerdict::Resolved,
         "geometry is clean, but only because the solver worked"
     );
@@ -60,14 +60,21 @@ fn overlap_that_survives_a_push_is_residual() {
     let mut world = heap(10, 10, 16);
     let mut gate = Gate::new(CheckConfig::default());
     let stats = world.tick(16_666_667);
-    let verdict = gate.observe(&world, &stats);
-    let GateVerdict::Residual { pairs, depth_mm } = verdict else {
+    let verdict = gate.judge(&world, &stats);
+    let GateVerdict::Residual {
+        pairs,
+        depth_mm,
+        zone,
+    } = verdict
+    else {
         panic!("expected residual, got {verdict:?}");
     };
     assert!(pairs > 0);
     assert!(depth_mm > 0, "the depth is reported");
+    assert_eq!(zone, Some(1), "the zone is reported");
     assert_eq!(gate.residual(), 1);
     assert_eq!(gate.worst_residual_mm(), depth_mm);
+    assert_eq!(gate.worst_residual_zone(), Some(1));
     assert!(!gate.is_ok(), "a residual tick fails the gate");
 }
 
@@ -80,13 +87,20 @@ fn overlap_no_push_explains_is_unexplained() {
     let mut gate = Gate::new(CheckConfig::default());
     let stats = world.tick(16_666_667);
     assert_eq!(stats.solver.pushed, 0, "separation is off");
-    let GateVerdict::Unexplained { pairs, depth_mm } = gate.observe(&world, &stats) else {
+    let GateVerdict::Unexplained {
+        pairs,
+        depth_mm,
+        zone,
+    } = gate.judge(&world, &stats)
+    else {
         panic!("expected unexplained");
     };
     assert_eq!(pairs, 45, "all pairs: 10 mm apart, 200 mm wide");
     assert!(depth_mm > 0);
+    assert_eq!(zone, Some(1));
     assert_eq!(gate.unexplained(), 1);
     assert_eq!(gate.worst_unexplained_mm(), depth_mm);
+    assert_eq!(gate.worst_unexplained_zone(), Some(1));
     assert!(!gate.is_ok());
 }
 
@@ -97,7 +111,7 @@ fn a_heap_settles_into_clean_ticks() {
     let mut verdicts = Vec::new();
     for _ in 0..10 {
         let stats = world.tick(16_666_667);
-        verdicts.push(gate.observe(&world, &stats).name().to_string());
+        verdicts.push(gate.judge(&world, &stats).name().to_string());
     }
     assert_eq!(verdicts.last().map(String::as_str), Some("clean"));
     assert!(verdicts.iter().any(|v| v == "residual"), "{verdicts:?}");
@@ -112,10 +126,78 @@ fn the_gate_reuses_its_scratch() {
     let mut world = heap(400, 32, 16);
     let mut gate = Gate::new(CheckConfig::default());
     let stats = world.tick(16_666_667);
-    let _ = gate.observe(&world, &stats);
+    let _ = gate.judge(&world, &stats);
     let capacity = gate.scratch_capacity();
     assert!(capacity >= 32);
     let stats = world.tick(16_666_667);
-    let _ = gate.observe(&world, &stats);
+    let _ = gate.judge(&world, &stats);
     assert_eq!(gate.scratch_capacity(), capacity);
+}
+
+// The typed entry: `observe` reads the world's own last stats, so it cannot be
+// fed another tick's numbers, and it notices when it was not called every tick.
+
+#[test]
+fn observe_judges_the_worlds_own_last_tick() {
+    let mut world = heap(150, 2, 16);
+    let mut gate = Gate::new(CheckConfig::default());
+    world.tick(16_666_667);
+    assert_eq!(gate.observe(&world), Some(GateVerdict::Resolved));
+    assert_eq!(gate.ticks(), 1);
+    assert_eq!(gate.skipped(), 0);
+    assert!(gate.is_ok());
+}
+
+#[test]
+fn observe_before_the_first_tick_is_none() {
+    let world = heap(150, 2, 16);
+    let mut gate = Gate::new(CheckConfig::default());
+    assert_eq!(gate.observe(&world), None);
+    assert_eq!(gate.ticks(), 0, "nothing was judged");
+}
+
+#[test]
+fn observing_the_same_tick_twice_changes_nothing() {
+    let mut world = heap(400, 8, 16);
+    let mut gate = Gate::new(CheckConfig::default());
+    world.tick(16_666_667);
+    assert_eq!(gate.observe(&world), Some(GateVerdict::Clean));
+    assert_eq!(gate.observe(&world), None, "same tick, nothing new");
+    assert_eq!(gate.ticks(), 1);
+    assert_eq!(gate.skipped(), 0);
+}
+
+#[test]
+fn ticks_between_observations_are_counted_as_skipped() {
+    let mut world = heap(400, 8, 16);
+    let mut gate = Gate::new(CheckConfig::default());
+    for _ in 0..3 {
+        world.tick(16_666_667);
+    }
+    assert_eq!(gate.observe(&world), Some(GateVerdict::Clean));
+    assert_eq!(
+        gate.skipped(),
+        0,
+        "the first observation cannot know history"
+    );
+    for _ in 0..3 {
+        world.tick(16_666_667);
+    }
+    assert_eq!(gate.observe(&world), Some(GateVerdict::Clean));
+    assert_eq!(gate.skipped(), 2, "three ticks, one judged, two missed");
+    assert!(!gate.is_ok(), "a gate that missed ticks cannot certify");
+    assert!(gate.summary().contains("2 skipped"), "{}", gate.summary());
+}
+
+#[test]
+fn a_gate_born_mid_run_does_not_invent_skips() {
+    let mut world = heap(400, 8, 16);
+    for _ in 0..50 {
+        world.tick(16_666_667);
+    }
+    let mut gate = Gate::new(CheckConfig::default());
+    world.tick(16_666_667);
+    assert_eq!(gate.observe(&world), Some(GateVerdict::Clean));
+    assert_eq!(gate.skipped(), 0);
+    assert_eq!(gate.ticks(), 1);
 }

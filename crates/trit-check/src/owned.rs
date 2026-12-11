@@ -203,9 +203,19 @@ pub enum GateVerdict {
     /// Nothing overlaps, and the solver reports it pushed bodies apart.
     Resolved,
     /// The solver pushed, but overlap survived the push.
-    Residual { pairs: u64, depth_mm: i64 },
+    Residual {
+        pairs: u64,
+        depth_mm: i64,
+        /// Zone holding the deepest surviving overlap.
+        zone: Option<u64>,
+    },
     /// Geometry overlaps while the solver reports no push at all.
-    Unexplained { pairs: u64, depth_mm: i64 },
+    Unexplained {
+        pairs: u64,
+        depth_mm: i64,
+        /// Zone holding the deepest unaccounted overlap.
+        zone: Option<u64>,
+    },
 }
 
 impl GateVerdict {
@@ -247,6 +257,10 @@ pub struct Gate {
     unexplained: u64,
     worst_residual_mm: i64,
     worst_unexplained_mm: i64,
+    last_tick: Option<u64>,
+    skipped: u64,
+    worst_residual_zone: Option<u64>,
+    worst_unexplained_zone: Option<u64>,
 }
 
 impl Default for Gate {
@@ -267,12 +281,42 @@ impl Gate {
             unexplained: 0,
             worst_residual_mm: 0,
             worst_unexplained_mm: 0,
+            last_tick: None,
+            skipped: 0,
+            worst_residual_zone: None,
+            worst_unexplained_zone: None,
         }
     }
 
-    /// Judge the tick that just happened. Call it right after `world.tick(..)`
-    /// with that call's stats — the gate cannot check that they belong together.
-    pub fn observe(&mut self, world: &World, stats: &WorldStats) -> GateVerdict {
+    /// Judge the latest tick the world ran, reading the world's own stats.
+    ///
+    /// This is the entry that cannot be fed the wrong numbers: the stats come from
+    /// `World::last_stats()`, not from the caller. `None` means there is nothing to
+    /// judge — the world has not ticked yet, or this gate already judged that tick
+    /// (calling twice does not double-count).
+    ///
+    /// Ticks that happen between two observations are counted in [`Gate::skipped`].
+    /// A gate that did not see every tick cannot certify the run, so a gap makes
+    /// [`Gate::is_ok`] false rather than vanishing.
+    pub fn observe(&mut self, world: &World) -> Option<GateVerdict> {
+        let stats = world.last_stats()?;
+        let tick = world.ticks();
+        if let Some(last) = self.last_tick {
+            if tick <= last {
+                return None;
+            }
+            self.skipped += tick - last - 1;
+        }
+        self.last_tick = Some(tick);
+        Some(self.judge(world, &stats))
+    }
+
+    /// Judge a tick whose stats the caller already holds.
+    ///
+    /// For loops that take `World::tick`'s return value directly. Nothing checks
+    /// that the stats and the world belong to the same tick — prefer
+    /// [`Gate::observe`] unless the caller really is the loop that just ticked.
+    pub fn judge(&mut self, world: &World, stats: &WorldStats) -> GateVerdict {
         self.scratch.clear();
         for zone in world.zones() {
             push_zone(zone, &mut self.scratch);
@@ -280,10 +324,20 @@ impl Gate {
         let report = check(&self.scratch, None, &self.config);
         let mut pairs = 0u64;
         let mut depth_mm = 0i64;
+        let mut zone = None;
         for finding in report.findings() {
             if finding.kind == Kind::Interpenetration {
                 pairs += 1;
-                depth_mm = depth_mm.max(finding.amount_mm);
+                if finding.amount_mm > depth_mm {
+                    depth_mm = finding.amount_mm;
+                    // Findings carry body ids, not spaces; the scratch list is
+                    // the bridge. World body ids are unique across zones.
+                    zone = self
+                        .scratch
+                        .iter()
+                        .find(|body| body.id == finding.id)
+                        .map(|body| body.space);
+                }
             }
         }
 
@@ -297,13 +351,27 @@ impl Gate {
             }
             (true, true) => {
                 self.residual += 1;
-                self.worst_residual_mm = self.worst_residual_mm.max(depth_mm);
-                GateVerdict::Residual { pairs, depth_mm }
+                if depth_mm > self.worst_residual_mm {
+                    self.worst_residual_mm = depth_mm;
+                    self.worst_residual_zone = zone;
+                }
+                GateVerdict::Residual {
+                    pairs,
+                    depth_mm,
+                    zone,
+                }
             }
             (true, false) => {
                 self.unexplained += 1;
-                self.worst_unexplained_mm = self.worst_unexplained_mm.max(depth_mm);
-                GateVerdict::Unexplained { pairs, depth_mm }
+                if depth_mm > self.worst_unexplained_mm {
+                    self.worst_unexplained_mm = depth_mm;
+                    self.worst_unexplained_zone = zone;
+                }
+                GateVerdict::Unexplained {
+                    pairs,
+                    depth_mm,
+                    zone,
+                }
             }
         }
     }
@@ -343,27 +411,43 @@ impl Gate {
         self.worst_unexplained_mm
     }
 
-    /// No tick ever ended in a state the solver cannot account for.
+    /// Zone holding the deepest residual overlap ever seen.
+    pub fn worst_residual_zone(&self) -> Option<u64> {
+        self.worst_residual_zone
+    }
+
+    /// Zone holding the deepest unaccounted overlap ever seen.
+    pub fn worst_unexplained_zone(&self) -> Option<u64> {
+        self.worst_unexplained_zone
+    }
+
+    /// Ticks that happened between observations. `0` means every tick was seen.
+    pub fn skipped(&self) -> u64 {
+        self.skipped
+    }
+
+    /// Every tick was seen and none ended in a state the solver cannot account for.
     pub fn is_ok(&self) -> bool {
-        self.residual == 0 && self.unexplained == 0
+        self.residual == 0 && self.unexplained == 0 && self.skipped == 0
     }
 
     /// One line for a log.
     pub fn summary(&self) -> String {
         if self.is_ok() {
             format!(
-                "{} ticks: {} resolved by the solver, no residual overlap",
+                "{} ticks: {} resolved by the solver, no residual overlap, none skipped",
                 self.ticks, self.resolved
             )
         } else {
             format!(
-                "{} ticks: {} resolved, {} residual (worst {} mm), {} unexplained (worst {} mm)",
+                "{} ticks: {} resolved, {} residual (worst {} mm), {} unexplained (worst {} mm), {} skipped",
                 self.ticks,
                 self.resolved,
                 self.residual,
                 self.worst_residual_mm,
                 self.unexplained,
-                self.worst_unexplained_mm
+                self.worst_unexplained_mm,
+                self.skipped
             )
         }
     }

@@ -217,8 +217,8 @@ fn main() {
     let mut gate = Gate::new(config);
     let mut sequence = String::new();
     for _ in 0..12 {
-        let stats = heap.tick(FRAME_NS);
-        let verdict = gate.observe(&heap, &stats);
+        heap.tick(FRAME_NS);
+        let verdict = gate.observe(&heap).expect("a tick was run");
         sequence.push(' ');
         match verdict {
             GateVerdict::Residual { depth_mm, .. } => sequence.push_str(&format!("r{depth_mm}")),
@@ -227,6 +227,14 @@ fn main() {
     }
     println!("gate over a 10-body heap born 10 mm apart:{sequence}");
     println!("gate: {}", gate.summary());
+    println!(
+        "gate worst residual: {} mm in {}",
+        gate.worst_residual_mm(),
+        match gate.worst_residual_zone() {
+            Some(zone) => format!("zone {zone}"),
+            None => "no zone".to_string(),
+        }
+    );
     let clean = gate.ticks() - gate.resolved() - gate.residual() - gate.unexplained();
     assert_eq!(clean, 6, "every tick is classified: {sequence}");
     assert!(gate.resolved() > 0, "the solver did separate the heap");
@@ -236,6 +244,21 @@ fn main() {
         "an early residual stays on the record: {}",
         gate.summary()
     );
+    assert_eq!(gate.skipped(), 0, "the gate saw every tick");
+
+    // Three ticks, one observation. The gate counts what it did not see, and a
+    // gate that skipped ticks cannot certify the run.
+    for _ in 0..3 {
+        heap.tick(FRAME_NS);
+    }
+    let _ = gate.observe(&heap).expect("a tick was run");
+    println!(
+        "gate after a 3-tick gap: skipped {} ({} ticks judged)",
+        gate.skipped(),
+        gate.ticks()
+    );
+    assert_eq!(gate.skipped(), 2);
+    assert!(!gate.is_ok(), "skipped ticks keep the gate red");
 
     // The same overlap with separation switched off. Now nothing pushed, yet the
     // geometry overlaps: `Unexplained`, the state that must never pass a gate.
@@ -243,12 +266,23 @@ fn main() {
     stuck.spawn(1, cube([0, 100, 0], 100), [0, 0, 0], 1);
     stuck.spawn(1, cube([150, 100, 0], 100), [0, 0, 0], 1);
     let mut gate = Gate::new(config);
-    let stats = stuck.tick(FRAME_NS);
-    let verdict = gate.observe(&stuck, &stats);
-    let GateVerdict::Unexplained { pairs, depth_mm } = verdict else {
+    stuck.tick(FRAME_NS);
+    let verdict = gate.observe(&stuck).expect("a tick was run");
+    let GateVerdict::Unexplained {
+        pairs,
+        depth_mm,
+        zone,
+    } = verdict
+    else {
         panic!("expected unexplained, got {verdict:?}");
     };
-    println!("gate with separation off: unexplained {pairs} pair, {depth_mm} mm deep");
+    println!(
+        "gate with separation off: unexplained {pairs} pair, {depth_mm} mm deep in {}",
+        match zone {
+            Some(zone) => format!("zone {zone}"),
+            None => "no zone".to_string(),
+        }
+    );
     assert!(!gate.is_ok());
 
     // What the gate costs, when it is used as a CI/debug gate.
@@ -257,11 +291,13 @@ fn main() {
     let stats = world.last_stats().expect("stats");
     let start = Instant::now();
     for _ in 0..checks {
-        std::hint::black_box(gate.observe(world, &stats));
+        // `observe` would return `None` after the first call (same tick) and
+        // measure a branch; time the judging itself.
+        std::hint::black_box(gate.judge(world, &stats));
     }
     let gate_us = start.elapsed().as_nanos() as f64 / checks as f64 / 1_000.0;
     println!(
-        "gate over {} bodies: {gate_us:.2} us/tick ({:.1}x the check alone)",
+        "gate judge over {} bodies: {gate_us:.2} us/tick ({:.1}x the check alone)",
         world.body_count(),
         gate_us / check_us
     );

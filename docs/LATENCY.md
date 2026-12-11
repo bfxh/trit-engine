@@ -2846,6 +2846,39 @@ Windows 复跑（同一 demo）：37 体 Gate **1.11 µs/tick**、同一份 chec
 - **n=10 的堆仍要 4 tick 才收敛**：Jacobi 的扩散速度与链长成正比。再压下去要么提高默认轮数（16 已经够），要么加松弛因子——没有证据需要，先记着。
 - **仍是立方体近似**：Gate 的深度上限受 `Body` 单一半长限制，与 §5.42.2 同一个缺口。
 
+## 5.45 M1.67：体检器不该接别人递来的账本
+
+### 5.45.1 问题：`observe(world, stats)` 无法证明两个参数属于同一 tick
+
+M1.66 的 `Gate::observe` 要调用方把 `world.tick(..)` 的返回值再递回来。这个签名在 demo 里没问题，在引擎里是个坑：谁都可以把上一 tick 的 `WorldStats` 传进来，Gate 没有任何办法发现。判定结果会错，而且错得很安静——账本和几何对不上，`resolved` / `unexplained` 的结论就是假的。
+
+### 5.45.2 形状：账本由世界自己出，观测量由 Gate 自己数
+
+- `Gate::observe(&mut self, &World) -> Option<GateVerdict>`：stats 从 `World::last_stats()` 读，tick 号从 `World::ticks()` 读。没有 stats（世界还没 tick）返回 `None`；同一个 tick 再调一次也返回 `None`，不重复计数。
+- `Gate::judge(&mut self, &World, &WorldStats)`：保留给**真正刚 tick 完、手里就握着那次返回值**的循环；文档里写明它是逃生口，不是默认入口。
+- **跳过的 tick 会记账**：两次观察之间世界前进了 `n` 个 tick，`skipped += n - 1`。`is_ok()` 现在要求 `residual == 0 && unexplained == 0 && skipped == 0`——一个没看全每一 tick 的闸门不能宣布通过；`summary()` 把 skipped 一起打出来。
+- Gate 在运行中途创建时不追溯历史：第一次观察只记下当前 tick，`skipped` 从 0 开始。
+
+### 5.45.3 区归属：`residual` / `unexplained` 现在说得出是哪个 zone
+
+`GateVerdict::Residual` 与 `Unexplained` 新增 `zone: Option<u64>`，`Gate` 另记 `worst_residual_zone()` / `worst_unexplained_zone()`。映射方式是把 finding 的 body id 在 Gate 自己的体表里查回 zone——世界发的 id 全局唯一，所以这一查是准的；`judge` 如果被喂了跨空间重复 id 的手工体表，会取第一个匹配，文档里写明了这个前提。
+
+### 5.45.4 实测（`--example world_health_demo`，Linux 2 vCPU）
+
+- 12 tick 每 tick `observe`：序列不变（`r23 r11 r5 r3 R R C C…`），`skipped = 0`。
+- 接着连跑 3 tick 只观察 1 次：`skipped = 2`，`is_ok()` 立刻为 false——闸门红着，而不是把两次漏看当作没发生。
+- 区归属：10 体堆全在 zone 1，报 `23 mm in zone 1`；关掉分离的 50 mm 重叠同样报 `zone 1`。
+- 成本：`judge` 37 体 **1.77–1.85 µs/tick**（同一份 check 的 1.1×）；`observe` 只多两次比较和一次 tick 号读取，量不出来。
+
+Windows 复跑：37 体 `judge` **1.17 µs/tick**（1.1×），12 tick 的序列、`skipped = 2` 与 `zone 1` 的读数逐项相同——整数毫米算术，跨平台一致。
+
+### 5.45.5 更正与缺口
+
+- **更正 §5.44 的签名**：`observe(&World, &WorldStats)` 已拆成 `observe(&World)`（推荐）与 `judge(&World, &WorldStats)`（逃生口）。§5.44 的四态表、序列和成本仍然有效，改的只是入口。
+- **跳过的 tick 不能补判**：Gate 只记 `skipped`，没有能力回头重放；要"每一 tick 都证明"只能每一 tick 真的调 `observe`。
+- **仍是一次全量 check**：`observe` 判全世界所有 zone，不做逐区 verdict；区归属只标出最深的那一条，不是每区一份报告。千体以上仍应使用 `Checker::observe_next`。
+- **`judge` 仍可被喂错**：这是有意保留的逃生口，签名本身不防呆；默认路径（`observe`）防住了。
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。
