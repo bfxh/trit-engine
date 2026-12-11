@@ -3474,6 +3474,21 @@ M1.85 让循环拥有八个场景，但只给了一个 `active_scene: usize`—�
 **缺口**：只按场景保存相机位置，朝向仍全局；没有场景存档 / 从磁盘装卸；`Checker::observe_next` 的轮转仍是单世界；`Runtime` 仍不依赖 `trit-check`。
 
 
+#### 5.65 M1.87：多场景看门狗——一帧一区，逐场景轮转
+
+`Checker::observe_set` 一次审完整个 set，适合“这一帧到底干不干净”；但八个场景每帧全量审计不是看门狗，是一笔固定税。单世界的 `observe_next` 早就会轮转，只是它的游标只认一个 `World`。
+
+- `Checker` 增加 `scene_cursor` 与 `last_audit: Option<(usize, usize)>`；`observe_next_set(set, config)` 每次审一个场景的一个 zone，`s` 个场景各 `z` 区时 `s·z` 次覆盖整个 set。`scene_cursor()` 与 `cursor()` 给出下一次的位置，`last_audit()` 说出这一次审的是谁。
+- **空场景不消耗回合**：跳过没有 zone 的场景时不清空已审目标；整个 set 都没有 zone 时返回空报告、游标归零。
+- **相机不在这里**：眼属于某一个场景，set 轮转没有“当前眼”的语义，所以 `camera-inside` 仍由调用方在拥有眼的场景上单独跑。
+- **`cycles` 是完整覆盖数**：八个场景各一区时八次是一轮；只有一个活区时每一次都是一轮（测试把这个语义钉死，避免“轮转次数”与“覆盖次数”混为一谈）。
+- demo：八场景各一区，前五回合干净，第 6 回合（scene 5）报 residual——脏区在自己的回合被看到，不靠全量审计。
+
+**测试账**：+2 体检（四回合逐一访问 `(0,0) (0,1) (1,0) (1,1)` 且脏区在轮到时报出、空场景跳过不耗回合），默认 **466 → 468**、sqlite **471 → 473**。
+
+**缺口**：轮转只按当前 set 的形状走，场景增删后游标可能落在一个已经被移走的槽位（下一次会 clamp，但这一轮覆盖不完整）；没有“每场景预算”（时间/内存）；`Runtime` 仍不依赖 `trit-check`，看门狗仍由调用方每帧调。
+
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。

@@ -99,3 +99,67 @@ fn a_checker_keeps_one_report_per_scene() {
     assert_eq!(checker.scene_reports().len(), 2);
     assert_eq!(checker.full_sweeps(), 2, "one sweep per scene");
 }
+
+#[test]
+fn a_set_rotation_visits_every_scene_zone_once() {
+    let mut set = WorldSet::new();
+    for scene in 0..2 {
+        let index = set.add_scene(2_000);
+        let world = set.get_mut(index).expect("scene");
+        world.spawn(1, cube([scene * 10_000, 100, 0], 100), [0, 0, 0], 1);
+        world.spawn(2, cube([scene * 10_000 + 3_000, 100, 0], 100), [0, 0, 0], 1);
+        if scene == 1 {
+            // Only scene 1 zone 2 is dirty: its two bodies overlap by 100 mm.
+            world.spawn(2, cube([scene * 10_000 + 3_100, 100, 0], 100), [0, 0, 0], 1);
+        }
+    }
+
+    let mut checker = Checker::new();
+    let config = CheckConfig::default();
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        checker.observe_next_set(&set, &config);
+        seen.push(checker.last_audit().expect("an audit"));
+    }
+    assert_eq!(seen, vec![(0, 0), (0, 1), (1, 0), (1, 1)]);
+    assert_eq!(checker.zone_checks(), 4);
+    assert_eq!(
+        checker.cycles(),
+        1,
+        "four turns cover two scenes by two zones"
+    );
+    assert_eq!(checker.scene_cursor(), 0);
+    assert_eq!(checker.cursor(), 0);
+    assert!(
+        !checker.report().is_clean(),
+        "the dirty zone of scene 1 must be caught on its turn"
+    );
+
+    checker.observe_next_set(&set, &config);
+    assert_eq!(checker.last_audit(), Some((0, 0)));
+    assert_eq!(checker.cycles(), 1, "a new cycle has not finished yet");
+}
+
+#[test]
+fn a_set_rotation_skips_empty_scenes() {
+    let mut set = WorldSet::new();
+    let empty = set.add_scene(2_000);
+    let full = set.add_scene(2_000);
+    set.get_mut(full)
+        .expect("scene")
+        .spawn(1, cube([0, 100, 0], 100), [0, 0, 0], 1);
+    assert_eq!(set.get(empty).expect("empty").zones().len(), 0);
+
+    let mut checker = Checker::new();
+    let config = CheckConfig::default();
+    for _ in 0..2 {
+        checker.observe_next_set(&set, &config);
+    }
+    assert_eq!(checker.last_audit(), Some((1, 0)));
+    assert_eq!(checker.zone_checks(), 2, "the empty scene cost no audit");
+    assert_eq!(
+        checker.cycles(),
+        2,
+        "one live zone is one complete coverage per turn"
+    );
+}

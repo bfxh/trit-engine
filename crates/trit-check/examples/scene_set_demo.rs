@@ -74,7 +74,25 @@ fn main() {
         dirty
     );
 
+    // The watchdog variant audits one (scene, zone) per turn. Eight scenes with
+    // one zone each need eight turns; scene 5's heap must surface on its turn.
+    let mut rotation = Checker::new();
+    let mut dirty_turn = None;
+    for _ in 0..8 {
+        rotation.observe_next_set(&set, &CheckConfig::default());
+        if dirty_turn.is_none() && !rotation.report().is_clean() {
+            dirty_turn = rotation.last_audit();
+        }
+    }
+    println!(
+        "rotation: 8 turns covered 8 scenes ({} zone checks, {} cycle), dirty at {:?}",
+        rotation.zone_checks(),
+        rotation.cycles(),
+        dirty_turn
+    );
+
     assert_eq!(gate.worst_at(), Some((5, 1)));
+    assert_eq!(dirty_turn, Some((5, 0)), "scene 5 zone 1 is its only zone");
     assert_eq!(gate.dirty_zones(), 1);
     assert_eq!(dirty, vec![5]);
 }

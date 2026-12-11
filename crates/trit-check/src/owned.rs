@@ -151,6 +151,8 @@ pub struct Checker {
     scene_reports: Vec<Report>,
     health: Health,
     cursor: usize,
+    scene_cursor: usize,
+    last_audit: Option<(usize, usize)>,
     zone_checks: u64,
     full_sweeps: u64,
     cycles: u64,
@@ -187,6 +189,8 @@ impl Checker {
         self.full_sweeps += 1;
         self.cycles += 1;
         self.cursor = 0;
+        self.scene_cursor = 0;
+        self.last_audit = None;
         &self.report
     }
 
@@ -224,6 +228,8 @@ impl Checker {
         }
         self.cycles += 1;
         self.cursor = 0;
+        self.scene_cursor = 0;
+        self.last_audit = None;
         &self.scene_reports
     }
 
@@ -260,6 +266,8 @@ impl Checker {
         }
         self.health.observe(&self.report);
         self.zone_checks += 1;
+        self.scene_cursor = 0;
+        self.last_audit = Some((0, index));
         &self.report
     }
 
@@ -282,8 +290,63 @@ impl Checker {
         let index = self.cursor % zones;
         self.observe_zone(world, index, if index == 0 { camera } else { None }, config);
         self.cursor = (index + 1) % zones;
+        self.scene_cursor = 0;
         if self.cursor == 0 {
             self.cycles += 1;
+        }
+        &self.report
+    }
+
+    /// Audit the next `(scene, zone)` in a set rotation and advance the cursor.
+    ///
+    /// One scene's zone per call: with `s` scenes and `z` zones each, `s·z` calls
+    /// cover the whole set, and a defect in one scene's zone is seen on that
+    /// turn. Empty scenes are skipped without consuming a turn. The camera check
+    /// is never run here — an eye belongs to one scene, so `camera-inside` stays
+    /// the caller's job on the scene that owns the eye.
+    pub fn observe_next_set(&mut self, set: &WorldSet, config: &CheckConfig) -> &Report {
+        let scenes = set.len();
+        if scenes == 0 {
+            self.report = Report::default();
+            self.last_audit = None;
+            self.scene_cursor = 0;
+            self.cursor = 0;
+            return &self.report;
+        }
+
+        let mut scene_index = self.scene_cursor.min(scenes - 1);
+        let mut found = None;
+        for _ in 0..scenes {
+            let world = set.get(scene_index).expect("scene");
+            if !world.zones().is_empty() {
+                found = Some((scene_index, world.zones().len()));
+                break;
+            }
+            scene_index = (scene_index + 1) % scenes;
+            self.cursor = 0;
+        }
+
+        let Some((scene_index, zones)) = found else {
+            self.report = Report::default();
+            self.last_audit = None;
+            self.scene_cursor = 0;
+            self.cursor = 0;
+            return &self.report;
+        };
+
+        let zone_index = self.cursor % zones;
+        let world = set.get(scene_index).expect("scene");
+        self.observe_zone(world, zone_index, None, config);
+        self.last_audit = Some((scene_index, zone_index));
+        if zone_index + 1 == zones {
+            self.cursor = 0;
+            self.scene_cursor = (scene_index + 1) % scenes;
+            if self.scene_cursor == 0 {
+                self.cycles += 1;
+            }
+        } else {
+            self.cursor = zone_index + 1;
+            self.scene_cursor = scene_index;
         }
         &self.report
     }
@@ -321,6 +384,16 @@ impl Checker {
     /// Next zone index a rotation will audit.
     pub fn cursor(&self) -> usize {
         self.cursor
+    }
+
+    /// Next scene index a set rotation will audit.
+    pub fn scene_cursor(&self) -> usize {
+        self.scene_cursor
+    }
+
+    /// The `(scene, zone)` audited by the last call, when it audited one.
+    pub fn last_audit(&self) -> Option<(usize, usize)> {
+        self.last_audit
     }
 }
 
