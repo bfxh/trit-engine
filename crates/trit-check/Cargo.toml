@@ -10,6 +10,7 @@ description = "Scene health checks: interpenetration, ground contact, tunneling,
 
 [dependencies]
 trit-spatial = { path = "../trit-spatial" }
+trit-world = { path = "../trit-world" }
 
 [dev-dependencies]
 trit-kernel = { workspace = true }

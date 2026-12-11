@@ -22,6 +22,8 @@
                         trit-store (L3) · trit-headless (sample)
 ```
 
+`trit-check` 另有第二条箭头指向 `trit-world`（M1.64，见 §7.3）；为了这张图还能读，没画。
+
 箭头是"依赖"，不是"调用顺序"：`swrast` 依赖契约和几何，不依赖运行时；`sim` 依赖几何，不依赖任何上层。
 
 ## 2. 每层负责什么
@@ -37,7 +39,7 @@
 | L2 | `trit-sim` | body 表、扫掠响应、动量交换 | spatial | 帧循环、像素、检查器 |
 | L2 | `trit-world` | zone（场景）、body、静态体、每 tick 重建的网格 | sim · spatial | 帧循环、渲染器、快照 |
 | L3 | `trit-runtime` | 帧循环、状态机、固定步、提交、输入接 tick、拥有世界 | kernel · latency · view-adapter · input · world（生产）/ sim · check（仅测试） | 像素怎么来、按键从哪个设备来 |
-| L3 | `trit-check` | 只看位置的场景体检 | spatial | 帧循环、渲染器 |
+| L3 | `trit-check` | 只看位置的场景体检（可接调用方的体表，也可接循环拥有的世界） | spatial · world | 帧循环、渲染器、怎么 tick |
 | L3 | `trit-store` | Journal / Snapshot / CAS / GC | kernel | 帧内的一切 |
 | L4 | `trit-swrast` | 把 `SceneFrame` 变成真像素 | view-adapter · spatial | body、tick、循环 |
 | — | `trit-headless` | M0 演示（示例，不是层） | kernel | — |
@@ -108,6 +110,7 @@ Boot ──► Running ──► Paused
 
 - **渲染线程还在 `trit-swrast` 里面**（`RenderThread`），和逻辑同进程、同步提交。它解决的是"光栅别占循环"，不是进程隔离；真要分离得先把 `SceneFrame` 变成可跨进程的字节或共享内存。
 - **`trit-check` 认识 `trit-spatial` 的 `Grid`**：它需要宽相位来跑得动，这是"认识几何"，不是"认识动力学"。可以接受，但记在这里。
+- **`trit-check` 也认识 `trit-world` 了**（M1.64）：`check_world` 直接吃 `&World`。方向是 check → world（体检读世界），不是 runtime → check——`Runtime` 仍然不知道检查器存在，帧后的那一次调用属于调用方。代价是 check 的 `Body` 只有立方体半长，世界体的三轴半长被折成最小轴（低报重叠，见 §7.3）。
 - **`trit-store` 和引擎同进程**：它默认不在帧内（快照是帧末的可选动作），但要"存储进程"还差一层 IPC。
 - **输入层只有"一帧输入"，没有设备线程模型**：`InputSource` 是拉取式（`poll(now_ns)`），谁在什么线程上采集、要不要自己的环形缓冲，都没定。真设备仍然走 `ViewBackend::drain_input` / `latest_pointer`；`trit-input` 目前服务于回放、脚本和测试。
 - **世界只有盒子，且串行**：没有球/胶囊/凸包/三角网格；8 个 zone 顺序 tick；网格每 tick 全量重建（128 体约 115 µs/tick，见 §5.41.4），没有睡眠体或脏区增量。
@@ -128,6 +131,14 @@ Boot ──► Running ──► Paused
 - **新 crate `trit-world`（L2）**：zone = 场景，自带 statics、bodies、grid；`tick(dt_ns)` 调 `Sim::step`、把求解器的答案抄回 `Body`、再全量重建该 zone 的网格。body id 是世界级自增，不是 zone 内编号。
 - **运行时侧**：`with_world` / `world` / `world_mut`，`frame_owned(_dt)` 与 `advance_owned_dt`。拥有世界时循环每固定步 tick 一次，并自己生成实例列表；`RuntimeError::NoWorld` 是"要了拥有世界的帧但没有世界"的答案。
 - **守门表**：`("trit-world", &["trit-sim", "trit-spatial"])`，禁止它提 `trit_runtime` / `trit_swrast` / `SceneFrame` / `InstanceSpec`；runtime 的允许依赖加 `trit-world`。
+
+## 7.3 M1.64 实际动了什么：体检接上循环拥有的世界
+
+- **`trit-check::owned`**：`bodies_of(&World) -> Vec<Body>` 与 `check_world(&World, Option<&Camera>, &CheckConfig) -> Report`。zone id 直接当 `space`，`prev_center_mm` 与 `center_mm` 不同才填 `moved_from`（静止体没有"上一帧位置"，不该被 tunnel/teleport 预筛看见）。
+- **单向**：没有把检查结果写回世界的 API；检查器只观察。
+- **不变的部分**：七项判定一行未改，`check(&[Body], …)` 原样保留（M1.50 以来的调用方不受影响）。
+- **守门表**：`("trit-check", &["trit-spatial", "trit-world"])`；`Runtime` 的允许依赖不变，仍然不含 `trit-check`。
+- **两处折衷**：世界体的三轴半长折成最小轴（立方体检查器的固有近似）；两个 zone 同坐标时不报互穿，记 `cross_space_pairs`。
 
 ## 8. 新增一个 crate 的清单
 

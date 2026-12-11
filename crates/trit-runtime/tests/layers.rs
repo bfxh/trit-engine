@@ -37,7 +37,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("trit-world", &["trit-sim", "trit-spatial"]),
     ("trit-store", &["trit-kernel"]),
     ("trit-headless", &["trit-kernel"]),
-    ("trit-check", &["trit-spatial"]),
+    ("trit-check", &["trit-spatial", "trit-world"]),
     (
         "trit-runtime",
         &[

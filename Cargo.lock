@@ -1364,6 +1364,7 @@ dependencies = [
  "trit-runtime",
  "trit-spatial",
  "trit-view-adapter",
+ "trit-world",
 ]
 
 [[package]]

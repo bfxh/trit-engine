@@ -2685,6 +2685,48 @@ frame 8333333
 - **录制格式没有版本迁移**：`trit-input 1` 之外没有 reader，改格式就是改断点。
 - **世界与渲染仍是同进程**：`trit-world` 只保证"渲染器看不到 body"，不保证"渲染器在另一个进程"。
 
+## 5.42 M1.64：体检接上循环拥有的世界
+
+`trit-check` 从 M1.50 起就只认一份 `&[Body]`，而 M1.63 之后 body 表只存在于 `trit-world::World` 里。这一节把两者接上——但**不是**让 `Runtime` 依赖 `trit-check`：那会把 `runtime → check → spatial` 变成帧循环的一部分，分层表当场破。方向只能是 check 认识 world，调用方在帧后调一次。
+
+### 5.42.1 桥的形状（`crates/trit-check/src/owned.rs`）
+
+- `bodies_of(&World) -> Vec<Body>`：按 zone 顺序把世界体翻译成检查体，`zone.id()` 直接当 `space`。
+- `check_world(&World, Option<&Camera>, &CheckConfig) -> Report`：adapter + 原有 `check`，一行接上，不改七项判定的任何一行。
+- **单向**：没有"把检查结果写回世界"的 API。检查器观察，不参与求解。
+- 不给 `Runtime` 加 `check()` 方法：分层表里 `runtime` 的允许依赖是 `kernel·latency·view-adapter·input·world`，`trit-check` 不在其中，且不该在。
+
+### 5.42.2 两处必须写在纸上的不精确
+
+1. **`trit-check::Body` 是立方体，世界体是三轴半长**。adapter 取三轴最小半长——薄板被当成"能塞进去的那个立方体"，方向是**低报**重叠而不是凭空造一个。测试 `a_thin_slab_is_checked_as_the_cube_that_fits_inside_it` 把这个行为钉住，改它会红。
+2. **zone id 就是 space**。两个 zone 在同一坐标上不会被当成互穿，而是记进 `cross_space_pairs`——这是 M1.53 多场景语义的直接延续，不是这一层的新规则。
+
+### 5.42.3 实测（`cargo run --release -p trit-runtime --example world_health_demo`）
+
+4 zone × 8 body = 32 体，250 mm 间距（相邻体共享网格格，宽相位真的会访问配对），120 帧每帧体检一次：
+
+| 项 | 数字 |
+| --- | --- |
+| 干净跑 | `clean over 120 frames`，每帧 20 次配对（合计 2 400），跨空间跳过 46 080 |
+| 注入重叠（两体 150 mm、半长 100） | 1 条 `interpenetration`，深度 **50 mm** |
+| 注入速度（100 m/s、16.7 ms 一步） | 1 条 `tunneling`，**833 mm** |
+| `check_world` 本身（35 体） | Linux **41–74 µs/帧**：0 配对时 41，20 配对/帧时 74（adapter 每帧分配一个 `Vec`，占大头）；Windows 36.4 µs |
+
+demo 里每个缺陷都 `assert`，干净档也 `assert!(health.is_clean())`。Windows 复跑同结构：`2400 pair tests`、50 mm、833 mm、36.4 µs，缺陷读数逐位相同（深度是整数毫米算术）。
+
+### 5.42.4 这一节撞出来的两件"看起来像 bug、其实不是"
+
+- **tick 之后再查，看不到重叠**：求解器在同一个 step 里已经把重叠推开了（第一次跑注入重叠时读数是 0 条互穿、却多了 1 条 `sunk`——被推开的那一方沉进了地面 85 mm）。所以 demo 的注入重叠**在 tick 之前查**；体检接在帧后，本来看到的就是"修好之后的世界"，想抓"谁造成了重叠"得查 tick 前或看 `pushed` 计数。
+- **`pair tests` 可以是 0 而体检仍在跑**：32 体排成 400 mm 间距、半长 100 时，任意两体都不共享 200 mm 的网格格，宽相位一次配对也不访问——`Health` 的 `0 pair tests` 只说明"没有候选对"，逐体的 `sunk`/`floating`/`tunneling` 照跑。demo 因此把间距改成 250 mm，让这个数字有内容。
+
+### 5.42.5 缺口
+
+- **每帧一个 `Vec`**：`bodies_of` 全量分配，没有复用的缓冲；74 µs 里至少一半是它。
+- **立方体近似**：见 §5.42.2，薄板/长条会低报。
+- **没有 tick 前的入口**：想抓"求解器修之前"的状态，目前只能自己在 `world_mut()` 前手动调一次，没有 `pre_tick` 钩子。
+- **检查不进渲染线程**：`check_world` 跑在调用方线程，帧后的几十 µs 算在循环账上；要藏起来得给它一个自己的线程，没做。
+
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。
