@@ -56,7 +56,7 @@ use trit_spatial::{sweep_toi, Aabb, Grid};
 
 mod owned;
 mod scene;
-pub use owned::{bodies_of, check_world};
+pub use owned::{bodies_of, check_world, Checker};
 pub use scene::{Scene, World, WorldFinding, WorldKind, WorldReport};
 
 /// A point or offset in millimetres, integer like the rest of the engine.
@@ -262,6 +262,12 @@ pub struct CheckConfig {
     pub min_eye_mm: i64,
     /// Above this many bodies the broad phase switches from all pairs to a
     /// uniform grid. Small scenes keep the simpler path on purpose.
+    ///
+    /// The default was 24 until M1.65; a measured sweep (§5.43) put the real
+    /// crossover at ~700 bodies for a dense row, because building the grid costs
+    /// more than 20 us until then — 24 made a 131-body audit 13x slower than the
+    /// double loop it was supposed to replace. Workload-dependent, so callers
+    /// that know their shape may still override it.
     pub grid_min_bodies: usize,
     /// Cap on retained findings; the counters still count everything.
     pub max_findings: usize,
@@ -277,7 +283,7 @@ impl Default for CheckConfig {
             tunnel_widths: 2,
             teleport_mm: 5_000,
             min_eye_mm: 300,
-            grid_min_bodies: 24,
+            grid_min_bodies: 768,
             max_findings: 64,
         }
     }
@@ -871,7 +877,12 @@ mod tests {
             })
             .collect();
 
-        let mut config = CheckConfig::default();
+        // Force each broad phase: this test compares the two, it is not a test of
+        // where the default threshold sits (that moved in M1.65, see §5.43).
+        let mut config = CheckConfig {
+            grid_min_bodies: 0,
+            ..CheckConfig::default()
+        };
         let grid = check(&bodies, None, &config);
         config.grid_min_bodies = usize::MAX;
         let naive = check(&bodies, None, &config);

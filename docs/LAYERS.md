@@ -140,6 +140,13 @@ Boot ──► Running ──► Paused
 - **守门表**：`("trit-check", &["trit-spatial", "trit-world"])`；`Runtime` 的允许依赖不变，仍然不含 `trit-check`。
 - **两处折衷**：世界体的三轴半长折成最小轴（立方体检查器的固有近似）；两个 zone 同坐标时不报互穿，记 `cross_space_pairs`。
 
+## 7.4 M1.65 实际动了什么：体检的形状与门槛
+
+- **`trit-check::Checker`**：`observe`（全量）、`observe_zone`（单区）、`observe_next`（游标轮转，一帧一区）。体表 `Vec` 归 checker 所有、稳态复用；`Health`、`zone_checks`、`cycles` 一起给出"查了多少"和"覆盖了几遍"。
+- **没有新层、没有新依赖**：`Checker` 仍在 `trit-check`（L3）里，仍只认识 `spatial · world`；`Runtime` 仍不依赖它。
+- **门槛校准**：`CheckConfig::grid_min_bodies` 24 → 768（实测交叉点 ~700，见 §5.43）。这是纯配置修正，不改变任何判定的语义；测试里比较两条宽相位的用例改成显式强制 `0` / `usize::MAX`，不再依赖默认值。
+- **相机**：轮转时只在循环的第一区查（相机不属于任何 zone）。
+
 ## 8. 新增一个 crate 的清单
 
 1. 在 `crates/trit-runtime/tests/layers.rs` 的 `ALLOWED` 里加一行（写清它允许依赖谁）。

@@ -5,7 +5,7 @@
 //! moved several widths in one tick is caught, and zone ids keep two zones at the
 //! same coordinates from being compared as if they shared a space.
 
-use trit_check::{bodies_of, check_world, CheckConfig, Kind};
+use trit_check::{bodies_of, check_world, CheckConfig, Checker, Kind};
 use trit_spatial::Aabb;
 use trit_world::World;
 
@@ -107,4 +107,86 @@ fn a_thin_slab_is_checked_as_the_cube_that_fits_inside_it() {
     world.spawn(1, slab, [0, 0, 0], 1);
     let bodies = bodies_of(&world);
     assert_eq!(bodies[0].half_mm, 10);
+}
+
+fn zoned_world(zones: u64, per_zone: i64) -> World {
+    let mut world = World::new(2_000);
+    for zone in 0..zones {
+        for i in 0..per_zone {
+            world.spawn(zone, cube([i * 400, 100, 0], 100), [0, 0, 0], 1);
+        }
+    }
+    world
+}
+
+#[test]
+fn the_checker_reuses_its_scratch() {
+    let world = zoned_world(4, 2);
+    let mut checker = Checker::new();
+    checker.observe(&world, None, &CheckConfig::default());
+    let capacity = checker.scratch_capacity();
+    for _ in 0..50 {
+        checker.observe(&world, None, &CheckConfig::default());
+    }
+    assert_eq!(checker.scratch_capacity(), capacity, "capacity grew");
+    assert!(capacity >= world.body_count());
+    assert_eq!(checker.full_sweeps(), 51);
+    assert_eq!(checker.cycles(), 51);
+}
+
+#[test]
+fn rotating_check_visits_each_zone_once_per_cycle() {
+    let world = zoned_world(4, 2);
+    let mut checker = Checker::new();
+    for _ in 0..8 {
+        checker.observe_next(&world, None, &CheckConfig::default());
+    }
+    assert_eq!(checker.zone_checks(), 8);
+    assert_eq!(checker.cycles(), 2);
+    assert_eq!(checker.cursor(), 0);
+    assert!(checker.health().is_clean());
+}
+
+#[test]
+fn a_defect_is_caught_on_its_zone_turn() {
+    let mut world = zoned_world(4, 2);
+    world.spawn(2, cube([0, 100, 3_000], 100), [0, 0, 0], 1);
+    world.spawn(2, cube([150, 100, 3_000], 100), [0, 0, 0], 1);
+
+    let mut checker = Checker::new();
+    let mut caught = None;
+    for turn in 0..4 {
+        let report = checker.observe_next(&world, None, &CheckConfig::default());
+        let found = report.count(Kind::Interpenetration);
+        if found > 0 && caught.is_none() {
+            caught = Some(turn);
+        }
+        if turn < 2 {
+            assert_eq!(found, 0, "turn {turn} saw zone {}", turn);
+        }
+    }
+    assert_eq!(caught, Some(2), "zone 2 is audited on the third turn");
+}
+
+#[test]
+fn a_whole_world_audit_sees_every_zone_at_once() {
+    let mut world = zoned_world(4, 2);
+    world.spawn(1, cube([0, 100, 3_000], 100), [0, 0, 0], 1);
+    world.spawn(1, cube([150, 100, 3_000], 100), [0, 0, 0], 1);
+
+    let mut checker = Checker::new();
+    let report = checker.observe(&world, None, &CheckConfig::default());
+    assert_eq!(report.count(Kind::Interpenetration), 1);
+    assert_eq!(report.bodies(), world.body_count() as u64);
+    assert_eq!(checker.zone_checks(), 4);
+}
+
+#[test]
+fn rotating_check_on_an_empty_world_is_quiet() {
+    let world = World::new(2_000);
+    let mut checker = Checker::new();
+    let report = checker.observe_next(&world, None, &CheckConfig::default());
+    assert_eq!(report.bodies(), 0);
+    assert_eq!(checker.zone_checks(), 0);
+    assert!(checker.health().is_clean());
 }
