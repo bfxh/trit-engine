@@ -203,8 +203,12 @@ fn every_space_stops_at_its_own_wall() {
             "statics did not change, no rebuild"
         );
         for mover in sim_space.movers() {
-            assert!(mover.was_blocked(), "space {space} mover {}", mover.id());
+            // The wall takes the millimetres and then the velocity (M1.60), so by
+            // the last tick a stopped body asks for nothing and `was_blocked` is
+            // false: the position is what proves it was stopped.
             assert_eq!(mover.body().max[0], 3_000 - 1, "1 mm skin");
+            assert_eq!(mover.velocity(), [0, 0, 0], "the wall ate the velocity");
+            assert!(!mover.was_blocked(), "nothing left to ask for");
             assert_eq!(mover.last().pushed_mm, 0);
         }
         let health = &run.health[space as usize];

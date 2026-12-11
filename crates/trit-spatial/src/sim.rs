@@ -27,6 +27,7 @@ pub struct Mover {
     body: Aabb,
     prev: Aabb,
     velocity_mm_s: [i64; 3],
+    mass: u32,
     asked: [i64; 3],
     /// What the body sweep allowed, before statics had their say.
     plan: [i64; 3],
@@ -52,6 +53,11 @@ impl Mover {
     /// Velocity, millimetres per second.
     pub fn velocity(&self) -> [i64; 3] {
         self.velocity_mm_s
+    }
+
+    /// Mass used when this body trades momentum with another (0 = immovable).
+    pub fn mass(&self) -> u32 {
+        self.mass
     }
 
     /// What the last step did to this mover.
@@ -148,9 +154,21 @@ impl SpaceSim {
         self
     }
 
-    /// Add a mover. Ids are the caller's; duplicates are allowed but make
-    /// [`SpaceSim::mover`] return the first one.
+    /// Add a mover with mass 1. Ids are the caller's; duplicates are allowed but
+    /// make [`SpaceSim::mover`] return the first one.
     pub fn add_body(&mut self, id: u64, body: Aabb, velocity_mm_s: [i64; 3]) -> &mut Self {
+        self.add_body_mass(id, body, velocity_mm_s, 1)
+    }
+
+    /// Add a mover with an explicit mass. `0` means immovable: it still moves if
+    /// it has velocity, but it never loses or gains any of it in a collision.
+    pub fn add_body_mass(
+        &mut self,
+        id: u64,
+        body: Aabb,
+        velocity_mm_s: [i64; 3],
+        mass: u32,
+    ) -> &mut Self {
         let empty = MoveResult {
             from: body,
             to: body,
@@ -164,6 +182,7 @@ impl SpaceSim {
             body,
             prev: body,
             velocity_mm_s,
+            mass,
             asked: [0; 3],
             plan: [0; 3],
             last: empty,
@@ -175,6 +194,16 @@ impl SpaceSim {
     pub fn set_velocity(&mut self, id: u64, velocity_mm_s: [i64; 3]) -> bool {
         if let Some(mover) = self.movers.iter_mut().find(|mover| mover.id == id) {
             mover.velocity_mm_s = velocity_mm_s;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Change a mover's mass.
+    pub fn set_mass(&mut self, id: u64, mass: u32) -> bool {
+        if let Some(mover) = self.movers.iter_mut().find(|mover| mover.id == id) {
+            mover.mass = mass;
             true
         } else {
             false
@@ -209,6 +238,7 @@ impl SpaceSim {
         push_passes: u8,
         swept: bool,
         sweep_passes: u8,
+        impulses: bool,
     ) -> SpaceStats {
         self.ensure_grid();
         let mut stats = SpaceStats::default();
@@ -218,7 +248,9 @@ impl SpaceSim {
             mover.plan = mover.asked;
         }
         if swept {
-            stats.clamped = self.swept_pass(sweep_passes);
+            let (clamped, impulses) = self.swept_pass(sweep_passes, impulses);
+            stats.clamped = clamped;
+            stats.impulses = impulses;
         }
         let Self {
             grid,
@@ -229,6 +261,14 @@ impl SpaceSim {
         for mover in movers.iter_mut() {
             mover.last = slider.slide(grid, mover.prev, mover.plan, max_slides);
             mover.body = mover.last.to;
+            // A static eats the velocity it blocked, not just the millimetres.
+            // Without this a body pressed against a wall keeps reporting speed it
+            // never spends, and the next push it receives starts from a lie.
+            for axis in 0..3 {
+                if mover.plan[axis] != 0 && mover.last.delta[axis] != mover.plan[axis] {
+                    mover.velocity_mm_s[axis] = 0;
+                }
+            }
             stats.bodies += 1;
             stats.slides += u64::from(mover.last.slides);
             stats.pushed_mm += mover.last.pushed_mm;
@@ -255,9 +295,11 @@ impl SpaceSim {
     ///   extra pass re-measures against the plans the previous pass produced, which
     ///   is one link of chain per pass — the same budget story as the
     ///   depenetration passes.
-    /// - **Both sides lose their share.** Closing head-on at 3 600 mm/step, both
-    ///   movers stop; there is no momentum transfer and neither pushes the other
-    ///   along.
+    /// - **Positions are split evenly, momentum is not.** Both sides lose their
+    ///   share of the step, so a 1 kg body stops a 9 kg one just as well as the
+    ///   other way round. What speeds are left afterwards is a separate question,
+    ///   answered by [`Self::apply_impulse`]: an inelastic exchange weighted by
+    ///   mass, which is what makes a pusher push instead of merely stop.
     /// - **Touching blocks, overlapping does not.** A pair that is already touching
     ///   reports a time of impact of zero; that is a hard stop, not a pass. A pair
     ///   that is already *inside* each other is left to the depenetration pass,
@@ -266,11 +308,12 @@ impl SpaceSim {
     ///   path `move_and_slide` would take, because that path is only known after
     ///   statics are resolved. A body sliding along a wall is therefore stopped
     ///   by things it would have slid past.
-    fn swept_pass(&mut self, passes: u8) -> u64 {
+    fn swept_pass(&mut self, passes: u8, impulses: bool) -> (u64, u64) {
         if self.movers.len() < 2 || passes == 0 {
-            return 0;
+            return (0, 0);
         }
         let mut touched = vec![false; self.movers.len()];
+        let mut impulse_count = 0;
         for _ in 0..passes {
             self.mover_grid.clear();
             for mover in &self.movers {
@@ -284,6 +327,8 @@ impl SpaceSim {
             // Per mover: the smallest time of impact, and the axis it arrived through.
             let mut limit = vec![1.0f32; self.movers.len()];
             let mut face = vec![usize::MAX; self.movers.len()];
+            // Pairs that arrive inside this pass, for the momentum exchange.
+            let mut contacts: Vec<(usize, usize, usize)> = Vec::new();
             for (ia, ib) in pairs {
                 let (ia, ib) = (ia as usize, ib as usize);
                 let (a, b) = (&self.movers[ia], &self.movers[ib]);
@@ -306,6 +351,9 @@ impl SpaceSim {
                         continue;
                     }
                     t = 0.0;
+                }
+                if t < 1.0 {
+                    contacts.push((ia, ib, axis));
                 }
                 if t < limit[ia] {
                     limit[ia] = t;
@@ -331,11 +379,57 @@ impl SpaceSim {
                 touched[index] = true;
                 any = true;
             }
+            if impulses {
+                for (ia, ib, axis) in contacts {
+                    impulse_count += u64::from(self.apply_impulse(ia, ib, axis));
+                }
+            }
             if !any {
                 break;
             }
         }
-        touched.iter().filter(|touched| **touched).count() as u64
+        let clamped = touched.iter().filter(|touched| **touched).count() as u64;
+        (clamped, impulse_count)
+    }
+
+    /// Trade normal velocity between two bodies that just met: one inelastic
+    /// exchange weighted by mass, no restitution, no friction.
+    ///
+    /// Only the component along the face they met through changes; the rest of
+    /// each velocity survives, so a body shoved sideways keeps sliding. Mass 0 is
+    /// infinite: it keeps its velocity and the other side matches it. Returns
+    /// whether anything happened — a pair already separating is left alone, which
+    /// is also what stops the repeated passes from trading the same contact twice.
+    fn apply_impulse(&mut self, ia: usize, ib: usize, axis: usize) -> bool {
+        let (a, b) = (&self.movers[ia], &self.movers[ib]);
+        let (ma, mb) = (a.mass, b.mass);
+        if ma == 0 && mb == 0 {
+            return false;
+        }
+        // Which side is `a` on? That decides which sign of motion closes the gap.
+        let sign: i64 = if a.prev.center()[axis] <= b.prev.center()[axis] {
+            1
+        } else {
+            -1
+        };
+        let va = a.velocity_mm_s[axis];
+        let vb = b.velocity_mm_s[axis];
+        if (va - vb) * sign <= 0 {
+            return false;
+        }
+        // The immovable side dictates: mass 0 keeps its velocity and the other
+        // side takes it, which is exactly "a wall made of a body".
+        let common = if ma == 0 {
+            va
+        } else if mb == 0 {
+            vb
+        } else {
+            let total = ma as i128 + mb as i128;
+            ((ma as i128 * va as i128 + mb as i128 * vb as i128) / total) as i64
+        };
+        self.movers[ia].velocity_mm_s[axis] = common;
+        self.movers[ib].velocity_mm_s[axis] = common;
+        true
     }
 
     /// Separate movers that ended the step overlapping, then push them back out
@@ -421,6 +515,8 @@ pub struct SpaceStats {
     pub pushed: u64,
     /// Movers a body sweep cut short this step.
     pub clamped: u64,
+    /// Momentum exchanges applied between bodies this step.
+    pub impulses: u64,
 }
 
 /// What the whole world did in one step.
@@ -440,6 +536,8 @@ pub struct StepStats {
     pub pushed: u64,
     /// Movers a body sweep cut short.
     pub clamped: u64,
+    /// Momentum exchanges applied between bodies.
+    pub impulses: u64,
 }
 
 impl StepStats {
@@ -451,6 +549,7 @@ impl StepStats {
         self.blocked += space.blocked;
         self.pushed += space.pushed;
         self.clamped += space.clamped;
+        self.impulses += space.impulses;
     }
 }
 
@@ -462,6 +561,7 @@ pub struct Sim {
     push_passes: u8,
     swept: bool,
     sweep_passes: u8,
+    impulses: bool,
     spaces: Vec<SpaceSim>,
 }
 
@@ -474,6 +574,7 @@ impl Sim {
             push_passes: 2,
             swept: true,
             sweep_passes: 3,
+            impulses: true,
             spaces: Vec::new(),
         }
     }
@@ -506,6 +607,20 @@ impl Sim {
     /// Sweep passes per step.
     pub fn sweep_passes(&self) -> u8 {
         self.sweep_passes
+    }
+
+    /// Turn the momentum exchange on or off (on by default).
+    ///
+    /// Off is the M1.59 behaviour: bodies stop each other dead and keep their own
+    /// velocities, so nothing is ever pushed. Kept for A/B numbers.
+    pub fn with_impulses(mut self, impulses: bool) -> Self {
+        self.impulses = impulses;
+        self
+    }
+
+    /// Whether contacts trade momentum.
+    pub fn impulses(&self) -> bool {
+        self.impulses
     }
 
     /// Contacts resolved per mover per step (default 4: a corner needs 2).
@@ -567,14 +682,17 @@ impl Sim {
     /// rebuild per space.
     pub fn step(&mut self, dt_ns: u64) -> StepStats {
         let mut stats = StepStats::default();
-        let (max_slides, push_passes, swept, sweep_passes) = (
-            self.max_slides,
-            self.push_passes,
-            self.swept,
-            self.sweep_passes,
-        );
+        let (max_slides, push_passes) = (self.max_slides, self.push_passes);
+        let (swept, sweep_passes, impulses) = (self.swept, self.sweep_passes, self.impulses);
         for space in &mut self.spaces {
-            stats.add(space.step(dt_ns, max_slides, push_passes, swept, sweep_passes));
+            stats.add(space.step(
+                dt_ns,
+                max_slides,
+                push_passes,
+                swept,
+                sweep_passes,
+                impulses,
+            ));
         }
         stats
     }
@@ -659,7 +777,9 @@ mod tests {
         }
         let mover = sim.space(7).expect("space").mover(1).expect("mover");
         assert_eq!(mover.body().max[0], 3_000 - SKIN_MM);
-        assert!(mover.was_blocked());
+        // M1.60: the wall took the velocity too, so the body stops asking.
+        assert_eq!(mover.velocity(), [0, 0, 0]);
+        assert!(!mover.was_blocked(), "nothing left to ask for");
         assert_eq!(mover.last().pushed_mm, 0);
     }
 
@@ -790,20 +910,89 @@ mod tests {
     }
 
     #[test]
-    fn a_still_body_blocks_a_fast_one_and_does_not_move() {
+    fn an_immovable_body_blocks_a_fast_one_and_does_not_move() {
         let mut sim = Sim::new(2_000);
         sim.space_mut(1)
-            .add_body(1, Aabb::cube([0, 500, 0], 150), fast())
-            .add_body(2, Aabb::cube([1_000, 500, 0], 150), [0, 0, 0]);
+            .add_body(1, Aabb::cube([0, 500, 0], 150), fast());
+        sim.space_mut(1)
+            .add_body_mass(2, Aabb::cube([1_000, 500, 0], 150), [0, 0, 0], 0);
         for _ in 0..4 {
             sim.step(STEP_120);
         }
         let space = sim.space(1).expect("space");
         let a = space.mover(1).expect("a").body();
         let b = space.mover(2).expect("b").body();
-        assert_eq!(b.center(), [1_000, 500, 0], "the still body never moves");
+        assert_eq!(b.center(), [1_000, 500, 0], "mass 0 never moves");
         assert_eq!(a.center()[0], 1_000 - 150 - 150 - SKIN_MM);
         assert!(a.center()[0] < 1_000, "it never got past the blocker");
+        let still = space.mover(2).expect("b");
+        assert_eq!(still.velocity(), [0, 0, 0], "and it keeps its velocity");
+        let pusher = space.mover(1).expect("a");
+        assert_eq!(pusher.velocity(), [0, 0, 0], "the pusher is stopped dead");
+    }
+
+    #[test]
+    fn a_pusher_moves_the_body_it_hits() {
+        // Equal masses, inelastic: 1 800 mm/step splits into 900 each, and the
+        // pair then travels together — this is the whole point of the impulse.
+        let mut sim = Sim::new(2_000);
+        sim.space_mut(1)
+            .add_body(1, Aabb::cube([0, 500, 0], 150), fast())
+            .add_body(2, Aabb::cube([1_000, 500, 0], 150), [0, 0, 0]);
+        let first = sim.step(STEP_120);
+        assert_eq!(first.impulses, 1);
+        let space = sim.space(1).expect("space");
+        assert_eq!(space.mover(1).expect("a").velocity()[0], 108_000);
+        assert_eq!(space.mover(2).expect("b").velocity()[0], 108_000);
+        // The pair is touching (to the skin) and the box has not moved yet: the
+        // exchange pays out on the next step.
+        let box_before = space.mover(2).expect("b").body().center()[0];
+        assert_eq!(box_before, 1_000);
+        for _ in 0..3 {
+            sim.step(STEP_120);
+        }
+        let space = sim.space(1).expect("space");
+        let a = space.mover(1).expect("a").body();
+        let b = space.mover(2).expect("b").body();
+        assert!(
+            b.center()[0] > 2_000,
+            "the box was pushed: {}",
+            b.center()[0]
+        );
+        assert_eq!(
+            b.min[0] - a.max[0],
+            SKIN_MM,
+            "and the pusher stayed in contact instead of overlapping"
+        );
+    }
+
+    #[test]
+    fn a_heavy_body_takes_less_of_the_velocity() {
+        let mut sim = Sim::new(2_000);
+        sim.space_mut(1)
+            .add_body(1, Aabb::cube([0, 500, 0], 150), fast());
+        sim.space_mut(1)
+            .add_body_mass(2, Aabb::cube([1_000, 500, 0], 150), [0, 0, 0], 9);
+        let stats = sim.step(STEP_120);
+        assert_eq!(stats.impulses, 1);
+        let space = sim.space(1).expect("space");
+        // (1·1 800 + 9·0) / 10 = 180 mm/s common speed.
+        assert_eq!(space.mover(1).expect("a").velocity()[0], 21_600);
+        assert_eq!(space.mover(2).expect("b").velocity()[0], 21_600);
+    }
+
+    #[test]
+    fn turning_impulses_off_gives_the_m159_behaviour_back() {
+        let mut sim = Sim::new(2_000).with_impulses(false);
+        assert!(!sim.impulses());
+        sim.space_mut(1)
+            .add_body(1, Aabb::cube([0, 500, 0], 150), fast())
+            .add_body(2, Aabb::cube([1_000, 500, 0], 150), [0, 0, 0]);
+        let stats = sim.step(STEP_120);
+        assert_eq!(stats.impulses, 0);
+        let space = sim.space(1).expect("space");
+        assert_eq!(space.mover(1).expect("a").velocity()[0], 216_000);
+        assert_eq!(space.mover(2).expect("b").velocity()[0], 0);
     }
 
     #[test]
