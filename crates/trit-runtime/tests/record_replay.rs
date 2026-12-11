@@ -49,6 +49,12 @@ fn key(id: u64) -> InputEvent {
 #[derive(Debug, PartialEq)]
 struct Summary {
     events: u64,
+    /// Raw yaw target: a pure function of the recorded deltas. This is what the
+    /// recording promises to reproduce exactly.
+    yaw_target_deg: f32,
+    /// Smoothed pose yaw. It lags the target by the camera's own smoothing, and
+    /// the lag depends on how many ticks the playing loop ran between polls — so
+    /// it is compared with a tolerance, not for equality.
     yaw_deg: f32,
 }
 
@@ -81,6 +87,7 @@ fn drive_a() -> (Record, Summary) {
 
     let summary = Summary {
         events,
+        yaw_target_deg: rt.drive().yaw_target_deg(),
         yaw_deg: rt.drive().pose().yaw_deg,
     };
     let _ = steps;
@@ -94,12 +101,13 @@ fn drive_b(record: Record) -> Summary {
     let mut replay = record.replay();
     let mut events = 0u64;
 
-    // Poll on the loop's own clock, like a game would: the recording plays out at
-    // its recorded pace instead of being injected at synthetic timestamps (which
-    // the marker order check would rightly reject).
+    // Poll on the loop's own clock, like a game would, but one recorded frame at a
+    // time: folding two frames into one poll is correct for live playback and
+    // changes f32 rounding, so it cannot be asked to reproduce the recording bit
+    // for bit.
     let mut frames = 0u32;
     while !replay.finished() {
-        let input = replay.poll(rt.host_ns_now());
+        let input = replay.poll_one(rt.host_ns_now());
         rt.frame_with_input_dt(&mut backend, input, none, CLEAR, FRAME_NS, |_, step| {
             events += step.events.len() as u64;
         })
@@ -111,6 +119,7 @@ fn drive_b(record: Record) -> Summary {
 
     Summary {
         events,
+        yaw_target_deg: rt.drive().yaw_target_deg(),
         yaw_deg: rt.drive().pose().yaw_deg,
     }
 }
@@ -135,8 +144,12 @@ fn a_text_recording_replays_into_the_same_session() {
     let b = drive_b(parsed);
     assert_eq!(b.events, a.events, "every event, once");
     assert_eq!(a.events, (FRAMES * 2) as u64);
+    assert_eq!(
+        b.yaw_target_deg, a.yaw_target_deg,
+        "one recorded frame at a time must replay the target exactly"
+    );
     assert!(
-        (b.yaw_deg - a.yaw_deg).abs() < 1e-4,
+        (b.yaw_deg - a.yaw_deg).abs() < 0.01,
         "yaw {} vs recorded {}",
         b.yaw_deg,
         a.yaw_deg

@@ -33,7 +33,7 @@
 //!   100 mm door would otherwise be checked as a 50 mm cube and every body inside
 //!   it would be missed.
 
-use trit_world::{World, Zone};
+use trit_world::{World, Zone, ZoneSolve};
 
 use crate::{
     check_bounded, Body, Bounds, Camera, CheckConfig, Health, Kind, Point, Report, StaticBody,
@@ -377,6 +377,20 @@ pub struct ZoneGate {
     pub zone: u64,
     /// That zone's verdict.
     pub verdict: GateVerdict,
+    /// The solver counters this verdict was judged against. Carried here so a
+    /// "residual in zone 3" line can say how hard that zone tried, without the
+    /// caller reaching back into a world that has already ticked again.
+    pub solve: ZoneSolve,
+}
+
+impl ZoneGate {
+    /// Depenetration this zone applied in the judged step, millimetres.
+    ///
+    /// Zero with a dirty verdict is the interesting shape: geometry overlaps and
+    /// the solver did not push there at all.
+    pub fn pushed_mm(&self) -> i64 {
+        self.solve.pushed_mm
+    }
 }
 
 #[derive(Debug)]
@@ -396,6 +410,7 @@ pub struct Gate {
     skipped: u64,
     worst_residual_zone: Option<u64>,
     worst_unexplained_zone: Option<u64>,
+    worst_zone: Option<u64>,
     zones: Vec<ZoneGate>,
 }
 
@@ -424,6 +439,7 @@ impl Gate {
             skipped: 0,
             worst_residual_zone: None,
             worst_unexplained_zone: None,
+            worst_zone: None,
             zones: Vec::new(),
         }
     }
@@ -492,9 +508,8 @@ impl Gate {
                     depth_mm = depth_mm.max(finding.amount_mm);
                 }
             }
-            let pushed = world
-                .zone_solve(zone.id())
-                .is_some_and(|solve| solve.pushed > 0);
+            let solve = world.zone_solve(zone.id()).unwrap_or_default();
+            let pushed = solve.pushed > 0;
             let verdict = if outside > 0 {
                 GateVerdict::OutOfBounds {
                     bodies: outside,
@@ -531,9 +546,11 @@ impl Gate {
             self.zones.push(ZoneGate {
                 zone: zone.id(),
                 verdict,
+                solve,
             });
             if severity(&verdict) > worst.as_ref().map_or((0, 0, 0), severity) {
                 worst = Some(verdict);
+                self.worst_zone = Some(zone.id());
             }
         }
         self.ticks += 1;
@@ -559,6 +576,20 @@ impl Gate {
             .iter()
             .filter(|zone| !zone.verdict.is_ok())
             .count() as u64
+    }
+
+    /// Zone whose verdict carried the last judged tick.
+    ///
+    /// The overall verdict is the worst zone's, and this says which one: a
+    /// "residual" line that does not name a zone makes the caller guess among
+    /// eight scenes.
+    pub fn worst_zone(&self) -> Option<u64> {
+        self.worst_zone
+    }
+
+    /// One zone's line from the last judged tick.
+    pub fn zone(&self, zone: u64) -> Option<&ZoneGate> {
+        self.zones.iter().find(|gate| gate.zone == zone)
     }
 
     /// Bodies the internal body list can hold without reallocating.

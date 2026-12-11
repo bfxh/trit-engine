@@ -322,8 +322,19 @@ fn main() {
             GateVerdict::Unexplained { depth_mm, .. } => format!(", {depth_mm} mm untouched"),
             _ => String::new(),
         };
-        println!("  zone {}: {}{detail}", zone.zone, zone.verdict.name());
+        println!(
+            "  zone {}: {}{detail} (pushed {} bodies, {} mm)",
+            zone.zone,
+            zone.verdict.name(),
+            zone.solve.pushed,
+            zone.pushed_mm()
+        );
     }
+    println!(
+        "  worst zone: {}",
+        gate.worst_zone()
+            .map_or("none".to_string(), |zone| zone.to_string())
+    );
     let zone_text = match verdict {
         GateVerdict::Residual {
             zone: Some(zone), ..

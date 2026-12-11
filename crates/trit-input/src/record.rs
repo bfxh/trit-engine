@@ -241,6 +241,29 @@ impl Replay {
 
 impl InputSource for Replay {
     fn poll(&mut self, now_ns: u64) -> InputFrame {
+        self.take(now_ns, false)
+    }
+}
+
+impl Replay {
+    /// Play back exactly one recorded frame, never folding two together.
+    ///
+    /// [`InputSource::poll`] folds everything that came due into one report, the
+    /// same way a device poll does. That is right for real-time playback, but it
+    /// changes floating-point rounding: four 0.25 px reports summed then scaled is
+    /// not bit-identical to four 0.25 px reports scaled one at a time. A
+    /// deterministic replay — the "record it and get the same camera back" test —
+    /// wants the recording's own frame boundaries, so this entry consumes at most
+    /// one frame per call and leaves the rest queued even if they are due.
+    ///
+    /// Frames that are not due yet still return an empty frame, so a loop that
+    /// runs faster than the recording simply idles some frames instead of
+    /// skipping input.
+    pub fn poll_one(&mut self, now_ns: u64) -> InputFrame {
+        self.take(now_ns, true)
+    }
+
+    fn take(&mut self, now_ns: u64, one: bool) -> InputFrame {
         // The replay starts when it is first polled: the recording's own start time
         // maps onto `now_ns`, so a session recorded in a process five seconds old
         // still plays from the beginning of a fresh one.
@@ -250,7 +273,11 @@ impl InputSource for Replay {
         let mut events = Vec::new();
         let mut pointer: Option<PointerSample> = None;
         let mut dropped = 0u64;
+        let mut taken = 0usize;
         while let Some(recorded) = self.frames.get(self.next) {
+            if one && taken == 1 {
+                break;
+            }
             let due_at = recorded
                 .at_ns
                 .saturating_sub(recorded_ns)
@@ -278,6 +305,7 @@ impl InputSource for Replay {
                 });
             }
             self.next += 1;
+            taken += 1;
         }
         InputFrame {
             events,
@@ -285,9 +313,7 @@ impl InputSource for Replay {
             dropped,
         }
     }
-}
 
-impl Replay {
     /// Shift a recorded device timestamp onto the replaying loop's clock.
     fn rebased(&self, sample: PointerSample) -> PointerSample {
         let Some((recorded_ns, loop_ns)) = self.rebase else {

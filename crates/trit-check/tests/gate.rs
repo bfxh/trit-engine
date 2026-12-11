@@ -253,8 +253,25 @@ fn a_push_in_one_zone_does_not_excuse_overlap_in_another() {
         panic!("zone 2 still overlaps: {verdict:?}");
     };
     assert_eq!(zone, Some(2), "the residual belongs to zone 2");
+    assert_eq!(gate.worst_zone(), Some(2), "the worst line names its zone");
     assert_eq!(gate.dirty_zones(), 1);
     assert_eq!(gate.residual(), 1, "one tick, counted once");
+
+    // Each line carries the counters it was judged against, so "zone 2 is dirty"
+    // can be read next to "zone 2 pushed 0 mm" without asking the world again.
+    let one = gate.zone(1).expect("zone 1");
+    assert!(one.solve.pushed > 0, "zone 1 separated its pair");
+    assert!(one.pushed_mm() > 0);
+    let two = gate.zone(2).expect("zone 2");
+    assert_eq!(
+        two.solve.pushed,
+        world.zone_solve(2).expect("zone 2").pushed
+    );
+    assert_eq!(
+        two.pushed_mm(),
+        world.zone_solve(2).expect("zone 2").pushed_mm
+    );
+    assert!(gate.zone(9).is_none());
 }
 
 #[test]

@@ -70,6 +70,8 @@ pub use owned::{
     bodies_of, bounds_of, check_world, statics_of, Checker, Gate, GateVerdict, ZoneGate,
 };
 pub use scene::{Scene, World, WorldFinding, WorldKind, WorldReport};
+/// The solver counters a zone's verdict was judged against.
+pub use trit_world::ZoneSolve;
 
 /// A point or offset in millimetres, integer like the rest of the engine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
