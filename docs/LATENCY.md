@@ -2056,6 +2056,101 @@ paced 臂在 Windows 上**看不出收益**：光栅 7.26 ms 本来就塞得进 
 - 复跑：`cargo run --release -p trit-swrast --example render_toggle_demo`
   （`TRIT_TOGGLE_{FRAMES,W,H,OFF_FROM,OFF_TO,SIM_MS}`）。
 
+## 5.33 碰撞响应：move_and_slide（M1.55）
+
+§5.30 的 sweep 只回答“这一步先撞哪里”，不回答“撞了之后人在哪”。运行时里如果还是
+`pos += v * dt`，1800 mm 的一步会整步穿过 500 mm 的薄墙；`trit-check` 的 `pass-through`
+能看到它（sweep 预筛 + 实证），但帧循环里没有任何东西让它停下。这一节补的就是那一步。
+
+### 接口
+
+```text
+move_and_slide(&grid, start: Aabb, delta: [i64; 3], max_slides: u8) -> MoveResult
+    MoveResult { from, to, delta, slides, pushed_mm, hit }
+Slider::new() / slider.slide(&grid, start, delta, max_slides)   // 复用查询缓冲
+SKIN_MM = 1                                                     // 停在墙面前 1 mm
+```
+
+全整数毫米，与 `Aabb`/`Grid` 同一套坐标；`to` 就是这一帧该写回去的位置。
+
+### 算法
+
+一个循环，最多 `max_slides` 次接触：
+
+- **扫**：把 `pos` 与本步终点并起来、外扩 1 mm，拿到“这一整步扫过的盒子”，用 Minkowski
+  放大后的 `Ray::hit_axis` 取最近命中（`t <= 1`），同时拿到命中的是哪条轴。
+- **吃轴**：把那条轴的位移砍到接触前 `SKIN_MM`，其它两条轴原样保留，继续下一轮。
+- **目的地守卫**：如果本步终点已经和某个 AABB 重叠，即使 sweep 没命中（贴着面平行移动、
+  或已经被推到了面里），也把最短分离轴砍掉。少了这一条，沿贴合面滑动会一寸寸蹭进墙。
+- **角落**：两条轴在同一刻接触时，`park_flush` 把每个贴合面各退 1 mm、并把该轴从剩余位移
+  里清零，避免下一轮在角落里来回抖。
+- **起点就在里面**：`depenetrate` 最多 4 轮沿最短分离轴推出来，推了多少记在 `pushed_mm`。
+- **防死循环**：某条轴的剩余位移为 0 就放弃该轴；`max_slides` 用尽就带着剩余位移停在原地。
+
+### 数字：2000 个 mover 冲 500 面薄墙
+
+`slide_demo` 场景 A：2000 个 150 mm 立方体、500 面 500 mm 厚墙、一步 1800 mm，起点与终点
+都在空处。
+
+| 做法 | 穿到墙后 | 终态重叠 | 一步耗时 | 放弃的步长 |
+| --- | --- | --- | --- | --- |
+| 直接积分 | **2000 / 2000** | 0 | — | 0 |
+| `move_and_slide` | **0** | 0 | **630 ns/mover**（复用缓冲；新缓冲 672） | 1051 mm / 1800 |
+
+第二列是这一节最该记住的一行：**直接积分之后逐帧检查一个都查不出来**，因为 mover 已经
+落在墙后面、和墙不再重叠。§5.30 说的“sweep 才看得见”在运行时这一侧同样成立，只是换成了
+“响应才防得住”。
+
+### 数字：贴着墙滑 60 帧
+
+场景 B：200 个 body 每帧推 `[600, 0, 500]` mm，沿 40 m 长的墙（墙面 x = 3000）。
+
+- 60 帧里 **0 帧有 body 在墙内**，`pushed_mm` 总计 0（没有一次是靠事后推出去了事）。
+- z 方向 **30000 / 30000 mm** 全走到 —— 被吃掉的只有 x。
+- x 停在 **2999**，墙面 3000：差的 1 mm 就是 `SKIN_MM`。
+- **84.1 µs/帧**（200 body，≈420 ns/body），含宽相位查询。
+
+### 顺手把 query 做成无分配
+
+`Grid::query` 原本每次调用都新建 `Vec` + `HashSet`。移动 2000 个 body 就是每帧 2000 次查询，
+这部分比几何本身贵。M1.55 拆出 `Grid::query_into(&self, Aabb, &mut Vec<u32>)`：内部按
+`cell_range` 就地三重循环、末尾 `sort_unstable` + `dedup`，不再有中间的 set 和二次收集；
+`query` 变成它的薄包装，语义（排序、去重、只返回真重叠）不变。同一场景实测
+**1370 → 630 ns/mover（2.2×）**，`Slider` 再省掉每次调用的一次分配（672 → 630）。
+
+这条改进对既有调用点也生效，但 §5.29/§5.31 里记的那些毫秒数**没有复测**，口径可能变好而
+文档仍是旧的——按 §5.25 的规矩这里只说明，不改旧数字。
+
+### 两个被测试固化的几何事实
+
+- 一步对角线 `(1800, 1800)` 会从短墙的端头**绕过去**（`a_diagonal_can_slip_around_the_end_of_a_short_wall`）。
+  这是对的：sweep 保证“不穿墙”，不保证“整步必须停在第一次接触处”。
+- 角落对角线两端同刻到达时，一次 sweep 会同时解决两条轴，所以 `slides` 数的是**接触次数**
+  而不是轴数；角落那条测试只断言 `slides >= 1`。
+
+### Windows 复跑
+
+桌面同一份 demo：一步 **296 ns/mover**（复用缓冲；新缓冲 358，Linux 630）、滑墙 **44.5 µs/帧**（Linux 84.1）。语义完全一致：0 穿墙、0 帧在墙内、x 停在 2999、z 30000/30000、放弃的步长同样是 1051 mm。
+
+### 边界
+
+- 只处理轴对齐 AABB；没有 OBB、没有胶囊、没有三角网格。斜坡/台阶不在这一层。
+- 不是物理解算器：没有摩擦、没有弹跳、没有质量与冲量。它只保证“不穿过去，并沿面滑”。
+- 没有子步进：一步 1800 mm 靠 sweep 一次解决，不靠把步长切碎。要更细的接触（比如薄板
+  边缘）得加子步或换形状。
+- `max_slides` 由调用方给（demo 用 4），没进 `CheckConfig`、也没接进 `Runtime` 的 tick；
+  `pushed_mm > 0` 目前只是记账，没有在引擎层报警。
+- `Slider` 复用单个缓冲，多线程要各自持有一个。
+- 与 `trit-check` 的关系只是“同一个 `Grid`、同一套 sweep”：`pass-through` 仍是预筛+实证，
+  没改成“响应后必为 0”的断言。
+
+### 验证
+
+- `cargo test --workspace` **267**（`trit-spatial` 21，新增 8 条 slide 测试）、
+  `--features trit-store/sqlite` **272**；`fmt`、`clippy --all-targets` 干净。
+- 复跑：`cargo run --release -p trit-spatial --example slide_demo`
+  （`TRIT_SLIDE_{MOVERS,WALLS,FRAMES}`）。
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。

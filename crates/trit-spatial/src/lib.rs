@@ -29,6 +29,10 @@
 
 #![deny(missing_docs)]
 
+mod slide;
+
+pub use slide::{move_and_slide, MoveResult, Slider, SKIN_MM};
+
 use std::collections::{HashMap, HashSet};
 
 /// An axis-aligned box in integer millimetres, `min <= max` on every axis.
@@ -116,6 +120,22 @@ impl Aabb {
         (self.max[axis] - self.min[axis]) / 2
     }
 
+    /// The same box moved by `offset` millimetres.
+    pub fn translated(&self, offset: [i64; 3]) -> Aabb {
+        Aabb {
+            min: [
+                self.min[0] + offset[0],
+                self.min[1] + offset[1],
+                self.min[2] + offset[2],
+            ],
+            max: [
+                self.max[0] + offset[0],
+                self.max[1] + offset[1],
+                self.max[2] + offset[2],
+            ],
+        }
+    }
+
     /// How deep the two boxes overlap on their **cheapest** separation axis:
     /// `> 0` is the shortest distance they would have to move apart, `<= 0` means
     /// they do not share volume.
@@ -130,6 +150,31 @@ impl Aabb {
             depth = depth.min(overlap);
         }
         depth
+    }
+
+    /// How far, and which way, to move this box to stop overlapping `other`.
+    ///
+    /// `(depth, axis, sign)`: move `depth` millimetres along `axis`, times `sign`.
+    /// Picks the cheapest axis, the same one [`Aabb::penetration`] reports the
+    /// depth of. `None` when the boxes only touch or are apart.
+    pub fn separation(&self, other: &Aabb) -> Option<(i64, usize, i64)> {
+        let mut best: Option<(i64, usize)> = None;
+        for axis in 0..3 {
+            let overlap = self.max[axis].min(other.max[axis]) - self.min[axis].max(other.min[axis]);
+            if overlap <= 0 {
+                return None;
+            }
+            if best.is_none_or(|(depth, _)| overlap < depth) {
+                best = Some((overlap, axis));
+            }
+        }
+        let (depth, axis) = best?;
+        let sign = if self.center()[axis] <= other.center()[axis] {
+            -1
+        } else {
+            1
+        };
+        Some((depth, axis, sign))
     }
 }
 
@@ -253,18 +298,32 @@ impl Grid {
     /// Ids whose box may intersect `query`, in ascending id order.
     pub fn query(&self, query: Aabb) -> Vec<u32> {
         let mut hits = Vec::new();
-        let mut seen = HashSet::new();
-        for cell in self.cells_of(&query) {
-            if let Some(bucket) = self.cells.get(&cell) {
-                for &id in bucket {
-                    if self.items[id as usize].overlaps(&query) && seen.insert(id) {
-                        hits.push(id);
+        self.query_into(query, &mut hits);
+        hits
+    }
+
+    /// [`Grid::query`] into a caller-owned buffer: no allocation per call.
+    ///
+    /// Moving a thousand bodies per frame is a thousand queries per frame; a
+    /// fresh `Vec` (and the dedup set behind it) each time is most of the cost.
+    pub fn query_into(&self, query: Aabb, hits: &mut Vec<u32>) {
+        hits.clear();
+        let (lo, hi) = self.cell_range(&query);
+        for x in lo[0]..=hi[0] {
+            for y in lo[1]..=hi[1] {
+                for z in lo[2]..=hi[2] {
+                    if let Some(bucket) = self.cells.get(&[x, y, z]) {
+                        for &id in bucket {
+                            if self.items[id as usize].overlaps(&query) {
+                                hits.push(id);
+                            }
+                        }
                     }
                 }
             }
         }
         hits.sort_unstable();
-        hits
+        hits.dedup();
     }
 
     /// The box that was inserted under `id`.
@@ -273,7 +332,7 @@ impl Grid {
     }
 
     /// Cells a box touches; a box that is a single point still occupies one.
-    fn cells_of(&self, aabb: &Aabb) -> Vec<[i64; 3]> {
+    fn cell_range(&self, aabb: &Aabb) -> ([i64; 3], [i64; 3]) {
         let lo = [
             aabb.min[0].div_euclid(self.cell_mm),
             aabb.min[1].div_euclid(self.cell_mm),
@@ -284,6 +343,11 @@ impl Grid {
             aabb.max[1].div_euclid(self.cell_mm),
             aabb.max[2].div_euclid(self.cell_mm),
         ];
+        (lo, hi)
+    }
+
+    fn cells_of(&self, aabb: &Aabb) -> Vec<[i64; 3]> {
+        let (lo, hi) = self.cell_range(aabb);
         let mut cells = Vec::new();
         for x in lo[0]..=hi[0] {
             for y in lo[1]..=hi[1] {
@@ -416,12 +480,23 @@ impl Ray {
     /// gives an interval of `t` where the ray is inside the slab, and the hit is
     /// the intersection of the three with the ray's forward half-line.
     pub fn hit(&self, aabb: &Aabb) -> Option<f32> {
+        self.hit_axis(aabb).map(|(t, _)| t)
+    }
+
+    /// [`Ray::hit`] plus the slab that set the entry time: the face the ray came
+    /// through, as an axis index. `move_and_slide` needs it to know which
+    /// component of the motion a wall just ate.
+    pub fn hit_axis(&self, aabb: &Aabb) -> Option<(f32, usize)> {
+        if self.dir == [0.0, 0.0, 0.0] {
+            return None;
+        }
         let mut enter = f32::NEG_INFINITY;
         let mut exit = f32::INFINITY;
-        for axis in 0..3 {
-            let d = self.dir[axis];
-            let origin = self.origin[axis] as f32;
-            let (lo, hi) = (aabb.min[axis] as f32, aabb.max[axis] as f32);
+        let mut axis = 0usize;
+        for i in 0..3 {
+            let d = self.dir[i];
+            let origin = self.origin[i] as f32;
+            let (lo, hi) = (aabb.min[i] as f32, aabb.max[i] as f32);
             if d == 0.0 {
                 if origin < lo || origin > hi {
                     return None;
@@ -434,11 +509,14 @@ impl Ray {
             if near > far {
                 std::mem::swap(&mut near, &mut far);
             }
-            enter = enter.max(near);
+            if near > enter {
+                enter = near;
+                axis = i;
+            }
             exit = exit.min(far);
         }
         let start = enter.max(0.0);
-        (start <= exit).then_some(start)
+        (start <= exit).then_some((start, axis))
     }
 }
 
