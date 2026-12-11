@@ -1,0 +1,771 @@
+//! A reference rasterizer that implements [`ViewBackend`]: submit a `SceneFrame`,
+//! get real pixels back.
+//!
+//! Everything up to this crate submitted to `HashBackend`, which mixes the frame
+//! into a `u64` — enough to prove the loop hands over the right numbers, not
+//! enough to prove the numbers *mean* anything. This backend does the actual
+//! work: camera basis, perspective projection, z-buffered rasterization, a
+//! procedural sky and ground. The loop cannot tell the difference; the output is
+//! an RGBA image instead of a hash.
+//!
+//! Deliberate limits, because this is a reference and not a renderer worth
+//! optimizing:
+//!
+//! - No GPU, no swapchain, no threads: one `submit` writes one framebuffer on the
+//!   calling thread and measures how long it took, which is exactly what the
+//!   `submit` stage of the latency budget needs to know.
+//! - Instances are positions only (the view contract carries no orientation or
+//!   mesh): each one draws as an axis-aligned cube sized and tinted by its asset
+//!   id. Enough to see motion, occlusion and interpolation.
+//! - No clipping: a triangle with any vertex behind `near` is dropped. Cubes
+//!   clipping the camera pop out instead of being cut.
+//! - UI is not composed and no hit testing happens here — `FrameOutput::hits` is
+//!   empty, because the backend never sees the pointer.
+//!
+//! The ground is anchored to *world* space, but the view contract is
+//! camera-relative by design (`InstanceView::transform_m` is already relative to
+//! the camera). A real renderer gets the camera's world transform from the game
+//! world, not from the frame, so this backend takes it out of band through
+//! [`Swrast::set_world_anchor`].
+
+#![forbid(unsafe_code)]
+
+use std::f32::consts::PI;
+use std::io::{self, Write};
+use std::time::Instant;
+
+use trit_view_adapter::{FrameOutput, SceneFrame, ViewBackend, ViewError};
+
+/// Near plane in metres. Triangles crossing it are dropped, not clipped.
+pub const NEAR_M: f32 = 0.15;
+
+/// Camera height above the procedural ground, in metres.
+pub const EYE_M: f32 = 4.0;
+
+/// Average of the two checker colours, what a distant cell fades into.
+const GROUND_MEAN: [f32; 3] = [0.405, 0.435, 0.38];
+
+/// Checker cell size in metres. At eye height a one-metre cell covers ~150 px on
+/// a 960-wide frame, which reads as bands rather than a grid.
+const CELL_M: f32 = 1.0;
+
+/// What the last submit cost and covered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RenderStats {
+    /// Cube triangles that survived the near-plane test.
+    pub triangles: u32,
+    /// Pixels the cubes actually wrote (after the depth test).
+    pub covered_px: u32,
+    /// Wall time spent inside `submit`.
+    pub submit_ns: u64,
+}
+
+/// A deterministic CPU rasterizer: RGBA8 framebuffer, z-buffer, no state outside
+/// this struct.
+#[derive(Debug)]
+pub struct Swrast {
+    width: u32,
+    height: u32,
+    color: Vec<u8>,
+    depth: Vec<f32>,
+    stats: RenderStats,
+    frames: u64,
+    last_hash: u64,
+    anchor_m: [f32; 3],
+}
+
+impl Swrast {
+    /// Framebuffer of `width` × `height` pixels.
+    pub fn new(width: u32, height: u32) -> Self {
+        assert!(width > 0 && height > 0, "framebuffer must be non-empty");
+        Self {
+            width,
+            height,
+            color: vec![0; (width * height * 4) as usize],
+            depth: vec![0.0; (width * height) as usize],
+            stats: RenderStats::default(),
+            frames: 0,
+            last_hash: 0,
+            anchor_m: [0.0, 0.0, 0.0],
+        }
+    }
+
+    /// Where the camera stands in world space, in metres.
+    ///
+    /// Only used to anchor the procedural ground and its checker pattern; the
+    /// scene itself is camera-relative. Call it before every submit with the
+    /// camera's world position or the ground will appear frozen while the player
+    /// walks.
+    pub fn set_world_anchor(&mut self, anchor_m: [f32; 3]) {
+        self.anchor_m = anchor_m;
+    }
+
+    /// Framebuffer size.
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// RGBA8 pixels of the last submitted frame, row-major from the top left.
+    pub fn pixels(&self) -> &[u8] {
+        &self.color
+    }
+
+    /// Stats of the last submit.
+    pub fn stats(&self) -> RenderStats {
+        self.stats
+    }
+
+    /// Frames rendered so far.
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+
+    /// FNV-1a hash of the last frame, the same number `FrameOutput` reports.
+    pub fn last_hash(&self) -> u64 {
+        self.last_hash
+    }
+
+    /// Writes the last frame as a binary PPM (`P6`), 8 bits per channel.
+    ///
+    /// PPM on purpose: no encoder dependency, and every image tool reads it.
+    pub fn write_ppm<W: Write>(&self, mut out: W) -> io::Result<()> {
+        write!(out, "P6\n{} {}\n255\n", self.width, self.height)?;
+        let mut rgb = Vec::with_capacity((self.width * self.height * 3) as usize);
+        for pixel in self.color.as_chunks::<4>().0 {
+            rgb.extend_from_slice(&pixel[..3]);
+        }
+        out.write_all(&rgb)
+    }
+
+    /// Renders one frame into the framebuffer and returns the pixels' hash.
+    fn render(&mut self, frame: &SceneFrame) {
+        let camera = &frame.snapshot.camera;
+        let (right, up, fwd) = basis(camera.yaw_deg, camera.pitch_deg);
+        let f = 1.0 / (camera.fov_y_deg * 0.5 * PI / 180.0).tan();
+        let aspect = self.width as f32 / self.height as f32;
+
+        self.paint_background(right, up, fwd, aspect, f);
+        self.depth.fill(0.0);
+
+        let mut triangles = 0u32;
+        let mut covered = 0u32;
+        for instance in &frame.snapshot.instances {
+            let position = trit_view_adapter::interpolate(instance, frame.alpha);
+            let half_m = 0.5 + (instance.asset.get() % 3) as f32 * 0.35;
+            let tint = tint(instance.asset.get(), instance.flags);
+            let Some(corners) = project_cube(
+                position,
+                half_m,
+                right,
+                up,
+                fwd,
+                aspect,
+                f,
+                self.width,
+                self.height,
+            ) else {
+                continue;
+            };
+            let (wrote, drawn) = self.draw_cube(&corners, tint);
+            triangles += drawn;
+            covered += wrote;
+        }
+
+        self.last_hash = fnv(self.color.as_slice());
+        self.frames += 1;
+        self.stats = RenderStats {
+            triangles,
+            covered_px: covered,
+            submit_ns: 0,
+        };
+    }
+
+    fn paint_background(
+        &mut self,
+        right: [f32; 3],
+        up: [f32; 3],
+        fwd: [f32; 3],
+        aspect: f32,
+        f: f32,
+    ) {
+        let (w, h) = (self.width as f32, self.height as f32);
+        let anchor = self.anchor_m;
+        let horizon = [0.72f32, 0.80, 0.90];
+        let zenith = [0.30f32, 0.48, 0.82];
+        let a_step = 2.0 * aspect / (w * f);
+        let a0 = aspect / f - a_step * 0.5;
+        for py in 0..self.height {
+            let ndc_y = 1.0 - 2.0 * (py as f32 + 0.5) / h;
+            let b = ndc_y / f;
+            // `right` is flat (right[1] == 0), so the ray's height is the same
+            // across the whole row: a row is either entirely sky or entirely
+            // ground. That turns half the framebuffer into a row fill.
+            let dy = fwd[1] + up[1] * b;
+            let row = py * self.width;
+            if dy >= -1e-4 {
+                let sky_t = (ndc_y * 0.5 + 0.5).clamp(0.0, 1.0);
+                let sky = lerp3(horizon, zenith, sky_t);
+                let packed = [to_u8(sky[0]), to_u8(sky[1]), to_u8(sky[2]), 255];
+                let start = (row * 4) as usize;
+                let end = ((row + self.width) * 4) as usize;
+                for pixel in self.color[start..end].as_chunks_mut::<4>().0 {
+                    pixel.copy_from_slice(&packed);
+                }
+                continue;
+            }
+            // Ray parameter for the plane y = -EYE_M; the hit point needs no
+            // normalisation, and |(1, a, b)| ≈ 1 + (a² + b²)/2 is within 2% at a
+            // normal field of view.
+            let t = EYE_M / -dy;
+            let base = [
+                anchor[0] + (fwd[0] + up[0] * b) * t,
+                anchor[2] + (fwd[2] + up[2] * b) * t,
+            ];
+            let step = [right[0] * t, right[2] * t];
+            let flat_b = b * b;
+            let start = (row * 4) as usize;
+            let end = ((row + self.width) * 4) as usize;
+            for (px, pixel) in self.color[start..end]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let a = a0 + a_step * px as f32;
+                let wx = base[0] + step[0] * a;
+                let wz = base[1] + step[1] * a;
+                let cell = (((wx / CELL_M).floor() as i64) + ((wz / CELL_M).floor() as i64)) & 1;
+                let base_rgb = if cell == 0 {
+                    [0.44, 0.47, 0.41]
+                } else {
+                    [0.37, 0.40, 0.35]
+                };
+                let distance = t * (1.0 + 0.5 * (a * a + flat_b));
+                // One metre per cell aliases into bands long before the fog hides
+                // it, so cells fade to their average as they shrink below a pixel:
+                // the crudest possible mip level, and enough to keep the horizon
+                // quiet.
+                let lod = ((distance - 22.0) / 40.0).clamp(0.0, 1.0);
+                let cell_rgb = lerp3(base_rgb, GROUND_MEAN, lod);
+                let fog = (distance / (distance + 35.0)).clamp(0.0, 0.92);
+                let rgb = lerp3(cell_rgb, horizon, fog);
+                pixel[0] = to_u8(rgb[0]);
+                pixel[1] = to_u8(rgb[1]);
+                pixel[2] = to_u8(rgb[2]);
+                pixel[3] = 255;
+            }
+        }
+    }
+
+    /// Draws the six faces of a projected cube; returns (written pixels, triangles).
+    fn draw_cube(&mut self, c: &[[f32; 3]], tint: [f32; 3]) -> (u32, u32) {
+        // Cube corners are indexed by bit: x = bit 0, y = bit 1, z = bit 2.
+        const FACES: [[usize; 4]; 6] = [
+            [0, 1, 3, 2], // -z
+            [4, 6, 7, 5], // +z
+            [0, 4, 5, 1], // -y
+            [2, 3, 7, 6], // +y
+            [0, 2, 6, 4], // -x
+            [1, 5, 7, 3], // +x
+        ];
+        const NORMALS: [[f32; 3]; 6] = [
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+        ];
+        let light = normalize3([0.42, 0.82, 0.38]);
+        let mut written = 0u32;
+        let mut drawn = 0u32;
+        for (face, normal) in FACES.iter().zip(NORMALS.iter()) {
+            let shade = 0.32 + 0.68 * dot3(*normal, light).max(0.0);
+            let rgb = [tint[0] * shade, tint[1] * shade, tint[2] * shade];
+            let quad = [c[face[0]], c[face[1]], c[face[2]], c[face[3]]];
+            for tri in [[0usize, 1, 2], [0, 2, 3]] {
+                let (a, b, dd) = (quad[tri[0]], quad[tri[1]], quad[tri[2]]);
+                written += self.fill_triangle(a, b, dd, rgb);
+                drawn += 1;
+            }
+        }
+        (written, drawn)
+    }
+
+    fn fill_triangle(&mut self, a: [f32; 3], b: [f32; 3], c: [f32; 3], rgb: [f32; 3]) -> u32 {
+        let area = edge(a, b, c);
+        if area.abs() < 1e-9 {
+            return 0;
+        }
+        let inv_area = 1.0 / area;
+        let min_x = a[0].min(b[0]).min(c[0]).floor().max(0.0) as i32;
+        let max_x = a[0].max(b[0]).max(c[0]).ceil().min(self.width as f32 - 1.0) as i32;
+        let min_y = a[1].min(b[1]).min(c[1]).floor().max(0.0) as i32;
+        let max_y = a[1]
+            .max(b[1])
+            .max(c[1])
+            .ceil()
+            .min(self.height as f32 - 1.0) as i32;
+        let mut written = 0u32;
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                let p = [px as f32 + 0.5, py as f32 + 0.5, 0.0];
+                let w0 = edge(b, c, p) * inv_area;
+                let w1 = edge(c, a, p) * inv_area;
+                let w2 = edge(a, b, p) * inv_area;
+                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                    continue;
+                }
+                // 1/z is affine in screen space, z itself is not.
+                let inv_z = w0 * a[2] + w1 * b[2] + w2 * c[2];
+                let idx = (py as u32 * self.width + px as u32) as usize;
+                if inv_z <= self.depth[idx] {
+                    continue;
+                }
+                self.depth[idx] = inv_z;
+                let out = idx * 4;
+                self.color[out] = to_u8(rgb[0]);
+                self.color[out + 1] = to_u8(rgb[1]);
+                self.color[out + 2] = to_u8(rgb[2]);
+                self.color[out + 3] = 255;
+                written += 1;
+            }
+        }
+        written
+    }
+}
+
+impl ViewBackend for Swrast {
+    fn submit(&mut self, frame: &SceneFrame) -> Result<FrameOutput, ViewError> {
+        frame.validate()?;
+        let start = Instant::now();
+        self.render(frame);
+        let elapsed = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.stats.submit_ns = elapsed;
+        Ok(FrameOutput {
+            frame_id: frame.frame_id,
+            width: self.width,
+            height: self.height,
+            pixels_hash: self.last_hash,
+            hits: Vec::new(),
+        })
+    }
+}
+
+/// Camera basis from yaw/pitch in degrees: yaw 0 looks along +z, +90 along +x.
+fn basis(yaw_deg: f32, pitch_deg: f32) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let yaw = yaw_deg * PI / 180.0;
+    let pitch = pitch_deg * PI / 180.0;
+    let (sy, cy) = (yaw.sin(), yaw.cos());
+    let (sp, cp) = (pitch.sin(), pitch.cos());
+    let fwd = [sy * cp, sp, cy * cp];
+    // right = normalise(world up × forward), flat by construction.
+    let right = normalize3([fwd[2], 0.0, -fwd[0]]);
+    let up = [
+        fwd[1] * right[2] - fwd[2] * right[1],
+        fwd[2] * right[0] - fwd[0] * right[2],
+        fwd[0] * right[1] - fwd[1] * right[0],
+    ];
+    (right, up, fwd)
+}
+
+/// Projects the eight corners of a cube to screen space, or `None` if any corner
+/// is behind the near plane (no clipping, see the crate docs).
+#[allow(clippy::too_many_arguments)]
+fn project_cube(
+    center: [f32; 3],
+    half_m: f32,
+    right: [f32; 3],
+    up: [f32; 3],
+    fwd: [f32; 3],
+    aspect: f32,
+    f: f32,
+    width: u32,
+    height: u32,
+) -> Option<[[f32; 3]; 8]> {
+    let mut out = [[0.0f32; 3]; 8];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let p = [
+            center[0] + if i & 1 == 0 { -half_m } else { half_m },
+            center[1] + if i & 2 == 0 { -half_m } else { half_m },
+            center[2] + if i & 4 == 0 { -half_m } else { half_m },
+        ];
+        let z = dot3(p, fwd);
+        if z < NEAR_M {
+            return None;
+        }
+        let x = dot3(p, right);
+        let y = dot3(p, up);
+        let ndc_x = (x / z) * f / aspect;
+        let ndc_y = (y / z) * f;
+        *slot = [
+            (ndc_x * 0.5 + 0.5) * width as f32,
+            (0.5 - ndc_y * 0.5) * height as f32,
+            1.0 / z,
+        ];
+    }
+    Some(out)
+}
+
+fn edge(a: [f32; 3], b: [f32; 3], p: [f32; 3]) -> f32 {
+    (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn normalize3(v: [f32; 3]) -> [f32; 3] {
+    let n = dot3(v, v).sqrt();
+    if n <= f32::EPSILON {
+        return [0.0, 0.0, 0.0];
+    }
+    [v[0] / n, v[1] / n, v[2] / n]
+}
+
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+fn to_u8(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Stable colour per asset: hue from the id, saturation/value fixed so cubes stay
+/// readable against the ground.
+fn tint(asset: u64, flags: u32) -> [f32; 3] {
+    let hue = ((asset.wrapping_mul(2_654_435_761) >> 8) & 0xffff) as f32 / 65_535.0;
+    let mut rgb = hsv_to_rgb(hue, 0.55, 0.92);
+    if flags & 1 != 0 {
+        // Flagged instances read as hot: keeps golden-image diffs legible.
+        rgb = [0.92, 0.36, 0.24];
+    }
+    rgb
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
+    let i = (h * 6.0).floor() as i32;
+    let f = h * 6.0 - i as f32;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - s * f);
+    let t = v * (1.0 - s * (1.0 - f));
+    match i.rem_euclid(6) {
+        0 => [v, t, p],
+        1 => [q, v, p],
+        2 => [p, v, t],
+        3 => [p, q, v],
+        4 => [t, p, v],
+        _ => [v, p, q],
+    }
+}
+
+fn fnv(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trit_kernel::prelude::*;
+    use trit_view_adapter::{CameraPose, InstanceSpec, ViewAdapter};
+
+    const W: u32 = 64;
+    const H: u32 = 48;
+
+    /// Adapter over a two-frame hierarchy, plus the landing frame's id.
+    fn setup() -> (ViewAdapter, FrameId) {
+        let mut frames = FrameGraph::new();
+        let universe = frames
+            .add_root("Universe", FrameKind::Universe)
+            .expect("root");
+        let terra = frames
+            .add_child(
+                universe,
+                "Terra",
+                FrameKind::Planet,
+                FrameTransform::from_translation(Vec3Mm::ZERO),
+            )
+            .expect("terra");
+        let landing = frames
+            .add_child(
+                terra,
+                "Terra.Landing",
+                FrameKind::LandingZone,
+                FrameTransform::from_translation(Vec3Mm::ZERO),
+            )
+            .expect("landing");
+        (ViewAdapter::new(frames), landing)
+    }
+
+    fn spec(
+        frame: FrameId,
+        id: u64,
+        asset: u64,
+        at_mm: [i64; 3],
+        prev_mm: Option<[i64; 3]>,
+    ) -> InstanceSpec {
+        InstanceSpec {
+            id,
+            asset,
+            position: WorldPos::new(frame, Vec3Mm::new(at_mm[0], at_mm[1], at_mm[2])),
+            prev_position: prev_mm.map(|p| WorldPos::new(frame, Vec3Mm::new(p[0], p[1], p[2]))),
+            flags: 0,
+        }
+    }
+
+    fn submit(
+        adapter: &mut ViewAdapter,
+        backend: &mut Swrast,
+        camera: WorldPos,
+        yaw_deg: f32,
+        instances: &[InstanceSpec],
+        alpha: f32,
+    ) -> u64 {
+        let snapshot = adapter
+            .build_snapshot(Tick(0), camera, CameraPose::new(yaw_deg, 0.0), instances)
+            .expect("snapshot");
+        let frame = adapter
+            .build_frame(snapshot, alpha, [0.1, 0.12, 0.16, 1.0], Vec::new())
+            .expect("frame");
+        backend.submit(&frame).expect("submit").pixels_hash
+    }
+
+    fn pixel(backend: &Swrast, x: u32, y: u32) -> [u8; 4] {
+        let idx = ((y * backend.size().0 + x) * 4) as usize;
+        let p = &backend.pixels()[idx..idx + 4];
+        [p[0], p[1], p[2], p[3]]
+    }
+
+    fn centroid_x(backend: &Swrast, reference: &[u8]) -> f32 {
+        let (w, h) = backend.size();
+        let mut sum = 0f64;
+        let mut count = 0u64;
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                if backend.pixels()[idx..idx + 3] != reference[idx..idx + 3] {
+                    sum += x as f64;
+                    count += 1;
+                }
+            }
+        }
+        if count == 0 {
+            return f32::NAN;
+        }
+        (sum / count as f64) as f32
+    }
+
+    #[test]
+    fn empty_scene_is_sky_over_ground_and_stable() {
+        let (mut adapter, frame_id) = setup();
+        let camera = WorldPos::new(frame_id, Vec3Mm::ZERO);
+        let mut backend = Swrast::new(W, H);
+        let first = submit(&mut adapter, &mut backend, camera, 0.0, &[], 0.0);
+        assert_eq!(backend.stats().triangles, 0);
+        assert_eq!(backend.stats().covered_px, 0);
+
+        let top = pixel(&backend, W / 2, 2);
+        let bottom = pixel(&backend, W / 2, H - 2);
+        assert!(top[2] > top[0], "sky is blue: {top:?}");
+        assert!(bottom[1] > bottom[2], "ground is green-grey: {bottom:?}");
+
+        let second = submit(&mut adapter, &mut backend, camera, 0.0, &[], 0.0);
+        assert_eq!(first, second, "same frame must hash the same");
+        assert_eq!(backend.frames(), 2);
+    }
+
+    #[test]
+    fn a_cube_in_front_covers_pixels() {
+        let (mut adapter, frame_id) = setup();
+        let camera = WorldPos::new(frame_id, Vec3Mm::ZERO);
+        let mut backend = Swrast::new(W, H);
+        submit(&mut adapter, &mut backend, camera, 0.0, &[], 0.0);
+        let empty = pixel(&backend, W / 2, H / 2);
+
+        let cube = spec(frame_id, 1, 100, [0, 0, 4_000], None);
+        submit(&mut adapter, &mut backend, camera, 0.0, &[cube], 0.0);
+        assert!(
+            backend.stats().triangles >= 6,
+            "{}",
+            backend.stats().triangles
+        );
+        assert!(backend.stats().covered_px > 0);
+        assert_ne!(
+            pixel(&backend, W / 2, H / 2),
+            empty,
+            "the cube covers the centre"
+        );
+    }
+
+    #[test]
+    fn depth_test_keeps_the_near_cube() {
+        let (mut adapter, frame_id) = setup();
+        let camera = WorldPos::new(frame_id, Vec3Mm::ZERO);
+        let near = spec(frame_id, 1, 100, [0, 0, 3_000], None);
+        let far = spec(frame_id, 2, 101, [0, 0, 6_000], None);
+
+        let mut backend = Swrast::new(W, H);
+        submit(
+            &mut adapter,
+            &mut backend,
+            camera,
+            0.0,
+            std::slice::from_ref(&near),
+            0.0,
+        );
+        let near_only = pixel(&backend, W / 2, H / 2);
+        submit(
+            &mut adapter,
+            &mut backend,
+            camera,
+            0.0,
+            std::slice::from_ref(&far),
+            0.0,
+        );
+        let far_only = pixel(&backend, W / 2, H / 2);
+        assert_ne!(near_only, far_only, "the two assets must differ in colour");
+
+        // Far submitted first, so only the depth test can keep the near cube.
+        submit(&mut adapter, &mut backend, camera, 0.0, &[far, near], 0.0);
+        assert_eq!(
+            pixel(&backend, W / 2, H / 2),
+            near_only,
+            "the near cube wins regardless of submission order"
+        );
+    }
+
+    #[test]
+    fn alpha_places_the_cube_between_the_last_two_steps() {
+        let (mut adapter, frame_id) = setup();
+        let camera = WorldPos::new(frame_id, Vec3Mm::ZERO);
+        let moved = spec(
+            frame_id,
+            1,
+            100,
+            [2_000, 0, 5_000],
+            Some([-2_000, 0, 5_000]),
+        );
+        let mut backend = Swrast::new(W, H);
+        submit(&mut adapter, &mut backend, camera, 0.0, &[], 0.0);
+        let empty = backend.pixels().to_vec();
+
+        submit(
+            &mut adapter,
+            &mut backend,
+            camera,
+            0.0,
+            std::slice::from_ref(&moved),
+            0.0,
+        );
+        let at_prev = centroid_x(&backend, &empty);
+        submit(
+            &mut adapter,
+            &mut backend,
+            camera,
+            0.0,
+            std::slice::from_ref(&moved),
+            1.0,
+        );
+        let at_now = centroid_x(&backend, &empty);
+        submit(
+            &mut adapter,
+            &mut backend,
+            camera,
+            0.0,
+            std::slice::from_ref(&moved),
+            0.5,
+        );
+        let at_half = centroid_x(&backend, &empty);
+
+        assert!(
+            at_prev < at_half && at_half < at_now,
+            "{at_prev} {at_half} {at_now}"
+        );
+        let centre = W as f32 / 2.0;
+        assert!(
+            (at_half - centre).abs() < 1.0,
+            "half alpha sits near the centre: {at_half}"
+        );
+    }
+
+    #[test]
+    fn yaw_puts_the_side_cube_in_the_middle() {
+        let (mut adapter, frame_id) = setup();
+        let camera = WorldPos::new(frame_id, Vec3Mm::ZERO);
+        let cube = spec(frame_id, 1, 100, [2_000, 0, 4_000], None);
+        let mut backend = Swrast::new(W, H);
+        submit(&mut adapter, &mut backend, camera, 0.0, &[], 0.0);
+        let empty = pixel(&backend, W / 2, H / 2);
+
+        submit(
+            &mut adapter,
+            &mut backend,
+            camera,
+            0.0,
+            std::slice::from_ref(&cube),
+            0.0,
+        );
+        assert_eq!(
+            pixel(&backend, W / 2, H / 2),
+            empty,
+            "26.6 deg to the right is off centre at yaw 0"
+        );
+
+        submit(
+            &mut adapter,
+            &mut backend,
+            camera,
+            26.565,
+            std::slice::from_ref(&cube),
+            0.0,
+        );
+        assert_ne!(pixel(&backend, W / 2, H / 2), empty, "yawed onto the cube");
+    }
+
+    #[test]
+    fn world_anchor_moves_the_ground_but_not_the_sky() {
+        let (mut adapter, frame_id) = setup();
+        let camera = WorldPos::new(frame_id, Vec3Mm::ZERO);
+        let mut backend = Swrast::new(W, H);
+        backend.set_world_anchor([0.0, 0.0, 0.0]);
+        submit(&mut adapter, &mut backend, camera, 0.0, &[], 0.0);
+        let first = backend.pixels().to_vec();
+
+        backend.set_world_anchor([0.5, 0.0, 0.0]);
+        submit(&mut adapter, &mut backend, camera, 0.0, &[], 0.0);
+        let second = backend.pixels().to_vec();
+
+        let row = |img: &[u8], y: u32| -> Vec<u8> {
+            let start = (y * W * 4) as usize;
+            img[start..start + (W * 4) as usize].to_vec()
+        };
+        assert_eq!(
+            row(&first, 2),
+            row(&second, 2),
+            "sky does not depend on the anchor"
+        );
+        assert_ne!(row(&first, H - 2), row(&second, H - 2), "the checker does");
+    }
+
+    #[test]
+    fn write_ppm_has_a_header_and_rgb_payload() {
+        let (mut adapter, frame_id) = setup();
+        let camera = WorldPos::new(frame_id, Vec3Mm::ZERO);
+        let mut backend = Swrast::new(32, 24);
+        submit(&mut adapter, &mut backend, camera, 0.0, &[], 0.0);
+        let mut out = Vec::new();
+        backend.write_ppm(&mut out).expect("write");
+        let header = b"P6\n32 24\n255\n";
+        assert!(out.starts_with(header));
+        assert_eq!(out.len(), header.len() + 32 * 24 * 3);
+    }
+}

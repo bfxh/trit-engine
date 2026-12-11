@@ -1391,6 +1391,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "trit-swrast"
+version = "0.1.0"
+dependencies = [
+ "trit-kernel",
+ "trit-latency",
+ "trit-runtime",
+ "trit-view-adapter",
+]
+
+[[package]]
 name = "trit-view-adapter"
 version = "0.1.0"
 dependencies = [
