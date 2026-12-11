@@ -1385,8 +1385,10 @@ version = "0.1.0"
 name = "trit-runtime"
 version = "0.1.0"
 dependencies = [
+ "trit-check",
  "trit-kernel",
  "trit-latency",
+ "trit-spatial",
  "trit-view-adapter",
 ]
 

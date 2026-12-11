@@ -12,3 +12,7 @@ description = "Engine runtime: one frame of the game loop, with late-latched cam
 trit-kernel = { workspace = true }
 trit-view-adapter = { path = "../trit-view-adapter" }
 trit-latency = { path = "../trit-latency" }
+
+[dev-dependencies]
+trit-spatial = { path = "../trit-spatial" }
+trit-check = { path = "../trit-check" }

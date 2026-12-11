@@ -2151,6 +2151,80 @@ SKIN_MM = 1                                                     // 停在墙面�
 - 复跑：`cargo run --release -p trit-spatial --example slide_demo`
   （`TRIT_SLIDE_{MOVERS,WALLS,FRAMES}`）。
 
+## 5.34 响应接进 tick，再用 check 收口（M1.56）
+
+§5.33 的 `move_and_slide` 能自己跑，但没人知道它在真实帧循环里是否还成立：`Runtime` 的 tick
+是从 `Step` 拿 `tick`/`dt`/事件的闭包，世界不在它手里；`trit-check` 的 `pass-through` 也一直
+是“预筛 + 实证”，从没有一条断言说“加了响应之后它应该为 0”。这一节把这两头接上。
+
+### 接缝在哪
+
+`Runtime` 不拥有 body 集合，也不该拥有：`run_frame_with`/`advance_with` 给的是 `&mut WorldPos`
+和 `Step`，移动由调用方在闭包里做。所以“接进 tick”的准确含义是——**同一个 step 闭包里，
+把 `pos += delta` 换成 `slider.slide(...)`**，其余（固定步长、累加器、丢步守卫、晚锁存）一行
+不改。demo 和测试都走这条路：120 Hz fixed step、`with_rendering(false)`、每帧恰好 1 步
+（`LogicOutcome::steps == 1` 被断言）。
+
+### A：正面撞墙，check 怎么判
+
+300 个 mover、一人一面 500 mm 墙、每 tick 1799 mm（216 m/s / 120 Hz）、6 tick：
+
+| 臂 | x 终点 | 墙后 | pass-through | 终态重叠 |
+| --- | --- | --- | --- | --- |
+| naive `pos += delta` | 10 794 | 300 / 300 | **300**（最远 1 125 mm） | 0 |
+| `Slider::slide` | 2 924 | 0 | **0** | 0 |
+
+2 924 是“盒子右边 2 999、墙面 3 000”：差的那 1 mm 就是 `SKIN_MM`。两臂 tick 数相同（6），
+响应成本 **319 ns/body-tick**（含宽相位查询，双核 Linux）。
+
+第三、四列要一起看：naive 的 300 条 pass-through 是**真的跨过去了**（M1.52 的预筛只是说
+“可能”），而终态重叠是 0 —— 只做重叠检查的引擎在这一帧什么都看不见。
+
+### B：沿墙滑，被挡的轴不能收另一个轴的过路费
+
+200 个 mover 每 tick 推 `[700, 0, 500]`，沿 80 m 墙（160 个 500 mm 立方体首尾相接）跑 60 tick：
+
+| 臂 | x 终点 | z 走过 | pass-through | 重叠 |
+| --- | --- | --- | --- | --- |
+| naive | 42 000 | 30 000 / 30 000 | 160 | 280 |
+| `Slider::slide` | 2 924 | 30 000 / 30 000 | **0** | **0** |
+
+墙做成 80 m 是故意的：mover 在 z 上要走 30 m，墙短了就会有人从端头绕出去，x 的“终点”就不再
+是同一件事。响应 **407 ns/body-tick、81.4 µs/帧**（200 body，双核）。
+
+naive 的 pass-through 只有 160/200，是因为“进入墙内”那一 tick 有一端重叠，被算成
+interpenetration（280 条，一个 body 可能同时压两个立方体）；这正是“穿过去”和“停在里面”两种
+失败的区别，不是漏报。
+
+### `tunnel_widths` 为什么调大
+
+demo 与测试都把 `tunnel_widths` 从默认 2 调到 64。理由不是把告警关掉：tunneling 是**预筛**，
+它的语义是“这一步大得可疑，除非你扫过”；本场景每 tick 1 799 mm 是设计值，而响应确实扫了。
+预筛阈值应跟着实际步长走，证据仍然是 pass-through —— 它一条都没少。
+
+### Windows 复跑
+
+桌面上语义逐项一致（300/300 穿、0/0、2 924、z 30 000）：A 臂 **186 ns/body-tick**（Linux 319）、B 臂 **292 ns/body-tick、58.3 µs/帧**（Linux 407、81.4）。差异来自单核频率与缓存，不是算法。
+
+### 边界
+
+- `Runtime` 仍不拥有世界：body 表、`Grid`、`Slider` 都在调用方。要不要做一个“拥有世界、
+  每 tick 重建网格、多线程分块”的 runtime，是另一个决定，没做。
+- 墙体在 check 里是静态 `Body`（`prev_center_mm = None`）。真关卡几何不该每帧塞进 body 列表；
+  这里是为了让同一个 `check()` 能看见“mover vs 墙”，不是推荐做法。
+- 单场景、单线程：M1.53 的 `World`（多场景）和 `RenderThread` 都没接响应。
+- 响应后 `pass-through == 0` 是**这个场景**的断言；它不是定理——如果 tick 里有人绕过
+  `Slider` 直接改坐标，check 照样会报。
+
+### 验证
+
+- `cargo test --workspace` **271**（`trit-runtime` 33 = 29 + 4 条 `tests/collision_in_tick.rs`）、
+  `--features trit-store/sqlite` **276**；`fmt`、`clippy --all-targets` 干净。
+- 新增测试：naive 臂 64 mover 全部 pass-through 且终态 0 重叠、响应臂 0/0 且盒子右边恰为
+  2 999、沿墙臂 z 走满 40 × 500 mm 而 x 停在 skin、同一世界跑两遍位置逐位相同。
+- 复跑：`cargo run --release -p trit-runtime --example collision_demo`
+  （`TRIT_COL_MOVERS`、`TRIT_COL_FRAMES`、`TRIT_COL_ALONG`、`TRIT_COL_ALONG_FRAMES`）。
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。
