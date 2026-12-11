@@ -37,7 +37,7 @@
 | L1 | `trit-view-adapter` | `SceneFrame` 快照与 `ViewBackend` 契约 | kernel | 谁填充快照、谁画它 |
 | L1 | `trit-input` | `InputFrame`、`InputSource`、队列与折叠 | 无（只用外部 `lssmj-view` 的按键/指针类型） | 帧循环、渲染器、快照 |
 | L2 | `trit-sim` | body 表、扫掠响应、动量交换 | spatial | 帧循环、像素、检查器 |
-| L2 | `trit-world` | zone（场景）、body、静态体、每 tick 重建的网格 | sim · spatial | 帧循环、渲染器、快照 |
+| L2 | `trit-world` | zone（场景）、body、静态体、触发器、每 tick 重建的网格 | sim · spatial | 帧循环、渲染器、快照 |
 | L3 | `trit-runtime` | 帧循环、状态机、固定步、提交、输入接 tick、拥有世界 | kernel · latency · view-adapter · input · world（生产）/ sim · check（仅测试） | 像素怎么来、按键从哪个设备来 |
 | L3 | `trit-check` | 只看位置的场景体检（可接调用方的体表，也可接循环拥有的世界） | spatial · world | 帧循环、渲染器、怎么 tick |
 | L3 | `trit-store` | Journal / Snapshot / CAS / GC | kernel | 帧内的一切 |
@@ -175,6 +175,13 @@ Boot ──► Running ──► Paused
 - **模式切换的语义**：切进 `Gate` 时重建 `Gate`（此前那些帧不是 tick，带过来会伪造 `skipped`）；切出去保留上一份 gate 供读取。
 - **没有新层、没有新依赖**：`Inspector` 仍在 `trit-check`（L3），仍只认识 `spatial · world`；`Runtime` 仍不依赖 `trit-check`。"谁来决定用哪种策略"依旧属于调用方，`Inspector` 只是把三个入口收成一个。
 - **不合并语义**：`Gate` 模式不看相机，`Audit` / `Rotate` 不做求解器账本判定——门面只负责选择，不负责把三种证据混成一种。
+
+## 7.9 M1.70 实际动了什么：触发器归世界，事件不归求解器
+
+- **`trit-world`**（L2）：`Trigger { id, zone, aabb }`、`add_trigger` / `remove_trigger` / `triggers` / `trigger` / `trigger_bodies` / `trigger_events`，`TriggerPhase { Enter, Exit }`。触发器不进 `Sim`，不参与碰撞与分离，只做空间查询和集合差分。
+- **每个 tick 的时序**：先跑求解器、把 body 位置抄回、重建 zone 的 body 网格，然后才 diff trigger。所以事件描述的是这一 tick 结束时的位置，宽相位也是这一 tick 的网格。
+- **没有新层、没有新依赖**：仍在 `trit-world`（L2），依赖表 `world → sim · spatial` 不变；`Runtime` 不知道 trigger 存在，游戏从 `rt.world()` 读事件。
+- **事件是“最近一次 tick 的”，不是队列**：读不清空、不累积；暂停的世界保留上一 tick 的事件。这样调用方不需要决定“谁来消费”，也不会因为漏读一帧而把队列撑大。
 
 ## 8. 新增一个 crate 的清单
 

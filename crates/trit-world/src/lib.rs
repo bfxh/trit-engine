@@ -24,6 +24,8 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+use std::collections::HashMap;
+
 use trit_sim::{Sim, SpaceStats, StepStats};
 use trit_spatial::{Aabb, Grid};
 
@@ -42,6 +44,11 @@ pub struct World {
     grid_rebuilds: u64,
     next_body: u64,
     last_stats: Option<WorldStats>,
+    triggers: Vec<Trigger>,
+    /// Bodies inside each trigger after the last tick, sorted by id.
+    trigger_inside: HashMap<u64, Vec<u64>>,
+    trigger_events: Vec<TriggerEvent>,
+    next_trigger: u64,
 }
 
 /// One scene: statics, bodies, broad phase.
@@ -113,6 +120,41 @@ impl ZoneSolve {
     }
 }
 
+/// A non-solid volume that reports bodies entering and leaving it.
+///
+/// Triggers do not touch the solver: they are gameplay volumes (checkpoints,
+/// doors, damage zones), not obstacles. A body is inside when its box strictly
+/// overlaps the trigger's box; a body exactly on the boundary is outside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Trigger {
+    /// Stable id, unique across the world.
+    pub id: u64,
+    /// Zone the volume lives in. It only sees that zone's bodies.
+    pub zone: u64,
+    /// The volume, in the same millimetre frame as the bodies.
+    pub aabb: Aabb,
+}
+
+/// Which way a body crossed a trigger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriggerPhase {
+    /// The body was outside after the previous tick and is inside after this one.
+    Enter,
+    /// The body was inside after the previous tick and is outside after this one.
+    Exit,
+}
+
+/// One body crossing one trigger during one [`World::tick`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TriggerEvent {
+    /// The trigger that changed.
+    pub trigger: u64,
+    /// The body that entered or left.
+    pub body: u64,
+    /// Direction of the crossing.
+    pub phase: TriggerPhase,
+}
+
 /// What one [`World::tick`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WorldStats {
@@ -143,6 +185,10 @@ impl World {
             grid_rebuilds: 0,
             next_body: 1,
             last_stats: None,
+            triggers: Vec::new(),
+            trigger_inside: HashMap::new(),
+            trigger_events: Vec::new(),
+            next_trigger: 1,
         }
     }
 
@@ -233,6 +279,57 @@ impl World {
         self.sim.space_mut(zone).add_static(aabb);
     }
 
+    /// Add a non-solid trigger volume to `zone` (created on demand).
+    ///
+    /// The volume never blocks anything; it only makes [`World::tick`] compare
+    /// the bodies inside it against the previous tick and emit
+    /// [`TriggerEvent`]s for the difference.
+    pub fn add_trigger(&mut self, zone: u64, aabb: Aabb) -> u64 {
+        self.zone_mut(zone);
+        let id = self.next_trigger;
+        self.next_trigger += 1;
+        self.triggers.push(Trigger { id, zone, aabb });
+        self.trigger_inside.insert(id, Vec::new());
+        id
+    }
+
+    /// Remove a trigger. It reports no exits; the caller asked for it to be gone.
+    pub fn remove_trigger(&mut self, id: u64) -> bool {
+        let Some(index) = self.triggers.iter().position(|trigger| trigger.id == id) else {
+            return false;
+        };
+        self.triggers.remove(index);
+        self.trigger_inside.remove(&id);
+        true
+    }
+
+    /// Every trigger, in creation order.
+    pub fn triggers(&self) -> &[Trigger] {
+        &self.triggers
+    }
+
+    /// The trigger with `id`, if it exists.
+    pub fn trigger(&self, id: u64) -> Option<&Trigger> {
+        self.triggers.iter().find(|trigger| trigger.id == id)
+    }
+
+    /// Bodies inside `id` after the last tick, sorted by id.
+    ///
+    /// `None` means no such trigger. This is the state *after* the events of the
+    /// last tick were computed, so an `Enter` event's body is already in here.
+    pub fn trigger_bodies(&self, id: u64) -> Option<&[u64]> {
+        self.trigger_inside.get(&id).map(Vec::as_slice)
+    }
+
+    /// Crossings produced by the most recent [`World::tick`].
+    ///
+    /// Events are not drained by reading them: a frame that runs no tick keeps
+    /// the previous tick's events, and a caller that reads twice sees the same
+    /// slice. Order is trigger creation order, then body id.
+    pub fn trigger_events(&self) -> &[TriggerEvent] {
+        &self.trigger_events
+    }
+
     /// Spawn a body in `zone` and get its id.
     pub fn spawn(&mut self, zone: u64, body: Aabb, velocity_mm_s: [i64; 3], mass: u32) -> u64 {
         // Ids are world-wide, not per zone: two zones both holding "body 1" would
@@ -320,6 +417,7 @@ impl World {
             rebuilds += 1;
         }
         self.grid_rebuilds += rebuilds;
+        self.observe_triggers();
         let stats = WorldStats {
             ticks: self.ticks,
             bodies,
@@ -328,6 +426,59 @@ impl World {
         };
         self.last_stats = Some(stats);
         stats
+    }
+
+    /// Diff every trigger against the tick that just ran.
+    ///
+    /// Broad phase is the zone's body grid (rebuilt above), so a trigger costs
+    /// the nearby bodies, not the whole zone. The result is deterministic:
+    /// triggers in creation order, exits before enters, body ids sorted.
+    fn observe_triggers(&mut self) {
+        let Self {
+            zones,
+            triggers,
+            trigger_inside,
+            trigger_events,
+            ..
+        } = self;
+        trigger_events.clear();
+        for trigger in triggers.iter() {
+            let Some(zone) = zones.iter().find(|zone| zone.id == trigger.zone) else {
+                continue;
+            };
+            let mut now: Vec<u64> = zone
+                .grid
+                .query(trigger.aabb)
+                .into_iter()
+                .filter_map(|index| zone.bodies.get(index as usize))
+                .filter(|body| body.aabb().overlaps(&trigger.aabb))
+                .map(|body| body.id)
+                .collect();
+            now.sort_unstable();
+            now.dedup();
+            let Some(was) = trigger_inside.get_mut(&trigger.id) else {
+                continue;
+            };
+            for body in was.iter().copied() {
+                if now.binary_search(&body).is_err() {
+                    trigger_events.push(TriggerEvent {
+                        trigger: trigger.id,
+                        body,
+                        phase: TriggerPhase::Exit,
+                    });
+                }
+            }
+            for body in now.iter().copied() {
+                if was.binary_search(&body).is_err() {
+                    trigger_events.push(TriggerEvent {
+                        trigger: trigger.id,
+                        body,
+                        phase: TriggerPhase::Enter,
+                    });
+                }
+            }
+            *was = now;
+        }
     }
 }
 

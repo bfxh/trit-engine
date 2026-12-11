@@ -2982,6 +2982,49 @@ inspector gate: unexplained in zone Some(2), gate skipped 0
 - 切进 `Gate` 会丢掉之前的 gate 计数；`Checker::health` 里的审计历史与 gate 历史仍是两本账。
 - 没有自动降级（例如 rotate 发现脏区后对该区加审）；模式仍是人选的，只是入口收成了一个。
 
+### 5.48. 触发器：世界告诉游戏谁进了哪个区（M1.70）
+
+#### 5.48.1 问题：几何体检不是游戏事件
+
+`trit-check` 能说“这两个 body 叠了 50 mm”，但游戏要的是“谁进了检查点、谁离开了伤害区、门什么时候该开”。这类问题不该由游戏每帧自己遍历所有 body 的包围盒——那是把空间查询又写一遍，而且每个游戏都会写错一次。
+
+#### 5.48.2 形状：非实心体积 + 两相位差分
+
+- `trit-world::Trigger { id, zone, aabb }`：**不进求解器**、不是静态体、不阻挡任何东西。`World::add_trigger(zone, aabb) -> u64`，`remove_trigger`，`triggers()` / `trigger(id)`。
+- `World::tick` 在重建 zone 网格之后，对每个 trigger 用 `zone.grid.query(trigger.aabb)` 取附近的 body，再做严格重叠判定，与上一 tick 的 inside 集合求差：新进去的报 `Enter`，出去的报 `Exit`。只报变化，不报“还在里面”。
+- `trigger_bodies(id)` 给出这一 tick 之后的 inside 集合（按 body id 排序）；`trigger_events()` 给出最近一次 tick 的 [`TriggerEvent`]，**读取不清空**——没有 tick 的帧保留上一 tick 的事件，读两次看到同一份。
+- 顺序是确定的：trigger 创建顺序，先 Exit 后 Enter，同一类里 body id 升序。宽相位用的 `zone.grid` 是每 tick 已重建的 body 网格，所以一个 trigger 只付附近 body 的钱，不是全 zone。
+- 严格重叠：body 正好贴在 trigger 边界上算**外面**。`Body` 被 `despawn` 时，下一 tick 自然产生 `Exit`；`remove_trigger` 则不产生 exit（调用方主动拆了体积，不该再收到它的事件）。
+
+#### 5.48.3 为什么没有 `Stay`
+
+每 tick 给每个仍在里面的 body 发一条 `Stay`，事件量会随“体积里的人数 × 帧率”增长，而信息量为零——`trigger_bodies` 已经给出当前集合。`Enter` / `Exit` 是状态变化，集合是状态本身；要 `Stay` 的游戏拿集合自己判。这是有意的取舍，不是漏了。
+
+#### 5.48.4 实测（`--example trigger_demo`）
+
+一个 trigger 跨 `[-100, 100]`，body 从 `-200` 出发、每 100 ms tick 走 100 mm：
+
+```
+trigger 1 on body 1: 100 mm per tick
+  tick 1: body 1 entered trigger 1
+  tick 1: inside [1], x = -100
+  tick 2: inside [1], x = 0
+  tick 3: inside [1], x = 100
+  tick 4: body 1 left trigger 1
+  tick 4: inside [], x = 200
+  tick 5: inside [], x = 300
+```
+
+断言：`(enters, exits) == (1, 1)`，第 5 tick 后 inside 为空。6 条测试覆盖：进出各一次、边界算外面、两个 body 按 id 排序、`despawn` 产生 exit、跨 zone 不可见、`remove_trigger` 后无事件。
+
+#### 5.48.5 缺口
+
+- 只有轴对齐盒；没有球、胶囊、多边形。
+- 没有 layer / mask / 只测某类 body 的过滤，所有 body 一视同仁。
+- 不检测静态体（静态体是关卡，不是演员）。
+- 每个 trigger 每 tick 一次 `query`，返回 `Vec` 会分配；trigger 少时无所谓，上千个时要改成复用缓冲。
+- 没有 debug draw：`trigger` 目前只是数据，渲染层要自己决定画不画。
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。
