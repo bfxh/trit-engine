@@ -39,6 +39,10 @@ use std::fmt;
 
 use trit_kernel::prelude::*;
 use trit_latency::{FrameClock, FrameTrace, LatencyReport, Marker, PresentPolicy, TraceRing};
+mod pacing;
+
+pub use pacing::{PaceReport, Pacer, Pacing};
+
 use trit_view_adapter::{
     CameraDrive, CameraPose, FrameOutput, InputEvent, InstanceSpec, PointerSample, SceneFrame,
     ViewAdapter, ViewBackend,

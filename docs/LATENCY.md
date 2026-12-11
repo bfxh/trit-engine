@@ -1138,6 +1138,65 @@ cur + alpha·(cur − prev)`，同一个 `alpha`、同一套整数算术（`extr
 - 复跑：`cargo run --release -p trit-swrast --example camera_lag_demo`（同时写 `camera_extrap.ppm`）。
 
 
+## 5.21 M1.43 落地情况（帧节拍：把 `sleep` 的 85 µs 换成 0.2 µs，尾巴留给调度器）
+
+前面每一节都在量"一帧里发生了什么"，这一节量的是**一帧之间**：120 Hz 的循环必须等 8.33 ms，等法
+本身就在预算里。`thread::sleep` 只保证"至少睡这么久"，不保证上限：醒来晚的那几十微秒，帧就晚交
+出去几十微秒，直接进像素年龄。
+
+M1.43 把这件事做成显式的策略 [`Pacing`]，而不是散在 demo 里的 `sleep`：
+
+- `Sleep`：整个等待都睡。
+- `Hybrid { spin_ns }`：睡到截止前 `spin_ns`，剩下自旋。默认 **300 µs**。
+- `Spin`：全程自旋（只适合亚毫秒等待）。
+- `Free`：不等，benchmark 与测试用。
+
+[`Pacer`] 用**绝对网格**推进（`deadline = origin + n·period`），迟到一帧不会把后面所有帧都推后；
+落后超过一个周期就**重新对齐**而不是连画三帧补课——对显示循环来说，追帧比跳帧更糟。
+`PaceReport` 把两笔账分开：`wake_ns` 是"唤醒本身偏了多少"（相对 `max(进入时刻, 截止)`），
+`overrun_ns` 是"进入等待时已经晚了多少"（上一帧的工作超支）。混在一起会把"定时器不准"和
+"这一帧算太久"说成同一件事。
+
+### 只等不干活：300 帧 @ 120 Hz，跑三轮
+
+| 策略 | wake p50 | wake p90 | wake p99 | wake max | 自旋占用 |
+|---|---|---|---|---|---|
+| `sleep` | 64–69 µs | 80–89 µs | 106–728 µs | 0.2–1.6 ms | 0 % |
+| `hybrid 100 µs` | 0.2 µs | 0.2–22 µs | 77–605 µs | 0.8–3.2 ms | 0.35 % |
+| **`hybrid 300 µs`** | **0.2 µs** | **0.2–17 µs** | 27–477 µs | 0.03–3.1 ms | **2.6–2.8 %** |
+| `hybrid 1000 µs` | 0.1–0.2 µs | 0.2–13 µs | 4–156 µs | 0.07–1.7 ms | 11 % |
+
+帧间隔（显示真正看到的节拍，p99−p50）：`sleep` 115 µs，`hybrid 300 µs` **30 µs**（同一次运行）。
+
+三件事值得单独说：
+
+1. **定时器那一项被干净地拿掉了。**`sleep` 的 p50/p90 是 65–89 µs，这是内核对 sleep 的唤醒粒度，
+   每一帧都付；`hybrid 300 µs` 把 p50/p90 压到 **0.2 µs**，代价是 2.7 % 的 CPU（8.33 ms 里的 0.3 ms）。
+   这不是"平均数好看"，是把一个**恒定项**从每一帧里删掉。
+2. **100 µs 的自旋不够。**它的 p90 有时反而比 `sleep` 还差（22 µs）、p99 到 605 µs——因为自旋窗口
+   比唤醒粒度还窄，等于"睡到截止后又醒晚了"，白烧 CPU。300 µs 才是这个内核上的拐点。
+3. **尾巴不是定时器问题，是调度器问题。**三次运行里 `hybrid 300 µs` 的 max 分别是 33 µs、3.1 ms、
+   255 µs，`hybrid 1000 µs` 也没能消掉（1.7 ms）。这台机器只有 2 个 vCPU 且不是独占的，
+   **一旦进程被换下 CPU，自旋多长都没用**——这部分要靠 CPU 亲和性/优先级/独占核，不在 pacing 里。
+   所以文档只声称"拿掉定时器项"，不声称"消掉尾巴"。
+
+### 没做的
+
+- 没有把 `Pacer` 接进 `render_thread_demo`：那一节的同步臂本来就跑不满 120 Hz（一帧 8.5 ms >
+  8.33 ms 预算），在它上面比 pacing 只会把"跟不上帧率"混进"唤醒精度"。等循环真的有余量时再接。
+- 没有 sleep 与 `yield_now` 的中间档，也没有按帧内剩余时间自动调自旋窗口。
+- Windows 的定时器分辨率（默认 15.6 ms，需要 `timeBeginPeriod`）没有测——本机 `D:` 盘满了，
+  Windows 侧这一轮仍然只做 `apply → commit → push`。
+
+### 测试
+
+- `trit-runtime` 27 个（原 22 + 5）：`Free` 立即返回且网格照走、`hybrid` 的自旋不超过预算、
+  `wake` 相对截止而不是相对上次唤醒、超支的循环不被记在 pacer 头上（`overrun` 有值、`wake` 近 0）、
+  长停顿后重新对齐而不是补课。
+- `cargo test --workspace` **218**（原 213 + 5），`sqlite` **223**，`crc-soft` **218**；clippy 0、fmt 干净。
+- 复跑：`cargo run --release -p trit-runtime --example pacing_demo`（`TRIT_PACING_FRAMES` 改帧数）。
+
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。
