@@ -196,6 +196,42 @@ fn main() {
     ));
     expect(&tunneled, &eye, Kind::Tunneling, 3_000);
 
+    // Same 3 m move, but with a 40 mm knife wall halfway along it: neither end of
+    // the tick overlaps the wall, so only the swept volume can see the crossing.
+    let mut through = clean.clone();
+    let mover = through[5];
+    let prev = Point::new(
+        mover.center_mm.x - 3_000,
+        mover.center_mm.y,
+        mover.center_mm.z,
+    );
+    through[5].prev_center_mm = Some(prev);
+    through.push(Body::new(
+        999,
+        space,
+        Point::new(prev.x + 1_500, 20, mover.center_mm.z),
+        20,
+    ));
+    let report = check(&through, Some(&eye), &CheckConfig::default());
+    let crossing = report
+        .findings()
+        .iter()
+        .find(|f| f.kind == Kind::PassThrough)
+        .unwrap_or_else(|| panic!("pass-through not detected: {}", report.summary()));
+    assert_eq!((crossing.id, crossing.other), (6, Some(999)));
+    // 1500 mm to the wall centre, less 500 mm of body and 20 mm of wall = 980.
+    assert!(
+        (975..=985).contains(&crossing.amount_mm),
+        "{}",
+        crossing.amount_mm
+    );
+    println!(
+        "  {:<16} {:>5} mm  id 6 (with id 999)  [{}]",
+        Kind::PassThrough.name(),
+        crossing.amount_mm,
+        crossing.severity
+    );
+
     // 8 m in one tick: tunneling *and* a teleport.
     let mut teleported = clean.clone();
     teleported[6].prev_center_mm = Some(Point::new(

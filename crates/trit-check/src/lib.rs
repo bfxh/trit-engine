@@ -50,6 +50,8 @@
 
 use std::fmt;
 
+use trit_spatial::{sweep_toi, Aabb, Grid};
+
 /// A point or offset in millimetres, integer like the rest of the engine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Point {
@@ -138,12 +140,17 @@ pub enum Kind {
     Teleport,
     /// Eye closer to the ground than the near plane allows.
     CameraLow,
+    /// A body's swept volume crossed another body between two ticks while
+    /// neither end of the tick overlaps. The overlap test cannot see this; the
+    /// sweep can, and it is the difference between "moved far" and "went through".
+    PassThrough,
 }
 
 impl Kind {
     /// Every kind, in report order.
-    pub const ALL: [Kind; 6] = [
+    pub const ALL: [Kind; 7] = [
         Kind::Interpenetration,
+        Kind::PassThrough,
         Kind::Sunk,
         Kind::Tunneling,
         Kind::CameraLow,
@@ -160,6 +167,7 @@ impl Kind {
             Kind::Tunneling => "tunneling",
             Kind::Teleport => "teleport",
             Kind::CameraLow => "camera-low",
+            Kind::PassThrough => "pass-through",
         }
     }
 
@@ -168,7 +176,9 @@ impl Kind {
         match self {
             Kind::Floating => Severity::Info,
             Kind::Tunneling | Kind::Teleport => Severity::Warning,
-            Kind::Sunk | Kind::Interpenetration | Kind::CameraLow => Severity::Error,
+            Kind::Sunk | Kind::Interpenetration | Kind::CameraLow | Kind::PassThrough => {
+                Severity::Error
+            }
         }
     }
 
@@ -180,6 +190,7 @@ impl Kind {
             Kind::CameraLow => 3,
             Kind::Teleport => 4,
             Kind::Floating => 5,
+            Kind::PassThrough => 6,
         }
     }
 }
@@ -242,6 +253,9 @@ pub struct CheckConfig {
     pub teleport_mm: i64,
     /// Minimum eye height above the ground: near plane plus a margin.
     pub min_eye_mm: i64,
+    /// Above this many bodies the broad phase switches from all pairs to a
+    /// uniform grid. Small scenes keep the simpler path on purpose.
+    pub grid_min_bodies: usize,
     /// Cap on retained findings; the counters still count everything.
     pub max_findings: usize,
 }
@@ -256,6 +270,7 @@ impl Default for CheckConfig {
             tunnel_widths: 2,
             teleport_mm: 5_000,
             min_eye_mm: 300,
+            grid_min_bodies: 24,
             max_findings: 64,
         }
     }
@@ -265,6 +280,7 @@ impl Default for CheckConfig {
 #[derive(Clone, Debug, Default)]
 pub struct Report {
     bodies: u64,
+    possible_pairs: u64,
     tested_pairs: u64,
     cross_space_pairs: u64,
     suppressed: u64,
@@ -277,7 +293,12 @@ impl Report {
         self.bodies
     }
 
-    /// Pairs compared for overlap.
+    /// Pairs the scene has in total, `n * (n - 1) / 2` before any broad phase.
+    pub fn possible_pairs(&self) -> u64 {
+        self.possible_pairs
+    }
+
+    /// Pairs the broad phase actually handed to the narrow phase.
     pub fn tested_pairs(&self) -> u64 {
         self.tested_pairs
     }
@@ -342,8 +363,8 @@ impl Report {
 #[derive(Clone, Debug, Default)]
 pub struct Health {
     frames: u64,
-    counts: [u64; 6],
-    worst: [i64; 6],
+    counts: [u64; 7],
+    worst: [i64; 7],
     suppressed: u64,
     pairs: u64,
     cross_space: u64,
@@ -423,6 +444,7 @@ impl Health {
 pub fn check(bodies: &[Body], camera: Option<&Camera>, config: &CheckConfig) -> Report {
     let mut report = Report {
         bodies: bodies.len() as u64,
+        possible_pairs: (bodies.len() as u64) * (bodies.len() as u64).saturating_sub(1) / 2,
         ..Report::default()
     };
     let push = |report: &mut Report, finding: Finding| {
@@ -511,10 +533,11 @@ pub fn check(bodies: &[Body], camera: Option<&Camera>, config: &CheckConfig) -> 
         }
     }
 
-    for (index, a) in bodies.iter().enumerate() {
-        for b in &bodies[index + 1..] {
+    let pairs = candidate_pairs(bodies, config, &mut report);
+    for (ia, ib) in pairs {
+        let (a, b) = (&bodies[ia], &bodies[ib]);
+        {
             if a.space != b.space {
-                report.cross_space_pairs += 1;
                 continue;
             }
             report.tested_pairs += 1;
@@ -546,7 +569,161 @@ pub fn check(bodies: &[Body], camera: Option<&Camera>, config: &CheckConfig) -> 
         }
     }
 
+    // Swept pass: an overlap test at the two ends of a tick cannot see a body
+    // that passed through a thin wall and came out the other side. The swept
+    // broad phase is built on each body's whole path, so a crossing becomes a
+    // pair even when neither end overlaps.
+    for (ia, ib) in swept_pairs(bodies, config) {
+        let (a, b) = (&bodies[ia], &bodies[ib]);
+        if a.space != b.space {
+            continue;
+        }
+        let (mover, prev, other) = match (a.prev_center_mm, b.prev_center_mm) {
+            (Some(prev), _) => (a, Some(prev), b),
+            (None, Some(prev)) => (b, Some(prev), a),
+            (None, None) => continue,
+        };
+        let Some(prev) = prev else { continue };
+        let start = Aabb::cube([prev.x, prev.y, prev.z], mover.half_mm);
+        let now = Aabb::cube(
+            [mover.center_mm.x, mover.center_mm.y, mover.center_mm.z],
+            mover.half_mm,
+        );
+        let target = Aabb::cube(
+            [other.center_mm.x, other.center_mm.y, other.center_mm.z],
+            other.half_mm,
+        );
+        // Both ends overlapping is the interpenetration case, already reported;
+        // starting inside the other body is not a crossing either.
+        if start.overlaps(&target) || now.overlaps(&target) {
+            continue;
+        }
+        let delta = [
+            mover.center_mm.x - prev.x,
+            mover.center_mm.y - prev.y,
+            mover.center_mm.z - prev.z,
+        ];
+        if let Some(toi) = sweep_toi(&start, delta, &target) {
+            if toi > 0.0 {
+                let travelled = ((delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2])
+                    as f64)
+                    .sqrt()
+                    * toi as f64;
+                push(
+                    &mut report,
+                    Finding {
+                        kind: Kind::PassThrough,
+                        severity: Kind::PassThrough.severity(),
+                        id: mover.id,
+                        other: Some(other.id),
+                        amount_mm: travelled as i64,
+                    },
+                );
+            }
+        }
+    }
+
     report
+}
+
+/// Pairs whose swept volumes share a cell. Same grid as the static phase, but
+/// built on the union of each body's previous and current box.
+fn swept_pairs(bodies: &[Body], config: &CheckConfig) -> Vec<(usize, usize)> {
+    let swept = |body: &Body| -> Aabb {
+        let now = Aabb::cube(
+            [body.center_mm.x, body.center_mm.y, body.center_mm.z],
+            body.half_mm.max(0),
+        );
+        match body.prev_center_mm {
+            Some(prev) => now.union(&Aabb::cube([prev.x, prev.y, prev.z], body.half_mm.max(0))),
+            None => now,
+        }
+    };
+    let boxes: Vec<Aabb> = bodies.iter().map(swept).collect();
+
+    if bodies.len() < config.grid_min_bodies {
+        let mut pairs = Vec::new();
+        for (index, a) in boxes.iter().enumerate() {
+            for (offset, b) in boxes[index + 1..].iter().enumerate() {
+                if a.overlaps(b) {
+                    pairs.push((index, index + 1 + offset));
+                }
+            }
+        }
+        return pairs;
+    }
+
+    let widest = boxes
+        .iter()
+        .map(|b| b.half(0).max(b.half(1)).max(b.half(2)))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let mut grid = Grid::new(widest * 2);
+    for &b in &boxes {
+        grid.insert(b);
+    }
+    grid.pairs()
+        .into_iter()
+        .map(|(a, b)| (a as usize, b as usize))
+        .collect()
+}
+
+/// Pairs the narrow phase has to look at.
+///
+/// Below `grid_min_bodies` this is every pair: fewer moving parts than a grid,
+/// and small scenes finish in microseconds anyway. Above it a uniform grid
+/// buckets bodies by their AABB and only neighbours in a cell become candidates,
+/// which turns the O(n²) pair list into something that tracks the number of
+/// bodies that actually touch. Candidate ≠ overlapping: the narrow phase still
+/// decides.
+fn candidate_pairs(
+    bodies: &[Body],
+    config: &CheckConfig,
+    report: &mut Report,
+) -> Vec<(usize, usize)> {
+    if bodies.len() < config.grid_min_bodies {
+        let mut pairs = Vec::with_capacity(bodies.len() * bodies.len() / 2);
+        for (index, a) in bodies.iter().enumerate() {
+            for (offset, b) in bodies[index + 1..].iter().enumerate() {
+                if a.space != b.space {
+                    report.cross_space_pairs += 1;
+                    continue;
+                }
+                pairs.push((index, index + 1 + offset));
+            }
+        }
+        return pairs;
+    }
+
+    let widest = bodies.iter().map(|b| b.half_mm).max().unwrap_or(1).max(1);
+    let mut grid = Grid::new(widest * 2);
+    for body in bodies {
+        grid.insert(Aabb::cube(
+            [body.center_mm.x, body.center_mm.y, body.center_mm.z],
+            body.half_mm.max(0),
+        ));
+    }
+    // Cross-space pairs never reach the grid: count them arithmetically so the
+    // number means the same thing whichever broad phase ran.
+    let mut per_space: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+    for body in bodies {
+        *per_space.entry(body.space).or_default() += 1;
+    }
+    let same_space: u64 = per_space
+        .values()
+        .map(|n| n * n.saturating_sub(1) / 2)
+        .sum();
+    report.cross_space_pairs = report.possible_pairs - same_space;
+
+    let mut pairs: Vec<(usize, usize)> = grid
+        .pairs()
+        .into_iter()
+        .map(|(a, b)| (a as usize, b as usize))
+        .filter(|&(a, b)| bodies[a].space == bodies[b].space)
+        .collect();
+    pairs.sort_unstable();
+    pairs
 }
 
 #[cfg(test)]
@@ -624,6 +801,92 @@ mod tests {
         let report = check(&[body], None, &CheckConfig::default());
         assert_eq!(report.count(Kind::Tunneling), 1);
         assert_eq!(report.count(Kind::Teleport), 1);
+    }
+
+    #[test]
+    fn a_body_that_crosses_a_thin_wall_is_reported_as_pass_through() {
+        // 20 mm body at z = -100 moving to z = +100, a 20 mm wall at z = 0..20:
+        // the two ends of the tick are both clear, the path is not.
+        let wall = Body {
+            id: 2,
+            space: 1,
+            center_mm: Point::new(0, 500, 10),
+            prev_center_mm: None,
+            half_mm: 500,
+        };
+        let body =
+            Body::new(1, 1, Point::new(0, 500, 100), 10).moved_from(Point::new(0, 500, -100));
+        // The wall is a 1 m cube, so shrink it: only the 20 mm slab matters.
+        let thin = Body {
+            half_mm: 10,
+            center_mm: Point::new(0, 500, 10),
+            ..wall
+        };
+
+        let report = check(&[body, thin], None, &CheckConfig::default());
+        assert_eq!(report.count(Kind::PassThrough), 1, "{}", report.summary());
+        let finding = report
+            .findings()
+            .iter()
+            .find(|f| f.kind == Kind::PassThrough)
+            .expect("finding");
+        assert_eq!(finding.id, 1);
+        assert_eq!(finding.other, Some(2));
+        // Impact at t = 0.45 of 200 mm, a little over 90 mm of travel.
+        assert!(
+            (85..=95).contains(&finding.amount_mm),
+            "{}",
+            finding.amount_mm
+        );
+        assert_eq!(finding.severity, Severity::Error);
+
+        // Fast but nothing in the way: tunneling (moved far) but no pass-through.
+        let alone =
+            Body::new(3, 1, Point::new(20_000, 500, 0), 10).moved_from(Point::new(0, 500, 0));
+        let report = check(&[alone], None, &CheckConfig::default());
+        assert_eq!(report.count(Kind::PassThrough), 0);
+        assert_eq!(report.count(Kind::Tunneling), 1);
+    }
+
+    #[test]
+    fn the_grid_finds_the_same_findings_as_all_pairs() {
+        // 60 bodies on a 10x6 lattice, 700 mm apart with 500 mm half extents, so
+        // neighbours really do interpenetrate. Same answer, fewer pairs tested.
+        let bodies: Vec<Body> = (0..60u64)
+            .map(|i| {
+                cube(
+                    i + 1,
+                    (i % 10) as i64 * 700,
+                    500,
+                    (i / 10) as i64 * 700,
+                    500,
+                )
+            })
+            .collect();
+
+        let mut config = CheckConfig::default();
+        let grid = check(&bodies, None, &config);
+        config.grid_min_bodies = usize::MAX;
+        let naive = check(&bodies, None, &config);
+
+        assert_eq!(grid.possible_pairs(), naive.possible_pairs());
+        assert_eq!(naive.tested_pairs(), naive.possible_pairs());
+        assert!(grid.tested_pairs() < naive.tested_pairs());
+        assert_eq!(
+            grid.count(Kind::Interpenetration),
+            naive.count(Kind::Interpenetration)
+        );
+
+        let key = |report: &Report| {
+            let mut found: Vec<(u64, Option<u64>, i64)> = report
+                .findings()
+                .iter()
+                .map(|f| (f.id, f.other, f.amount_mm))
+                .collect();
+            found.sort_unstable();
+            found
+        };
+        assert_eq!(key(&grid), key(&naive));
     }
 
     #[test]

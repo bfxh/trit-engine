@@ -39,10 +39,14 @@ use std::f32::consts::PI;
 use std::io::{self, Write};
 use std::time::Instant;
 
+use trit_spatial::{AabbM, Frustum};
 use trit_view_adapter::{FrameOutput, SceneFrame, ViewBackend, ViewError};
 
 /// Near plane in metres. Triangles crossing it are dropped, not clipped.
 pub const NEAR_M: f32 = 0.15;
+/// Far plane for the frustum test, metres. The fog has faded the ground to the sky
+/// long before this, so nothing beyond it would have been visible anyway.
+pub const FAR_M: f32 = 500.0;
 
 /// Camera height above the procedural ground, in metres.
 pub const EYE_M: f32 = 4.0;
@@ -59,6 +63,8 @@ const CELL_M: f32 = 1.0;
 pub struct RenderStats {
     /// Cube triangles that survived the near-plane test.
     pub triangles: u32,
+    /// Instances rejected by the frustum test before any projection work.
+    pub culled: u32,
     /// Pixels the cubes actually wrote (after the depth test).
     pub covered_px: u32,
     /// Wall time spent inside `submit`.
@@ -71,6 +77,7 @@ pub struct RenderStats {
 pub struct Swrast {
     width: u32,
     height: u32,
+    culling: bool,
     color: Vec<u8>,
     depth: Vec<f32>,
     stats: RenderStats,
@@ -86,6 +93,7 @@ impl Swrast {
         Self {
             width,
             height,
+            culling: true,
             color: vec![0; (width * height * 4) as usize],
             depth: vec![0.0; (width * height) as usize],
             stats: RenderStats::default(),
@@ -103,6 +111,13 @@ impl Swrast {
     /// walks.
     pub fn set_world_anchor(&mut self, anchor_m: [f32; 3]) {
         self.anchor_m = anchor_m;
+    }
+
+    /// Turn the frustum test on or off. On by default; off is for A/B runs that
+    /// want to measure what it buys.
+    pub fn with_culling(mut self, culling: bool) -> Self {
+        self.culling = culling;
+        self
     }
 
     /// Framebuffer size.
@@ -154,9 +169,24 @@ impl Swrast {
 
         let mut triangles = 0u32;
         let mut covered = 0u32;
+        let mut culled = 0u32;
+        // Same parameters the projection below uses, so a cull decision and a
+        // draw decision cannot disagree about the view.
+        let frustum = Frustum::at_origin(
+            camera.yaw_deg,
+            camera.pitch_deg,
+            camera.fov_y_deg,
+            aspect,
+            NEAR_M,
+            FAR_M,
+        );
         for instance in &frame.snapshot.instances {
             let position = trit_view_adapter::interpolate(instance, frame.alpha);
             let half_m = 0.5 + (instance.asset.get() % 3) as f32 * 0.35;
+            if self.culling && !frustum.visible(&AabbM::cube(position, half_m)) {
+                culled += 1;
+                continue;
+            }
             let tint = tint(instance.asset.get(), instance.flags);
             let Some(corners) = project_cube(
                 position,
@@ -180,6 +210,7 @@ impl Swrast {
         self.frames += 1;
         self.stats = RenderStats {
             triangles,
+            culled,
             covered_px: covered,
             submit_ns: 0,
         };
@@ -603,6 +634,28 @@ mod tests {
         let second = submit(&mut adapter, &mut backend, camera, 0.0, &[], 0.0);
         assert_eq!(first, second, "same frame must hash the same");
         assert_eq!(backend.frames(), 2);
+    }
+
+    #[test]
+    fn culling_drops_instances_behind_the_camera_and_keeps_the_image() {
+        let (mut adapter, landing) = setup();
+        let camera = WorldPos::new(landing, Vec3Mm::ZERO);
+        // One cube ahead, two behind: those two must be rejected before
+        // projection, and rejecting them must not change a single pixel.
+        let instances = [
+            spec(landing, 1, 0, [0, 0, 6_000], None),
+            spec(landing, 2, 1, [0, 0, -8_000], None),
+            spec(landing, 3, 2, [0, 0, -20_000], None),
+        ];
+        let mut on = Swrast::new(W, H);
+        let hash_on = submit(&mut adapter, &mut on, camera, 0.0, &instances, 0.0);
+        assert_eq!(on.stats().culled, 2);
+
+        let mut off = Swrast::new(W, H).with_culling(false);
+        let hash_off = submit(&mut adapter, &mut off, camera, 0.0, &instances, 0.0);
+        assert_eq!(off.stats().culled, 0);
+        assert_eq!(on.pixels(), off.pixels());
+        assert_eq!(hash_on, hash_off);
     }
 
     #[test]

@@ -10,6 +10,7 @@ description = "Reference software rasterizer backend: turns a SceneFrame into re
 
 [dependencies]
 trit-view-adapter = { path = "../trit-view-adapter" }
+trit-spatial = { path = "../trit-spatial" }
 
 [dev-dependencies]
 trit-kernel = { workspace = true }

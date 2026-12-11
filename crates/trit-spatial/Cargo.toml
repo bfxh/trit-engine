@@ -1,0 +1,11 @@
+[package]
+name = "trit-spatial"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Axis-aligned boxes, a uniform grid for broad-phase pairs, and a conservative frustum test"
+
+[dependencies]

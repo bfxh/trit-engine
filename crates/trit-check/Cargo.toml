@@ -9,6 +9,7 @@ publish = false
 description = "Scene health checks: interpenetration, ground contact, tunneling, camera clearance"
 
 [dependencies]
+trit-spatial = { path = "../trit-spatial" }
 
 [dev-dependencies]
 trit-kernel = { workspace = true }
