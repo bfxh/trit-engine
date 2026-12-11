@@ -8,6 +8,18 @@
 - `crates/trit-store` 是引擎热存储（Journal / Snapshot / CAS / Zone GC），不是通用数据库；它依赖 `trit-kernel`，留在本仓。
 - 需要通用 DB 时，用 git dependency 接 `trit-db`；不要把 DB 源码塞进引擎仓。
 
+## 分支、标签与换行
+
+- 主线只有 `main`：一个里程碑一次提交，直接落主干（68 次提交、零长期分支）。要并行实验就开
+  `exp/<名字>`，落地即删，不留合并僵尸。
+- 里程碑打轻量标签 `m1.<x>`（如 `m1.60`），指向那次落地的提交。标签的含义是"这一版跑过全量
+  测试"，不是"对外发布"。
+- 换行由 `.gitattributes` 决定：仓库内 LF，只有 `*.ps1` / `*.bat` 是 CRLF，`*.ppm` / `*.png`
+  按二进制。加这条之前的代价是每个补丁都要在 Windows 上重新拼 CRLF，`git apply` 才不报
+  context 不匹配。
+- 生成物不进仓：`threaded.ppm` 已从索引移除（输出路径可用 `TRIT_THREAD_OUT` 改），`target/`、
+  `lean/.lake` 在 `.gitignore` 里。`docs/*-raw.txt` 是文档数字的原始证据，保留。
+
 TRIT 不是“另一个 UE5”。目标品类是 **连续宇宙 + 工程沙盒 + 标准化模组**：同一颗行星从轨道可看、可穿大气、可落地，飞船内部、行星表面和太空不切场景；建造、电力、物流、损伤和持久化由规则层定义，而不是写死在渲染器里。
 
 M0 只做这件事的**地基**：把“坐标、帧、区域、时间”做成可测试、可验证、可被后续前端/服务器/模组依赖的内核。它不是渲染器，也不是物理引擎；渲染与前端由 LSSMJ 层提供。
@@ -175,6 +187,8 @@ M0 只做这件事的**地基**：把“坐标、帧、区域、时间”做成�
 ```text
 trit-engine/
 ├─ Cargo.toml
+├─ .gitattributes         # 仓库换行唯一真源：LF，只有 *.ps1/*.bat 是 CRLF
+├─ .editorconfig
 ├─ crates/
 │  ├─ trit-kernel/        # 无渲染、无 IO 的纯内核
 │  ├─ trit-store/         # Journal + 协调器 + 共享 reader + Snapshot v3 + CAS/GC + 冷层 catalog + 基准
@@ -182,10 +196,13 @@ trit-engine/
 │  ├─ trit-latency/       # 六段延迟 marker、环形缓冲、p50/p90/p99 报告与 PresentPolicy
 │  ├─ trit-runtime/       # 游戏帧循环：tick → 快照 → 晚锁存 → 提交 → 出报告（--example runtime_demo、collision_demo、spaces_demo）
 │  ├─ trit-swrast/        # 参考软件光栅化器 + 渲染线程：SceneFrame 进、真像素出（--example render_demo / render_thread_demo / camera_lag_demo）
+│  ├─ trit-check/         # 只看位置的场景检查：七项 + 多场景（--example health_demo / scene_demo）
+│  ├─ trit-spatial/       # 零依赖空间结构 + Sim：Aabb/Grid/sweep/move_and_slide/body 响应（--example swept_demo / push_demo）
 │  └─ trit-headless/      # 坐标/区域验收演示 + 回归测试
 ├─ lean/                  # Lean 4 模型与证明
 ├─ scripts/dev-env.ps1    # 环境自检/修复：盘符、target-dir、git 依赖、设计文档链
 ├─ docs/
+│  ├─ README.md           # docs 索引：哪份文档回答什么问题
 │  ├─ M0.md               # 验收记录、失败修复、边界
 │  ├─ STORAGE-M1.5.md     # Journal / CommitCoordinator 总设计
 │  ├─ ZONE-LOCK.md        # writer.lock + 共享 reader

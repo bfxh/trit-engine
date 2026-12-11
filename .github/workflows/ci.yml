@@ -1,4 +1,4 @@
-name: m0
+name: ci
 
 on:
   push:
@@ -6,7 +6,7 @@ on:
 
 jobs:
   rust:
-    name: Rust kernel + headless demo
+    name: Linux · kernel + headless + storage + engine
     runs-on: ubuntu-latest
     env:
       # 仓库里 .cargo/config.toml 的 target-dir 是 Windows 盘符（D:/...）：在 Linux 上会被当成
@@ -29,6 +29,28 @@ jobs:
       # crc-hw 默认开；这一趟保证 slicing-by-8 那条路径也真的被编译和执行到。
       - name: Tests (software CRC)
         run: cargo test --workspace --features trit-store/crc-soft
+      # 冷层 SQLite 是 feature-gated：上面两趟根本不编译它。
+      - name: Tests (SQLite cold layer)
+        run: cargo test --workspace --features trit-store/sqlite
+
+  windows:
+    name: Windows · 换行与整数算术的第二双眼睛
+    runs-on: windows-latest
+    env:
+      # 同上：D: 在 runner 上不存在，必须覆盖。
+      CARGO_TARGET_DIR: target
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      # 两条结论只在 Windows 上成立，所以这里必须有：
+      #   1. checkout 出来的换行由 .gitattributes 决定，fmt 在 Windows 上也要干净；
+      #   2. 引擎的检测与响应是整数毫米算术，跨平台必须逐位相同（§5.37、§5.38）。
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Tests
+        run: cargo test --workspace
 
   lean:
     name: Lean model

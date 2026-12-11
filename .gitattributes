@@ -1,0 +1,25 @@
+# 让仓库里的换行只由这里决定，而不是由谁在哪台机器上 checkout 决定。
+# 教训：M1.55–M1.60 每个补丁都要在 Windows 上重新拼 CRLF，`git apply` 才不报 context 不匹配。
+* text=auto eol=lf
+
+*.rs   text eol=lf
+*.toml text eol=lf
+*.md   text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.txt  text eol=lf
+Cargo.lock text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+
+# 只在 Windows 上被 PowerShell 读的文件才用 CRLF。
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+
+# 二进制证据，不参与换行归一化。
+*.ppm  binary
+*.png  binary
+*.jpg  binary
+*.gif  binary
+*.zip  binary
