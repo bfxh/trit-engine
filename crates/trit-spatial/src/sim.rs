@@ -1,0 +1,470 @@
+//! A world that owns its bodies, so the tick does not have to.
+//!
+//! [`move_and_slide`](crate::move_and_slide) answers "where does this one box
+//! end up". A frame loop needs one more layer: the body table, the static
+//! geometry it may hit, and the fact that two scenes are two coordinate spaces
+//! and must never collide with each other. That is this module.
+//!
+//! ```text
+//! let mut sim = Sim::new(2_000);
+//! sim.space_mut(7).add_static(Aabb::cube([3_000, 250, 0], 250));
+//! sim.space_mut(7).add_body(1, Aabb::cube([0, 75, 0], 75), [216_000, 0, 0]);
+//! sim.step(8_333_333);            // one 120 Hz tick
+//! assert_eq!(sim.space(7).unwrap().mover(1).unwrap().body().max[0], 2_999);
+//! ```
+//!
+//! What it deliberately is not: no broad phase across spaces, no rotation, no
+//! moving obstacles, no body-vs-body response. Statics are per space, movers are
+//! per space, and a body in space 7 cannot see space 3's walls even when their
+//! numbers overlap.
+
+use crate::{Aabb, Grid, MoveResult, Slider, SKIN_MM};
+
+/// One body that moves: its box, its velocity, and what the last step did.
+#[derive(Clone, Debug)]
+pub struct Mover {
+    id: u64,
+    body: Aabb,
+    prev: Aabb,
+    velocity_mm_s: [i64; 3],
+    asked: [i64; 3],
+    last: MoveResult,
+}
+
+impl Mover {
+    /// Stable id, assigned by the caller.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Box as of the last completed step.
+    pub fn body(&self) -> Aabb {
+        self.body
+    }
+
+    /// Box before the last completed step, for swept checks.
+    pub fn prev(&self) -> Aabb {
+        self.prev
+    }
+
+    /// Velocity, millimetres per second.
+    pub fn velocity(&self) -> [i64; 3] {
+        self.velocity_mm_s
+    }
+
+    /// What the last step did to this mover.
+    pub fn last(&self) -> &MoveResult {
+        &self.last
+    }
+
+    /// Whether the last step lost any part of the requested movement.
+    pub fn was_blocked(&self) -> bool {
+        self.last.delta != self.asked
+    }
+
+    /// The movement the last step asked for, before anything blocked it.
+    pub fn asked(&self) -> [i64; 3] {
+        self.asked
+    }
+}
+
+/// One coordinate space: its statics, its movers, and the grid over the statics.
+#[derive(Debug)]
+pub struct SpaceSim {
+    space: u64,
+    statics: Vec<Aabb>,
+    grid: Grid,
+    dirty: bool,
+    rebuilds: u64,
+    movers: Vec<Mover>,
+    slider: Slider,
+}
+
+impl SpaceSim {
+    fn new(space: u64, cell_mm: i64) -> Self {
+        Self {
+            space,
+            statics: Vec::new(),
+            grid: Grid::new(cell_mm),
+            dirty: false,
+            rebuilds: 0,
+            movers: Vec::new(),
+            slider: Slider::new(),
+        }
+    }
+
+    /// The space key this sim belongs to.
+    pub fn space(&self) -> u64 {
+        self.space
+    }
+
+    /// Static obstacles, in this space's millimetres.
+    pub fn statics(&self) -> &[Aabb] {
+        &self.statics
+    }
+
+    /// Movers, in insertion order.
+    pub fn movers(&self) -> &[Mover] {
+        &self.movers
+    }
+
+    /// One mover by id.
+    pub fn mover(&self, id: u64) -> Option<&Mover> {
+        self.movers.iter().find(|mover| mover.id == id)
+    }
+
+    /// How many times the static grid has been rebuilt.
+    ///
+    /// Statics do not move, so this should track edits, not ticks: a world of
+    /// 500 walls costs one rebuild, and then nothing per frame.
+    pub fn rebuilds(&self) -> u64 {
+        self.rebuilds
+    }
+
+    /// Add a static box. The grid is rebuilt at the start of the next step.
+    pub fn add_static(&mut self, aabb: Aabb) -> &mut Self {
+        self.statics.push(aabb);
+        self.dirty = true;
+        self
+    }
+
+    /// Replace every static box.
+    pub fn set_statics(&mut self, statics: Vec<Aabb>) -> &mut Self {
+        self.statics = statics;
+        self.dirty = true;
+        self
+    }
+
+    /// Add a mover. Ids are the caller's; duplicates are allowed but make
+    /// [`SpaceSim::mover`] return the first one.
+    pub fn add_body(&mut self, id: u64, body: Aabb, velocity_mm_s: [i64; 3]) -> &mut Self {
+        let empty = MoveResult {
+            from: body,
+            to: body,
+            delta: [0; 3],
+            slides: 0,
+            pushed_mm: 0,
+            hit: false,
+        };
+        self.movers.push(Mover {
+            id,
+            body,
+            prev: body,
+            velocity_mm_s,
+            asked: [0; 3],
+            last: empty,
+        });
+        self
+    }
+
+    /// Change a mover's velocity; the step applies it next tick.
+    pub fn set_velocity(&mut self, id: u64, velocity_mm_s: [i64; 3]) -> bool {
+        if let Some(mover) = self.movers.iter_mut().find(|mover| mover.id == id) {
+            mover.velocity_mm_s = velocity_mm_s;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Drop a mover by id.
+    pub fn remove_body(&mut self, id: u64) -> bool {
+        let before = self.movers.len();
+        self.movers.retain(|mover| mover.id != id);
+        self.movers.len() != before
+    }
+
+    /// Rebuild the static grid if statics changed since the last rebuild.
+    fn ensure_grid(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.grid.clear();
+        for wall in &self.statics {
+            self.grid.insert(*wall);
+        }
+        self.dirty = false;
+        self.rebuilds += 1;
+    }
+
+    /// Advance every mover in this space by `dt_ns`.
+    fn step(&mut self, dt_ns: u64) -> SpaceStats {
+        self.ensure_grid();
+        let mut stats = SpaceStats::default();
+        let Self {
+            grid,
+            movers,
+            slider,
+            ..
+        } = self;
+        for mover in movers.iter_mut() {
+            let delta = scale(mover.velocity_mm_s, dt_ns);
+            mover.prev = mover.body;
+            mover.asked = delta;
+            mover.last = slider.slide(grid, mover.body, delta, 4);
+            mover.body = mover.last.to;
+            stats.bodies += 1;
+            stats.slides += u64::from(mover.last.slides);
+            stats.pushed_mm += mover.last.pushed_mm;
+            if mover.last.delta != delta {
+                stats.blocked += 1;
+            }
+        }
+        stats
+    }
+}
+
+/// What one space did in one step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpaceStats {
+    /// Movers advanced.
+    pub bodies: u64,
+    /// Contacts resolved across all movers.
+    pub slides: u64,
+    /// Total depenetration, millimetres.
+    pub pushed_mm: i64,
+    /// Movers that lost part of their requested step.
+    pub blocked: u64,
+}
+
+/// What the whole world did in one step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StepStats {
+    /// Spaces stepped.
+    pub spaces: u64,
+    /// Movers advanced.
+    pub bodies: u64,
+    /// Contacts resolved.
+    pub slides: u64,
+    /// Total depenetration, millimetres.
+    pub pushed_mm: i64,
+    /// Movers that lost part of their requested step.
+    pub blocked: u64,
+}
+
+impl StepStats {
+    fn add(&mut self, space: SpaceStats) {
+        self.spaces += 1;
+        self.bodies += space.bodies;
+        self.slides += space.slides;
+        self.pushed_mm += space.pushed_mm;
+        self.blocked += space.blocked;
+    }
+}
+
+/// A set of spaces, each with its own statics and movers, stepped together.
+#[derive(Debug)]
+pub struct Sim {
+    cell_mm: i64,
+    spaces: Vec<SpaceSim>,
+}
+
+impl Sim {
+    /// Build a sim whose static grids use `cell_mm` cells.
+    pub fn new(cell_mm: i64) -> Self {
+        Self {
+            cell_mm: cell_mm.max(SKIN_MM * 2),
+            spaces: Vec::new(),
+        }
+    }
+
+    /// The space for `space`, created empty on first use.
+    ///
+    /// Creating on demand is the whole multi-scene story here: the caller's
+    /// scene ids go straight in, and a scene that was never touched costs
+    /// nothing.
+    pub fn space_mut(&mut self, space: u64) -> &mut SpaceSim {
+        if let Some(index) = self.spaces.iter().position(|sim| sim.space == space) {
+            return &mut self.spaces[index];
+        }
+        self.spaces.push(SpaceSim::new(space, self.cell_mm));
+        self.spaces.last_mut().expect("just pushed")
+    }
+
+    /// The space for `space`, if it exists.
+    pub fn space(&self, space: u64) -> Option<&SpaceSim> {
+        self.spaces.iter().find(|sim| sim.space == space)
+    }
+
+    /// Every space, in creation order.
+    pub fn spaces(&self) -> &[SpaceSim] {
+        &self.spaces
+    }
+
+    /// Drop a space and everything in it.
+    pub fn remove_space(&mut self, space: u64) -> bool {
+        let before = self.spaces.len();
+        self.spaces.retain(|sim| sim.space != space);
+        self.spaces.len() != before
+    }
+
+    /// Advance every space by `dt_ns`.
+    ///
+    /// Spaces are independent: the loop is over spaces, and no mover ever sees
+    /// another space's grid. Cost is linear in bodies plus the first-step grid
+    /// rebuild per space.
+    pub fn step(&mut self, dt_ns: u64) -> StepStats {
+        let mut stats = StepStats::default();
+        for space in &mut self.spaces {
+            stats.add(space.step(dt_ns));
+        }
+        stats
+    }
+}
+
+/// `velocity * dt` in millimetres, rounded to nearest, through i128 so a fast
+/// body over a long frame cannot wrap.
+///
+/// Rounding, not truncation, because the leftover matters: 120 Hz and 60 Hz must
+/// cover the same distance over the same wall time, and truncating loses up to a
+/// millimetre per step — 60 mm after one second at 120 mm/s. With rounding the
+/// two rates agree exactly whenever the per-step distance is a whole millimetre.
+fn scale(velocity_mm_s: [i64; 3], dt_ns: u64) -> [i64; 3] {
+    let dt = dt_ns as i128;
+    let half = 500_000_000i128;
+    let axis = |v: i64| {
+        let n = v as i128 * dt;
+        (if n >= 0 {
+            (n + half) / 1_000_000_000
+        } else {
+            (n - half) / 1_000_000_000
+        }) as i64
+    };
+    [
+        axis(velocity_mm_s[0]),
+        axis(velocity_mm_s[1]),
+        axis(velocity_mm_s[2]),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STEP_120: u64 = 8_333_333;
+
+    /// 216 m/s at 120 Hz = 1 800 mm of ask per step.
+    fn fast() -> [i64; 3] {
+        [216_000, 0, 0]
+    }
+
+    fn wall(x: i64) -> Aabb {
+        Aabb::new([x, 0, -1_500], [x + 500, 2_000, 1_500])
+    }
+
+    #[test]
+    fn a_space_stops_its_own_bodies_at_the_skin() {
+        let mut sim = Sim::new(2_000);
+        sim.space_mut(7).add_static(wall(3_000));
+        sim.space_mut(7)
+            .add_body(1, Aabb::cube([0, 500, 0], 150), fast());
+
+        for _ in 0..4 {
+            sim.step(STEP_120);
+        }
+        let mover = sim.space(7).expect("space").mover(1).expect("mover");
+        assert_eq!(mover.body().max[0], 3_000 - SKIN_MM);
+        assert!(mover.was_blocked());
+        assert_eq!(mover.last().pushed_mm, 0);
+    }
+
+    #[test]
+    fn a_wall_in_one_space_never_touches_a_body_in_another() {
+        let mut sim = Sim::new(2_000);
+        sim.space_mut(1).add_static(wall(3_000));
+        // Same numbers, different space: nothing in its way.
+        sim.space_mut(2)
+            .add_body(1, Aabb::cube([0, 500, 0], 150), fast());
+
+        for _ in 0..4 {
+            sim.step(STEP_120);
+        }
+        assert!(
+            sim.space(1).expect("space 1").mover(1).is_none(),
+            "space 1 has no bodies"
+        );
+        let free = sim.space(2).expect("space 2").mover(1).expect("mover");
+        assert_eq!(free.body().center()[0], 4 * 1_800);
+        assert!(!free.was_blocked());
+    }
+
+    #[test]
+    fn the_grid_is_rebuilt_for_edits_not_for_ticks() {
+        let mut sim = Sim::new(2_000);
+        sim.space_mut(3).add_static(wall(3_000));
+        sim.space_mut(3)
+            .add_body(1, Aabb::cube([0, 500, 0], 150), fast());
+
+        sim.step(STEP_120);
+        assert_eq!(sim.space(3).expect("space").rebuilds(), 1);
+        for _ in 0..10 {
+            sim.step(STEP_120);
+        }
+        assert_eq!(
+            sim.space(3).expect("space").rebuilds(),
+            1,
+            "ten steps, one rebuild"
+        );
+
+        sim.space_mut(3).add_static(wall(9_000));
+        sim.step(STEP_120);
+        assert_eq!(sim.space(3).expect("space").rebuilds(), 2);
+    }
+
+    #[test]
+    fn the_same_wall_time_moves_the_same_distance_at_60_and_120_hz() {
+        let mut fast_hz = Sim::new(2_000);
+        fast_hz
+            .space_mut(0)
+            .add_body(1, Aabb::cube([0, 500, 0], 150), [120_000, 0, 0]);
+        for _ in 0..120 {
+            fast_hz.step(STEP_120);
+        }
+        let mut slow_hz = Sim::new(2_000);
+        slow_hz
+            .space_mut(0)
+            .add_body(1, Aabb::cube([0, 500, 0], 150), [120_000, 0, 0]);
+        for _ in 0..60 {
+            slow_hz.step(STEP_120 * 2);
+        }
+        let a = fast_hz.space(0).expect("a").mover(1).expect("a").body();
+        let b = slow_hz.space(0).expect("b").mover(1).expect("b").body();
+        assert!(
+            (a.center()[0] - b.center()[0]).abs() <= 1,
+            "{} vs {}",
+            a.center()[0],
+            b.center()[0]
+        );
+    }
+
+    #[test]
+    fn stats_count_what_the_step_did() {
+        let mut sim = Sim::new(2_000);
+        sim.space_mut(1)
+            .add_static(wall(3_000))
+            .add_body(1, Aabb::cube([2_800, 500, 0], 150), fast())
+            .add_body(2, Aabb::cube([0, 500, 4_000], 150), fast());
+        sim.space_mut(2)
+            .add_body(3, Aabb::cube([0, 500, 0], 150), fast());
+
+        let stats = sim.step(STEP_120);
+        assert_eq!(stats.spaces, 2);
+        assert_eq!(stats.bodies, 3);
+        assert_eq!(stats.slides, 1);
+        assert_eq!(stats.blocked, 1);
+        assert_eq!(stats.pushed_mm, 0);
+    }
+
+    #[test]
+    fn removing_spaces_and_bodies_is_clean() {
+        let mut sim = Sim::new(2_000);
+        sim.space_mut(1)
+            .add_body(1, Aabb::cube([0, 500, 0], 150), fast());
+        assert!(sim.space_mut(1).remove_body(1));
+        assert!(!sim.space_mut(1).remove_body(1));
+        assert!(sim.remove_space(1));
+        assert!(!sim.remove_space(1));
+        assert!(sim.spaces().is_empty());
+        assert_eq!(sim.step(STEP_120), StepStats::default());
+    }
+}

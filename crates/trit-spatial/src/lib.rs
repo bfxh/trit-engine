@@ -29,8 +29,10 @@
 
 #![deny(missing_docs)]
 
+mod sim;
 mod slide;
 
+pub use sim::{Mover, Sim, SpaceSim, SpaceStats, StepStats};
 pub use slide::{move_and_slide, MoveResult, Slider, SKIN_MM};
 
 use std::collections::{HashMap, HashSet};

@@ -2225,6 +2225,84 @@ demo 与测试都把 `tunnel_widths` 从默认 2 调到 64。理由不是把告�
 - 复跑：`cargo run --release -p trit-runtime --example collision_demo`
   （`TRIT_COL_MOVERS`、`TRIT_COL_FRAMES`、`TRIT_COL_ALONG`、`TRIT_COL_ALONG_FRAMES`）。
 
+## 5.35 拥有世界的 Sim：多空间、网格只重建一次（M1.57）
+
+M1.56 的接法要求调用方自己拿着 body 表、`Grid` 和 `Slider`。一个场景还好，M1.53 的八个
+`Scene` 同时跑就没人回答“space 1 的墙会不会挡住 space 2 的 body”了——数值上两边都用同一套
+局部毫米，撞上了也不报错。这一层收在 `trit-spatial::Sim`。
+
+### 接口
+
+```text
+Sim::new(cell_mm)
+Sim::space_mut(space)            // 按需创建（M1.53 的 scene id 直接进来）
+SpaceSim::{add_static, set_statics, add_body(id, aabb, v_mm_s), set_velocity, remove_body}
+SpaceSim::{statics, movers, mover(id), rebuilds, space}
+Mover::{id, body, prev, velocity, asked, last, was_blocked}
+Sim::step(dt_ns) -> StepStats { spaces, bodies, slides, pushed_mm, blocked }
+```
+
+`step` 是唯一推进世界的地方：每个 space 先确保静态网格是最新的，再对每个 mover 做一次
+`Slider::slide`，把 `prev`、`asked`、`last` 一起记下来，供 check 的 swept 通道用。
+
+### 三个决定
+
+**静态网格只在地形改动时重建。** 我原本写的是“每 tick 重建”，测量之后改成按需：墙不动，
+每帧重建就是把宽相位的收益原路退回去。`rebuilds()` 暴露出来，测试直接断言“十次 step，
+一次重建；加一面墙，变成两次”。
+
+**空间之间不建跨空间宽相位。** 跨空间的正确性归 `trit-check::World`（`ghost-overlap` /
+`scene-hop`，M1.53）。`Sim` 只保证同一 space 内的 body 看不见别人的墙——这条由一个测试
+守着：同样的局部坐标、空 space 里那个 body 一步都没被挡。
+
+**速度是 mm/s，`step` 里按 dt 换整毫米，四舍五入。** 截断会让 120 Hz 和 60 Hz 在同一堵墙
+时间里差出距离：120 mm/s 跑一秒，截断版差 60 mm。四舍五入之后，只要每步距离是整毫米，
+两种频率逐位一致。
+
+### 数字：8 个空间一起跑
+
+每个空间 60 个 mover + 一面由 122 个 500 mm 立方体接成的墙，120 Hz、5 tick、关渲染：
+
+| 项 | 值 |
+| --- | --- |
+| 每个空间 | 60/60 被挡、parked max x 2 999、pass-through 0、重叠 0 |
+| 对照空间（naive，不进 `Sim`） | pass-through **60** |
+| 每空间网格重建 | **1**（5 个 tick） |
+| 响应成本 | **409 ns/body/tick**，196 µs/帧（480 body） |
+| 世界报告 | 跨空间 pair 0、hop 0、9 个场景 clean、duplicate-id 0 |
+
+对照那行是必要的：如果只报“八个空间都是 0”，读者没法区分“响应真的管用”和“检查根本没看见”。
+naive 空间用的是同一套几何、同一套 `check()`，它必须被抓到。
+
+### 一个具体的坑
+
+墙在 `Sim` 里是“x 3 000–3 500、y 0–2 000、z 很长”的板，但 `check::Body` 的 `half_mm` 是
+各轴相同的立方体。第一版把板当成一个 500 的立方体塞进 check，结果只有 z≈0 附近的那一个
+mover 被抓到（pass-through 1，不是 60）。改成“墙就是一排首尾相接的 500 立方体，`Sim` 和
+check 用同一批盒子”之后才对上。同一段代码里还有第二个坑：每帧 `check()` 只描述最后一 tick，
+穿墙发生在第二 tick、第五 tick 时早就过去了——所以 demo 用 `Health` 逐帧累计，而不是看最后一帧。
+
+### Windows 复跑
+
+桌面同一份 demo：语义逐项一致（60/60、2 999、0/0、control 60、重建 1 次/空间），响应 **244 ns/body/tick、117.3 µs/帧**（Linux 409、196.2）。
+
+### 边界
+
+- **mover 之间不碰撞**：`Grid` 只装静态几何。要让 mover 互相挡，得每 tick 把 mover 也塞进
+  网格，那就回到了“每帧重建”的成本，是另一层的决定。
+- 单线程顺序推进。分块多线程会破坏“同输入同输出”，要先定合并顺序，没做。
+- 没有旋转、斜坡、胶囊、子步；`max_slides` 固定 4，没暴露。
+- `space_mut` 只创建不回收；空 space 要显式 `remove_space`。
+- id 重复不报错（`mover(id)` 返回第一个）；跨场景 id 唯一性仍是 check 的事。
+
+### 验证
+
+- `cargo test --workspace` **281**（`trit-spatial` 27 = 21 + 6 条 `sim` 测试；`trit-runtime` 37
+  = 33 + 4 条 `tests/spaces_in_tick.rs`）、`--features trit-store/sqlite` **286**；
+  `fmt`、`clippy --all-targets` 干净。
+- 复跑：`cargo run --release -p trit-runtime --example spaces_demo`
+  （`TRIT_SPACES`、`TRIT_SPACE_MOVERS`、`TRIT_SPACE_TICKS`）。
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。
