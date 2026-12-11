@@ -140,6 +140,8 @@ pub struct Body {
     pub layer: u16,
     /// Collision mask bits: which layers this body reacts to.
     pub mask: u16,
+    /// Consecutive ticks this body asked to move and got nowhere.
+    pub stuck_ticks: u32,
 }
 
 impl Body {
@@ -405,6 +407,21 @@ fn collect_sweeps(edit: SweepEdit, bodies: &[Body], except: &[u64], out: &mut Ve
 /// How close a body's bottom has to be to a platform's top face to ride it.
 pub const RIDE_SKIN_MM: i64 = 2;
 
+/// A body that has been asking to move and getting nowhere.
+///
+/// The counter lives in the solver (it is the only place that knows what the
+/// caller asked for), is copied to [`Body::stuck_ticks`] at the end of every
+/// tick, and is read by the checker through the world bridge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StuckBody {
+    /// Zone the body is in.
+    pub zone: u64,
+    /// Body id.
+    pub body: u64,
+    /// Consecutive ticks without progress.
+    pub ticks: u32,
+}
+
 /// A static box that moves every tick and carries the bodies standing on it.
 ///
 /// This is the first thing in the world that moves without being pushed: its
@@ -521,6 +538,27 @@ impl World {
         } else {
             false
         }
+    }
+
+    /// Bodies that have been stuck for at least `min_ticks`, in zone then id order.
+    pub fn stuck_bodies(&self, min_ticks: u32) -> Vec<StuckBody> {
+        let mut stuck = Vec::new();
+        if min_ticks == 0 {
+            return stuck;
+        }
+        for zone in &self.zones {
+            for body in &zone.bodies {
+                if body.stuck_ticks >= min_ticks {
+                    stuck.push(StuckBody {
+                        zone: zone.id,
+                        body: body.id,
+                        ticks: body.stuck_ticks,
+                    });
+                }
+            }
+        }
+        stuck.sort_unstable_by_key(|stuck| (stuck.zone, stuck.body));
+        stuck
     }
 
     /// The platform with `id`, if that static box is one.
@@ -972,6 +1010,7 @@ impl World {
                 mass,
                 layer,
                 mask,
+                stuck_ticks: 0,
             });
             zone.grid.insert(body);
             id
@@ -1101,6 +1140,7 @@ impl World {
                 body.prev_center_mm = body.center_mm;
                 body.center_mm = mover.body().center();
                 body.velocity_mm_s = mover.velocity();
+                body.stuck_ticks = mover.blocked_ticks();
                 bodies += 1;
             }
             zone.grid.clear();

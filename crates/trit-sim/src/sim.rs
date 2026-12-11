@@ -37,6 +37,8 @@ pub struct Mover {
     asked: [i64; 3],
     /// What the body sweep allowed, before statics had their say.
     plan: [i64; 3],
+    /// Consecutive steps that asked to move and moved at most a millimetre.
+    blocked_ticks: u32,
     last: MoveResult,
 }
 
@@ -94,6 +96,15 @@ impl Mover {
     /// The movement the last step asked for, before anything blocked it.
     pub fn asked(&self) -> [i64; 3] {
         self.asked
+    }
+
+    /// Consecutive steps that asked for movement and got nowhere.
+    ///
+    /// "Asked" is the step's own scaled velocity, so a body that stopped asking
+    /// (input released, velocity eaten by a wall and not re-applied) resets to
+    /// zero. A player holding forward against a wall is the case this is for.
+    pub fn blocked_ticks(&self) -> u32 {
+        self.blocked_ticks
     }
 
     /// Whether another body cut this mover's request in the sweep, before statics.
@@ -402,6 +413,7 @@ impl SpaceSim {
             layer: LAYER_DEFAULT,
             mask: u16::MAX,
             asked: [0; 3],
+            blocked_ticks: 0,
             plan: [0; 3],
             last: empty,
         });
@@ -536,6 +548,14 @@ impl SpaceSim {
                 if mover.plan[axis] != 0 && mover.last.delta[axis] != mover.plan[axis] {
                     mover.velocity_mm_s[axis] = 0;
                 }
+            }
+            let wanted = mover.asked != [0, 0, 0];
+            let moved = mover.last.delta;
+            let moved_sq = moved[0] * moved[0] + moved[1] * moved[1] + moved[2] * moved[2];
+            if wanted && moved_sq <= 1 {
+                mover.blocked_ticks = mover.blocked_ticks.saturating_add(1);
+            } else {
+                mover.blocked_ticks = 0;
             }
             stats.bodies += 1;
             stats.slides += u64::from(mover.last.slides);
@@ -1194,8 +1214,10 @@ mod layers {
         sim.space_mut(7)
             .add_static_id(9, cube([3_000, 500, 0], 250));
         assert!(sim.space_mut(7).set_static_filter(9, WALL, u16::MAX));
+        // Flush against the wall face at 2 750: a held key makes no progress
+        // from the first tick, which is what the blocked-tick tests assert.
         sim.space_mut(7)
-            .add_body(1, cube([0, 500, 0], 300), [60_000, 0, 0]);
+            .add_body(1, cube([2_450, 500, 0], 300), [60_000, 0, 0]);
         sim
     }
 
@@ -1244,6 +1266,29 @@ mod layers {
         assert!(sim.space_mut(7).set_body_filter(2, 2, 2));
         sim.step(8_333_333);
         assert!(sim.space(7).unwrap().contacts().is_empty());
+    }
+
+    #[test]
+    fn a_body_held_against_a_wall_counts_blocked_ticks() {
+        let mut sim = arena();
+        for _ in 0..5 {
+            assert!(sim.space_mut(7).set_velocity(1, [60_000, 0, 0]));
+            sim.step(100_000_000);
+        }
+        assert_eq!(sim.space(7).unwrap().mover(1).unwrap().blocked_ticks(), 5);
+    }
+
+    #[test]
+    fn releasing_the_key_resets_the_count() {
+        let mut sim = arena();
+        for _ in 0..3 {
+            assert!(sim.space_mut(7).set_velocity(1, [60_000, 0, 0]));
+            sim.step(100_000_000);
+        }
+        assert_eq!(sim.space(7).unwrap().mover(1).unwrap().blocked_ticks(), 3);
+        assert!(sim.space_mut(7).set_velocity(1, [-60_000, 0, 0]));
+        sim.step(100_000_000);
+        assert_eq!(sim.space(7).unwrap().mover(1).unwrap().blocked_ticks(), 0);
     }
 
     #[test]

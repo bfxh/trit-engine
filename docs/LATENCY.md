@@ -3359,6 +3359,54 @@ check after the pass: static-sweep x1, interpenetration x0
 - **平台速度不参与接触冲量**：撞到人时只记 sweep，不施加动量。
 
 
+#### 5.59 M1.81：相机在墙里
+
+`camera-low` 只问“眼高够不够”，从不问“眼在哪”。相机被推到墙面里时，那一帧不是穿模，是整面墙的背面——开了背面剔除就整堵墙消失。这属于另一类缺陷：身体在墙里是 `static-overlap`（该修碰撞体或出生点），眼睛在墙里该修的是相机。
+
+- 第 12 项 `Kind::CameraInside`（error）：眼是一个点，落在任一静态几何内部就报，`other` 是几何 id，`amount_mm` 是“到最近的面还有多远”——也就是相机至少要移动多少才能出来。
+- 严格内部才算：正好贴在面上（`eye == face`）不报，和 `static-overlap` 的“贴面不算重叠”同一口径。
+- 只看同 `space` 的几何：多场景里另一关卡的墙不会误判这一关的相机。
+- 相机不是 body，所以没有走 `Body` 的盒子检查；一个点测试比把相机折成 1 mm 盒子更直接，也不会在近裁面附近产生假阳性。
+
+**实测（`--example stuck_demo`，Linux release）**：
+
+```text
+camera inside a wall: camera-inside x1 (400 mm to the nearest face)
+```
+
+**测试账**：+3（内部报最近面、外面与贴面不报、跨 space 不判），默认 **441 → 444**。
+
+**缺口**：只判静态几何，不判 body（第一人称相机本来就在角色碰撞体里）；只判点，不判近裁面那一段线段——真正的“部分穿墙”需要沿视线做一次短扫掠，现在没做。
+
+#### 5.60 M1.82：卡住——一条需要历史的检测
+
+“停住”和“卡住”在单帧里长得一模一样：速度为零、位置不动。区别只在历史：卡住是**连续多 tick 都想要动、却一点没动**。所以这条检测不能放在 `check_with` 里，计数只能由求解器维护。
+
+- 求解器侧：`Mover::blocked_ticks`。每个 step 开始时算出 `asked`（本 tick 想走多远），步末若 `asked != 0` 且实际 `delta` 的平方和 ≤ 1 mm²，计数 +1，否则清零。玩家松开按键、速度被墙吃掉后不再重新施加，都会让计数归零——**只有持续表达移动意图才算卡住**。
+- 世界侧：`Body::stuck_ticks` 每 tick 从 mover 复制；`World::stuck_bodies(min_ticks)` 按 `(zone, body)` 排序返回。
+- 体检侧：第 13 项 `Kind::Stuck`（warning，不是 error——顶着墙推箱子可能是有意设计），只能由世界桥接产生（`check_world` / `Checker`），`amount_mm` 是已卡住的 tick 数；`CheckConfig::stuck_ticks` 默认 30（60 Hz 下半秒）。
+- `Gate` 不覆盖：它判的是“这一 tick 有没有重叠、求解器推没推”，卡住是跨 tick 的意图问题。要看它得用 `check_world` 或 `Checker`。
+
+**同一轮抓到并修掉一个真 bug**：body 起始位置**正好贴着**墙面时，`sweep_toi` 报 `t = 0`，旧代码把 `t <= 0` 一律当作“已经贴着、交给去穿透”，于是跳过这面墙；而“终点是否已经重叠”的兜底也查不到——终点已经在墙的另一侧了。结果是一个 6 m/tick 的 body 从贴面位置直接穿过去。修法是：`t == 0` 时看运动方向是否指向障碍物内部（`remaining[axis]` 与 `pos.min[axis] < obstacle.min[axis]` 的关系），指向里面就当作硬停，背离就放行。两条回归测试钉住：贴面不能穿过、贴面可以走开。
+
+**实测（同一 demo）**：
+
+```text
+tick 29: stuck for 29 ticks
+tick 30: stuck for 30 ticks
+check after half a second: stuck x1, floating x0
+flush body after 35 ticks: x 2150..2750 (wall face 2750)
+```
+
+**测试账**：+2 求解器（贴墙计数递增、松开归零）+ 2 滑动（贴面不能穿过、贴面可以走开）+ 3 世界（阈值/重置/排序）+ 2 体检（桥接报出、裸列表看不见），默认 **444 → 453**。
+
+**缺口**：
+
+- **计数只看“想动却没动”**，分不清“被墙挡住”（合理）和“卡在几何里”（缺陷）；后者要看 `static-overlap` 同时成不成立。
+- **阈值是全局的**：不同角色（玩家/ NPC / 推车）该有不同门槛，现在共用一个 `CheckConfig::stuck_ticks`。
+- **平台载人时速度为 0 且被搬运**：`asked == 0`，不会被误判成卡住；但“站在移动平台上顶着墙”这种组合没有专门测试。
+
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。

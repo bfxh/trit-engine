@@ -277,11 +277,23 @@ pub enum Kind {
     /// body outside them stays outside until gameplay notices. That is exactly
     /// why it needs a check of its own rather than a wall.
     OutOfBounds,
+    /// The eye is inside level geometry: the camera clipped into a wall, or a
+    /// spawn placed it there. A body inside a wall is `static-overlap`; the
+    /// camera is not a body and the fix is different (move the camera, not the
+    /// collider), so it gets its own kind.
+    CameraInside,
+    /// A body has asked to move for N ticks and moved at most a millimetre each
+    /// time: held against a wall, wedged in a corner, or pushing a door that
+    /// never opens.
+    ///
+    /// Only the world bridge can report this, because the count is history: a
+    /// single frame cannot tell "stopped" from "stuck".
+    Stuck,
 }
 
 impl Kind {
     /// Every kind, in report order.
-    pub const ALL: [Kind; 11] = [
+    pub const ALL: [Kind; 13] = [
         Kind::Interpenetration,
         Kind::StaticOverlap,
         Kind::PassThrough,
@@ -293,6 +305,8 @@ impl Kind {
         Kind::Teleport,
         Kind::Floating,
         Kind::OutOfBounds,
+        Kind::CameraInside,
+        Kind::Stuck,
     ];
 
     /// Short name for tables and logs.
@@ -309,6 +323,8 @@ impl Kind {
             Kind::StaticPassThrough => "static-pass-through",
             Kind::StaticSweep => "static-sweep",
             Kind::OutOfBounds => "out-of-bounds",
+            Kind::CameraInside => "camera-inside",
+            Kind::Stuck => "stuck",
         }
     }
 
@@ -316,7 +332,7 @@ impl Kind {
     pub fn severity(self) -> Severity {
         match self {
             Kind::Floating => Severity::Info,
-            Kind::Tunneling | Kind::Teleport => Severity::Warning,
+            Kind::Tunneling | Kind::Teleport | Kind::Stuck => Severity::Warning,
             Kind::Sunk
             | Kind::Interpenetration
             | Kind::StaticOverlap
@@ -324,7 +340,8 @@ impl Kind {
             | Kind::PassThrough
             | Kind::StaticPassThrough
             | Kind::StaticSweep
-            | Kind::OutOfBounds => Severity::Error,
+            | Kind::OutOfBounds
+            | Kind::CameraInside => Severity::Error,
         }
     }
 
@@ -341,6 +358,8 @@ impl Kind {
             Kind::StaticPassThrough => 8,
             Kind::StaticSweep => 9,
             Kind::OutOfBounds => 10,
+            Kind::CameraInside => 11,
+            Kind::Stuck => 12,
         }
     }
 }
@@ -412,6 +431,11 @@ pub struct CheckConfig {
     /// double loop it was supposed to replace. Workload-dependent, so callers
     /// that know their shape may still override it.
     pub grid_min_bodies: usize,
+    /// Consecutive ticks without progress before a body counts as stuck.
+    ///
+    /// 30 at 60 Hz is half a second: long enough that pressing into a wall for
+    /// one jump does not trip it, short enough to see a real wedge.
+    pub stuck_ticks: u32,
     /// Cap on retained findings; the counters still count everything.
     pub max_findings: usize,
 }
@@ -427,6 +451,7 @@ impl Default for CheckConfig {
             teleport_mm: 5_000,
             min_eye_mm: 300,
             grid_min_bodies: 768,
+            stuck_ticks: 30,
             max_findings: 64,
         }
     }
@@ -555,8 +580,8 @@ impl Report {
 #[derive(Clone, Debug, Default)]
 pub struct Health {
     frames: u64,
-    counts: [u64; 11],
-    worst: [i64; 11],
+    counts: [u64; 13],
+    worst: [i64; 13],
     suppressed: u64,
     pairs: u64,
     static_pairs: u64,
@@ -763,6 +788,36 @@ pub fn check_bounded(
                     id: 0,
                     other: None,
                     amount_mm: config.min_eye_mm - clearance,
+                },
+            );
+        }
+        // The eye is a point, not a box: being inside a wall is a different bug
+        // from a body overlapping one, and the depth that matters is "how far
+        // would the camera have to move to get out", i.e. the nearest face.
+        let eye = [camera.eye_mm.x, camera.eye_mm.y, camera.eye_mm.z];
+        for geometry in statics {
+            if geometry.space != camera.space {
+                continue;
+            }
+            let box_now = &geometry.aabb;
+            let inside =
+                (0..3).all(|axis| eye[axis] > box_now.min[axis] && eye[axis] < box_now.max[axis]);
+            if !inside {
+                continue;
+            }
+            let mut depth = i64::MAX;
+            for axis in 0..3 {
+                depth = depth.min(eye[axis] - box_now.min[axis]);
+                depth = depth.min(box_now.max[axis] - eye[axis]);
+            }
+            push(
+                &mut report,
+                Finding {
+                    kind: Kind::CameraInside,
+                    severity: Kind::CameraInside.severity(),
+                    id: 0,
+                    other: Some(geometry.id),
+                    amount_mm: depth.max(0),
                 },
             );
         }

@@ -85,6 +85,7 @@ pub fn check_world(world: &World, camera: Option<&Camera>, config: &CheckConfig)
         config,
     );
     record_sweeps(world, None, config, &mut report);
+    record_stuck(world, None, config, &mut report);
     report
 }
 
@@ -105,6 +106,29 @@ fn record_sweeps(world: &World, only_zone: Option<u64>, config: &CheckConfig, re
                 id: sweep.body,
                 other: Some(sweep.geometry),
                 amount_mm: sweep.travelled_mm,
+            },
+            config,
+        );
+    }
+}
+
+/// Fold the bodies the world says have stopped making progress into `report`.
+///
+/// Like sweeps this is history the frame does not have: `check_with` compares one
+/// snapshot and cannot tell a body that is resting from one that has been
+/// pushing a wall for half a second.
+fn record_stuck(world: &World, only_zone: Option<u64>, config: &CheckConfig, report: &mut Report) {
+    for stuck in world.stuck_bodies(config.stuck_ticks) {
+        if only_zone.is_some_and(|zone| zone != stuck.zone) {
+            continue;
+        }
+        report.record(
+            crate::Finding {
+                kind: Kind::Stuck,
+                severity: Kind::Stuck.severity(),
+                id: stuck.body,
+                other: None,
+                amount_mm: i64::from(stuck.ticks),
             },
             config,
         );
@@ -156,6 +180,7 @@ impl Checker {
         }
         self.report = check_bounded(&self.scratch, &self.geometry, &self.bounds, camera, config);
         record_sweeps(world, None, config, &mut self.report);
+        record_stuck(world, None, config, &mut self.report);
         self.health.observe(&self.report);
         self.zone_checks += world.zones().len() as u64;
         self.full_sweeps += 1;
@@ -185,6 +210,7 @@ impl Checker {
             self.report =
                 check_bounded(&self.scratch, &self.geometry, &self.bounds, camera, config);
             record_sweeps(world, Some(zone.id()), config, &mut self.report);
+            record_stuck(world, Some(zone.id()), config, &mut self.report);
         } else {
             self.report =
                 check_bounded(&self.scratch, &self.geometry, &self.bounds, camera, config);

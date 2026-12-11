@@ -185,7 +185,18 @@ fn slide_with(
                 continue;
             };
             if t <= 0.0 {
-                continue;
+                // Flush contact reports zero: the box is exactly on the face.
+                // It blocks only when the motion points into the obstacle —
+                // walking away from a wall must not pin the mover to it. Without
+                // this, a body spawned flush could walk straight through: the
+                // cast starts on the surface, sees no positive time, and the
+                // "is the destination clear" fallback also finds nothing because
+                // the destination is past the wall.
+                let into = (remaining[axis] > 0 && pos.min[axis] < obstacle.min[axis])
+                    || (remaining[axis] < 0 && pos.max[axis] > obstacle.max[axis]);
+                if !into {
+                    continue;
+                }
             }
             if best.is_none_or(|(best_t, _)| t < best_t) {
                 best = Some((t, axis));
@@ -393,6 +404,27 @@ mod tests {
 
     fn wall(grid: &mut Grid, x: i64, half: i64) -> u32 {
         grid.insert(Aabb::cube([x, 500, 0], half))
+    }
+
+    #[test]
+    fn a_body_flush_against_a_wall_cannot_walk_through_it() {
+        let mut grid = Grid::new(2_000);
+        wall(&mut grid, 2_000, 500);
+        // Exactly flush: max x == wall min x == 1_500.
+        let start = Aabb::cube([1_200, 500, 0], 300);
+        let moved = move_and_slide(&grid, start, [1_800, 0, 0], 4);
+        assert_eq!(moved.to.max[0], 1_500, "stopped on the face");
+        assert_eq!(moved.pushed_mm, 0);
+    }
+
+    #[test]
+    fn a_body_flush_can_walk_away_from_the_wall() {
+        let mut grid = Grid::new(2_000);
+        wall(&mut grid, 2_000, 500);
+        let start = Aabb::cube([1_200, 500, 0], 300);
+        let moved = move_and_slide(&grid, start, [-500, 0, 0], 4);
+        assert_eq!(moved.to.max[0], 1_000);
+        assert!(!moved.hit);
     }
 
     #[test]
