@@ -3154,6 +3154,37 @@ body walks through the open door to x = 449, then wall 2 stops it
 - sim 允许重复 id（`add_static_id` 不去重），`remove_static` 会把同 id 的全删掉；world 分配器不会生成重复 id。
 - 没有 per-static 的用户数据（材质、伤害、开关状态），gameplay 侧还得自己维护 id → 数据的表。
 
+### 5.53. 静态体可以移动，但 id 不动（M1.75）
+
+#### 5.53.1 问题：门每开一次就换一个 id
+
+M1.74 给了静态体 id 和删除，但“开一扇滑门”仍只能先删再加：id 变了，上一 tick 的 `Contact` 里的 id 失效，调用方手里的门句柄也失效，接触会先报 `End` 再报一个 `Begin` 到新 id。门、电梯、活动平台需要的是**同一个 id 的盒子换位置**。
+
+#### 5.53.2 形状：一次 teleport，查询立刻、求解下一步
+
+- `SpaceSim::set_static_aabb(id, aabb)`：找到 id，改盒子，标脏；下一步 `ensure_grid` 重建静态网格。
+- `World::move_static(zone, id, aabb) -> bool`：替换 zone 静态表里的 `StaticBox`，当场重建 zone 的查询网格，再更新求解器。查询（`overlaps` / `raycast`）立刻看到新位置，求解器下一步才用新盒子。
+- id 不变，也不重新分配；接触的生命周期照旧——门滑走，下一 tick 为同一个 `Static(id)` 报 `End`；门滑回来报 `Begin`。
+- 这是 **teleport，不是 kinematic**：盒子没有速度，不会带动站在上面的 body；如果新盒子把一个 body 包进去，下一步的去穿透会把它推出来。
+- 4 条测试：移动后 id 不变且射线跟着走；滑门让 body 过旧槽位并报 `End`；把墙移进 body 会把它推出去；未知 id / 错 zone 返回 false。
+
+#### 5.53.3 实测（`--example sliding_door_demo`）
+
+```
+door 1 stops body 1 at x = 149
+contact Begin with Static(1)
+door 1 slid to x = 800; body walks to x = 449
+contact End with Static(1)
+ray hits Static(1) at t = 1800 mm (far wall is 2)
+```
+
+#### 5.53.4 缺口
+
+- 移动是瞬移：一帧把门从 200 挪到 800，中间没有 swept 检测；如果门扫过 body，去穿透只能按最终重叠把它推到某一侧，方向未必是“门推的”。
+- 没有平台速度：站在门上的 body 不会跟着走，需要 gameplay 侧自己加。
+- 每次移动重建整个 zone 的静态查询网格，O(静态体数)；频繁移动的门需要增量更新或独立网格。
+- 没有移动路径/插值，`move_static` 只接受目标盒子；动画曲线是上层的事。
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。

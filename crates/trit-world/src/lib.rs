@@ -302,6 +302,13 @@ fn diff_contacts(prev: &[Contact], current: &[Contact]) -> Vec<ContactEvent> {
     events
 }
 
+fn rebuild_static_grid(zone: &mut Zone) {
+    zone.static_grid.clear();
+    for wall in &zone.statics {
+        zone.static_grid.insert(wall.aabb());
+    }
+}
+
 impl World {
     /// An empty world whose per-zone grids use `cell_mm` cells.
     pub fn new(cell_mm: i64) -> Self {
@@ -537,10 +544,7 @@ impl World {
             if zone_ref.statics.len() == before {
                 false
             } else {
-                zone_ref.static_grid.clear();
-                for wall in &zone_ref.statics {
-                    zone_ref.static_grid.insert(wall.aabb());
-                }
+                rebuild_static_grid(zone_ref);
                 true
             }
         };
@@ -548,6 +552,31 @@ impl World {
             return false;
         }
         self.sim.space_mut(zone).remove_static(id);
+        true
+    }
+
+    /// Move a static box by id, keeping its id; true if it was there.
+    ///
+    /// The query grid is rebuilt now; the solver sees the new box on the next
+    /// step. This is a teleport rather than a moving platform: the box has no
+    /// velocity, does not carry a body standing on it, and a body left inside
+    /// the new box is pushed out by depenetration.
+    pub fn move_static(&mut self, zone: u64, id: u64, aabb: Aabb) -> bool {
+        let moved = {
+            let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == zone) else {
+                return false;
+            };
+            let Some(index) = zone_ref.statics.iter().position(|wall| wall.id() == id) else {
+                return false;
+            };
+            zone_ref.statics[index] = StaticBox::new(id, aabb);
+            rebuild_static_grid(zone_ref);
+            true
+        };
+        if !moved {
+            return false;
+        }
+        self.sim.space_mut(zone).set_static_aabb(id, aabb);
         true
     }
 

@@ -37,7 +37,7 @@
 | L1 | `trit-view-adapter` | `SceneFrame` 快照与 `ViewBackend` 契约 | kernel | 谁填充快照、谁画它 |
 | L1 | `trit-input` | `InputFrame`、`InputSource`、队列与折叠 | 无（只用外部 `lssmj-view` 的按键/指针类型） | 帧循环、渲染器、快照 |
 | L2 | `trit-sim` | body 表、扫掠响应、动量交换、步末接触观察 | spatial | 帧循环、像素、检查器 |
-| L2 | `trit-world` | zone（场景）、body、带 id 的静态体、触发器、接触边沿、空间查询、每 tick 重建的网格 | sim · spatial | 帧循环、渲染器、快照 |
+| L2 | `trit-world` | zone（场景）、body、可移动的带 id 静态体、触发器、接触边沿、空间查询、每 tick 重建的网格 | sim · spatial | 帧循环、渲染器、快照 |
 | L3 | `trit-runtime` | 帧循环、状态机、固定步、提交、输入接 tick、拥有世界 | kernel · latency · view-adapter · input · world（生产）/ sim · check（仅测试） | 像素怎么来、按键从哪个设备来 |
 | L3 | `trit-check` | 只看位置的场景体检（可接调用方的体表，也可接循环拥有的世界） | spatial · world | 帧循环、渲染器、怎么 tick |
 | L3 | `trit-store` | Journal / Snapshot / CAS / GC | kernel | 帧内的一切 |
@@ -210,6 +210,13 @@ Boot ──► Running ──► Paused
 - **`trit-world`**（L2）：`add_static -> u64`（世界级、从 1 开始、不复用）、`remove_static`；`Zone::statics()` 返回 `&[StaticBox]`；`ZoneOverlap.statics` / `HitTarget::Static` 改成 id。
 - **查询网格当场重建**：删静态体后 `raycast` / `overlaps` 立刻看不到它；求解器下一步才丢。
 - **没有新层、没有新依赖**：`Runtime` 仍不知道静态体；渲染器仍只拿 `Body`。
+
+## 7.14 M1.75 实际动了什么：移动静态体是编辑，不是删加
+
+- **`trit-sim`**（L2）：`set_static_aabb(id, aabb)` 改盒子并标脏；下一步重建静态网格。
+- **`trit-world`**（L2）：`move_static(zone, id, aabb)` 替换 zone 里的 `StaticBox`、当场重建查询网格，再更新求解器；id 不变。
+- **接触仍是 M1.72 的边沿**：门滑走时同一个 `Static(id)` 下一 tick 报 `End`，不产生新 id。
+- **没有新层、没有新依赖**：这是 teleport，不是 kinematic；平台速度和 swept 门不在这一层。
 
 ## 8. 新增一个 crate 的清单
 

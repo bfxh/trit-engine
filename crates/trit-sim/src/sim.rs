@@ -269,6 +269,20 @@ impl SpaceSim {
         self
     }
 
+    /// Move one static box by id, keeping its id; true if it was there.
+    ///
+    /// This is a teleport, not a kinematic body: the box gets no velocity and
+    /// does not carry a mover standing on it. A body that ends up inside the new
+    /// box is separated by the next step's depenetration.
+    pub fn set_static_aabb(&mut self, id: u64, aabb: Aabb) -> bool {
+        let Some(wall) = self.statics.iter_mut().find(|wall| wall.id() == id) else {
+            return false;
+        };
+        wall.aabb = aabb;
+        self.dirty = true;
+        true
+    }
+
     /// Remove every static box with `id`; true if one was removed.
     pub fn remove_static(&mut self, id: u64) -> bool {
         let before = self.statics.len();
