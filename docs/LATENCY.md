@@ -1487,6 +1487,78 @@ p50 没动。std 的 `sleep` 走的是高精度 waitable timer，`timeBeginPerio
 - Linux：`cargo test --workspace` 218（本节无代码改动）；PPM 比对用 30 行 Python 逐像素读。
 - 探针源码在 `D:\cargo-target\sleep_probe.rs`（不在仓内，是一次性实验）。
 
+## 5.26 M1.48 落地情况（优先级是十毫秒级的杠杆，亲和性是负收益）
+
+§5.25 的「还站着的假设」第三行是线程优先级与 CPU 亲和性。这一节把它做了，结论和预期不一样：
+**提优先级把 p90 从 10.9 ms 压到 0.3 µs，是整条循环上至今最大的单点收益；而钉核在本机是负收益，
+钉错核甚至是灾难（p99 2.9–5.7 ms、max 289 ms）。**
+
+先说清边界：这两件事在 std 里都没有安全封装，而六个 crate 全是 `#![forbid(unsafe_code)]`。
+没有为了省事去放宽那条不变量，而是新建 `crates/trit-sched`：`#![deny(unsafe_code)]`，只有两个
+平台模块 `#[allow(unsafe_code)]`，Windows 走 `kernel32`（`GetThreadPriority` / `SetThreadPriority` /
+`SetThreadAffinityMask`），Linux 走 `setpriority` / `sched_setaffinity` / `getpriority`，其它平台
+返回 `Unsupported`。API 全部返回 `io::Result`：失败是调用方要看见的结果，不是 `wait` 里该 panic 的事。
+它不接线，只提供函数——`Pacer` 和 `RenderThread` 保持无副作用，谁在哪一层调用仍是开放问题。
+
+### 权限：Linux 容器里这一杠杆根本不存在
+
+`ulimit -r 0`、`CapEff 0000000000000000`、uid 1234、2 核。`above` 与 `high` 都返回
+`Permission denied (os error 13)`，`pin` 则成功。所以本节的优先级数据**全部来自 Windows**，
+Linux 一侧只能对亲和性发言。这不是缺陷，是这类容器的事实：任何「Linux 上延迟已经很好」的结论
+都是在**没启用优先级**的前提下得到的。
+
+### 优先级：Windows，600 帧 × 6 次，A-B-C-C-B-A 交替
+
+起始优先级是 `0`（normal）——不是被系统降成后台类。所有臂在同一个 24 核桌面、同一批后台负载下跑，
+每次一个进程，交替顺序抵消漂移。
+
+| 臂 | late p50 | late p90 | late p99 | late max | 实测 fps |
+| --- | --- | --- | --- | --- | --- |
+| `default`（normal） | 0.3 µs | **10 952 / 12 327 µs** | 27.0 / 24.8 ms | 30.9 / 43.7 ms | **106.7 / 106.1** |
+| `above`（+1） | 0.2 µs | **0.3 µs** | 4 970 / 7 760 µs | 12.2 / 18.8 ms | **120.0 / 119.6** |
+| `high` + 钉核 1 | 0.2 µs | 0.3 µs | 928 / 1 113 µs | 50.2 / 16.1 ms | 118.3 / 120.0 |
+
+一个 normal 线程在忙的 24 核机器上，p90 能晚 11–12 ms、帧率掉到 106；把优先级抬一档，
+p90 变成 0.3 µs、帧率回到 120。**这不是把「后台类」改回「普通类」造成的**：起始值就是 0。
+换进程复现三次「先测 default 后测 above」与三次反向顺序，`default` 的 p90 始终在 10.9–16.8 ms。
+
+代价要说清：p99 即使抬到 `High` 也还有 0.9–7.8 ms，`max` 仍有 12–50 ms。优先级只是赢下排队，
+赢不回被内核/驱动吃掉的时间。要压 p99 得往 DPC/中断、电源状态、`spin` 窗口那边找，不是这一层。
+
+### 亲和性：钉对了没赚，钉错了很贵
+
+同一份代码、同一台机器，只换 `TRIT_SCHED_PIN` 与 `TRIT_SCHED_CORE`：
+
+| 平台 | 不钉 | 钉到核 1 | 钉到核 4 / 8 | 钉到核 0 |
+| --- | --- | --- | --- | --- |
+| Windows（`High`） | p99 **0.8–3.9 µs**，max 0.13–6.0 ms，120.0 fps | p99 **2.9–5.7 ms**，max **289–295 ms**，109.2–119.3 fps | 核 8：p99 1.0 µs、max 13.9 ms、120.0；核 4：p99 2.1 ms、max 12.9 ms、120.0 | — |
+| Linux（无优先级，`default` 对照） | p99 **6.4–11.3 µs**，max 178–193 µs | p99 5.9–6.4 µs（≈ 不钉） | — | p99 **354–533 µs**，max 409–622 µs |
+
+Windows 上钉核 1 是可复现的伤害：三次运行 p99 都在毫秒级、`max` 到过 295 ms，另一次到过 342 ms。
+Linux 上钉核 0 同样可复现地差 50–80 倍（p99 354–533 µs vs 6–11 µs），钉核 1 与不钉持平。
+
+解释只有一句：**迁移本身是保护**。单核上任何被同核调度的东西——DPC、驱动、别的进程——都直接
+变成这一帧的迟到，而没有第二选择；不钉核时调度器可以把循环挪到空着的核上。Windows 的核 1 大概
+率和别的活共享（24 核里有 P/E 混构，`core_count` 看不出哪颗是哪种），Linux 的核 0 则要接中断。
+
+所以接线建议与直觉相反：**`set_current_thread_priority(AboveNormal)` 该在循环启动时无条件调一次，
+失败就记一行日志；`pin_current_thread` 不进默认路径**，只作为诊断工具留着（它本来就是诊断工具）。
+
+### 代价与风险
+
+- 抬优先级不是免费：`High` 在 Windows 上等于 `THREAD_PRIORITY_HIGHEST`，长时间霸占会让同机的
+  桌面交互变钝。`AboveNormal` 已经拿到 p90 的全部收益，默认就该停在那一档。
+- 本机的数全在「机器有事干」的状态下取得。空闲机器上 `default` 的 p90 也很小，那时优先级什么
+  都不做——它的价值只在被抢占时兑现，这也意味着**收益大小取决于玩家机器上有多少别的东西在跑**。
+- 没有测「优先级 + 渲染线程」的组合：`RenderThread` 是另一个线程，同样受益，但两线程一起抬会不会
+  互相挤压未测。也没测 `Pacer` 之外的线程（输入、提交）该抬到哪一档。
+
+### 验证
+
+- Linux：`cargo test --workspace` **222**（新增 `trit-sched` 4）；`fmt`、`clippy` 干净。
+- Windows：`cargo build --release -p trit-sched --examples` 通过；上表即
+  `priority_demo.exe` 在 `TRIT_SCHED_ARM` / `TRIT_SCHED_PIN` / `TRIT_SCHED_CORE` 下的输出。
+- 复跑顺序建议：`default, above, high, high, above, default`，每次一个新进程。
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。

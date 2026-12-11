@@ -8,6 +8,7 @@ members = [
     "crates/trit-latency",
     "crates/trit-runtime",
     "crates/trit-swrast",
+    "crates/trit-sched",
 ]
 
 [workspace.package]

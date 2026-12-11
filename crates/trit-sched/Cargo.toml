@@ -1,0 +1,14 @@
+[package]
+name = "trit-sched"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Thread priority and CPU affinity for the frame loop; the one crate allowed to call the OS"
+
+[dev-dependencies]
+trit-kernel = { path = "../trit-kernel" }
+trit-runtime = { path = "../trit-runtime" }
+trit-latency = { path = "../trit-latency" }

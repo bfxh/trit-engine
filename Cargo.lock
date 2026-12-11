@@ -1380,6 +1380,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "trit-sched"
+version = "0.1.0"
+dependencies = [
+ "trit-kernel",
+ "trit-latency",
+ "trit-runtime",
+]
+
+[[package]]
 name = "trit-store"
 version = "0.1.0"
 dependencies = [
