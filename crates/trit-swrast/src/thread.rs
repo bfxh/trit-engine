@@ -148,6 +148,21 @@ pub struct RenderThread {
 impl RenderThread {
     /// Move `backend` onto a worker thread.
     pub fn spawn<B: FrameSink>(backend: B) -> Self {
+        Self::spawn_with_setup(backend, || {})
+    }
+
+    /// Same, but runs `setup` as the first thing on the new thread.
+    ///
+    /// This is the hook for thread-local policy that cannot cross a thread
+    /// boundary any other way. Thread priority is the case that motivated it: a
+    /// thread has to raise its own priority, and `std` hands out no thread handle
+    /// through which anyone else could do it. Whatever `setup` computes is
+    /// dropped, so a refusal has to be recorded (or printed) by the closure
+    /// itself — see `examples/thread_priority_demo.rs`.
+    pub fn spawn_with_setup<B: FrameSink, F: FnOnce() + Send + 'static>(
+        backend: B,
+        setup: F,
+    ) -> Self {
         let (width, height) = backend.size();
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -163,7 +178,10 @@ impl RenderThread {
         let worker = Arc::clone(&shared);
         let handle = thread::Builder::new()
             .name("trit-render".to_string())
-            .spawn(move || run(backend, worker))
+            .spawn(move || {
+                setup();
+                run(backend, worker)
+            })
             .expect("spawn render thread");
         Self {
             shared,
@@ -460,6 +478,58 @@ mod tests {
         assert_eq!(drawn.output.frame_id, 1);
         assert_eq!(drawn.output.pixels_hash, 1000);
         thread.shutdown();
+    }
+
+    #[test]
+    fn setup_runs_on_the_worker_before_the_first_frame() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static SETUP_RAN: AtomicBool = AtomicBool::new(false);
+
+        struct Probe;
+
+        impl ViewBackend for Probe {
+            fn submit(&mut self, frame: &SceneFrame) -> Result<FrameOutput, ViewError> {
+                assert!(
+                    SETUP_RAN.load(Ordering::SeqCst),
+                    "the worker drew before its setup ran"
+                );
+                Ok(FrameOutput {
+                    frame_id: frame.frame_id,
+                    width: W,
+                    height: H,
+                    pixels_hash: 0,
+                    hits: Vec::new(),
+                })
+            }
+        }
+
+        impl FrameSink for Probe {
+            fn size(&self) -> (u32, u32) {
+                (W, H)
+            }
+        }
+
+        // The hook exists because thread-local policy (priority) cannot be set
+        // from outside; so the test pins both halves: it runs on the worker, and
+        // it runs before the worker's first draw.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let caller = std::thread::current().id();
+        let mut render = RenderThread::spawn_with_setup(Probe, move || {
+            SETUP_RAN.store(true, Ordering::SeqCst);
+            let _ = sender.send(std::thread::current().id());
+        });
+        let (mut adapter, landing) = setup();
+        render.submit_frame(frame(&mut adapter, landing, 1));
+        let drawn = render
+            .take_timeout(Duration::from_secs(2))
+            .expect("frame 1");
+        assert_eq!(drawn.output.frame_id, 1);
+        let worker = receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker id");
+        assert_ne!(worker, caller, "setup ran on the calling thread");
+        render.shutdown();
     }
 
     fn setup() -> (ViewAdapter, FrameId) {

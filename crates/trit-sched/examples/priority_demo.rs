@@ -60,7 +60,7 @@ struct Arm {
 }
 
 fn measure(label: &'static str, applied: String, frames: u64) -> Arm {
-    let mut pacer = Pacer::with_pacing(PERIOD_NS, Pacing::DEFAULT);
+    let mut pacer = Pacer::with_pacing(PERIOD_NS, pacing());
     let mut late = Vec::with_capacity(frames as usize);
     let mut interval = Vec::with_capacity(frames as usize);
     let start = Instant::now();
@@ -131,6 +131,18 @@ fn bump_and_measure(
     }
 }
 
+/// `TRIT_SCHED_SPIN_US` overrides the hybrid spin window, so the p99 tail can be
+/// attributed: if a wider window shrinks it, the tail is wake latency; if the tail
+/// does not move, it is something taking the CPU away.
+fn pacing() -> Pacing {
+    match (Pacing::DEFAULT, env_u64("TRIT_SCHED_SPIN_US", 0)) {
+        (Pacing::Hybrid { .. }, spin) if spin > 0 => Pacing::Hybrid {
+            spin_ns: spin * 1_000,
+        },
+        (pacing, _) => pacing,
+    }
+}
+
 fn main() {
     let frames = env_u64("TRIT_SCHED_FRAMES", 300);
     let cores = core_count();
@@ -140,7 +152,7 @@ fn main() {
         .unwrap_or_else(|error| format!("unknown ({error})"));
     println!(
         "{frames} frames at 120 Hz, pacing {:?}, {cores} core(s), starting priority {base} (0 = normal){}",
-        Pacing::DEFAULT,
+        pacing(),
         match &single {
             Some(arm) => format!(", arm {arm} only"),
             None => String::new(),

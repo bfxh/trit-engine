@@ -15,3 +15,4 @@ trit-view-adapter = { path = "../trit-view-adapter" }
 trit-kernel = { workspace = true }
 trit-runtime = { path = "../trit-runtime" }
 trit-latency = { path = "../trit-latency" }
+trit-sched = { path = "../trit-sched" }

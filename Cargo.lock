@@ -1406,6 +1406,7 @@ dependencies = [
  "trit-kernel",
  "trit-latency",
  "trit-runtime",
+ "trit-sched",
  "trit-view-adapter",
 ]
 
