@@ -1388,6 +1388,7 @@ dependencies = [
  "trit-check",
  "trit-kernel",
  "trit-latency",
+ "trit-sim",
  "trit-spatial",
  "trit-view-adapter",
 ]
@@ -1399,6 +1400,13 @@ dependencies = [
  "trit-kernel",
  "trit-latency",
  "trit-runtime",
+]
+
+[[package]]
+name = "trit-sim"
+version = "0.1.0"
+dependencies = [
+ "trit-spatial",
 ]
 
 [[package]]

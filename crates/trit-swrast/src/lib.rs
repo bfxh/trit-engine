@@ -1,3 +1,5 @@
+//! **L4 · presentation** — turns a `SceneFrame` into pixels. Knows no bodies, no ticks, no loop.
+//!
 //! A reference rasterizer that implements [`ViewBackend`]: submit a `SceneFrame`,
 //! get real pixels back.
 //!

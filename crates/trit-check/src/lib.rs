@@ -1,3 +1,5 @@
+//! **L3 · inspection** — looks at positions after the fact and reports what is wrong. Reads the world; never moves it.
+//!
 //! Scene health checks: what a game must notice before the player does.
 //!
 //! A frame that renders is not the same as a frame that is correct. Cubes sink a

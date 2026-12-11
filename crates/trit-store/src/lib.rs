@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+//! **L3 · persistence** — journal, snapshots, CAS/GC. Off the frame path: a frame may end with a snapshot, but nothing here runs inside one.
+//!
 //! M1.5–M1.14 storage boundary.
 //!
 //! Scope:

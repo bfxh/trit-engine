@@ -1,0 +1,12 @@
+[package]
+name = "trit-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Layer L2: kinematic bodies, swept contact response, inelastic momentum exchange"
+
+[dependencies]
+trit-spatial = { path = "../trit-spatial" }

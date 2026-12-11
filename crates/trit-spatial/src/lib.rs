@@ -1,3 +1,5 @@
+//! **L1 · geometry and space** — boxes, grid, frustum, rays, sweep. Shared by both branches: the solver and the renderer may both use it, and it uses neither.
+//!
 //! Space, cheaply: axis-aligned boxes, a uniform grid that turns "every pair" into
 //! "pairs that share a cell", and a conservative frustum test.
 //!
@@ -28,12 +30,6 @@
 //! frame. §5.29 has the measured numbers for both claims.
 
 #![deny(missing_docs)]
-
-mod sim;
-mod slide;
-
-pub use sim::{Mover, Sim, SpaceSim, SpaceStats, StepStats};
-pub use slide::{move_and_slide, MoveResult, Slider, SKIN_MM};
 
 use std::collections::{HashMap, HashSet};
 

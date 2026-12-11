@@ -18,7 +18,9 @@
 //! other: the step is swept, so two boxes closing faster than their gap end the
 //! step touching instead of passing through (see [`SpaceSim::swept_pass`]).
 
-use crate::{sweep_toi_axis, Aabb, Grid, MoveResult, Slider, SKIN_MM};
+use trit_spatial::{sweep_toi_axis, Aabb, Grid};
+
+use crate::{MoveResult, Slider, SKIN_MM};
 
 /// One body that moves: its box, its velocity, and what the last step did.
 #[derive(Clone, Debug)]

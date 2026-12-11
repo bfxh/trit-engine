@@ -1,3 +1,5 @@
+//! **L0 · instrumentation** — markers, ring buffer, percentiles. Counts time; knows nothing that produces it.
+//!
 //! Latency instrumentation for the input -> camera -> photon path.
 //!
 //! One [`FrameTrace`] carries seven monotonic markers per presented frame and

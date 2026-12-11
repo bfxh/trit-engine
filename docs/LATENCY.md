@@ -2492,6 +2492,76 @@ m=9 那一行正好是 m=1 的五分之一（900 → 180），质量比在结果
   `a_pusher_moves_the_body_it_hits` 的反面：默认质量 1 的"静止箱子"现在会被推走，这是行为变更，
   不是回归。
 
+## 5.39 M1.61：把层立起来，而不是再加一个特性
+
+**结论**：这一轮没加物理。做的是把已经长出来的东西切开，并用测试把切法固定住：几何（`trit-spatial`）
+只留 AABB / 网格 / 视锥 / 射线 / sweep，动力学（新的 `trit-sim`）拿走 body 表、扫掠响应与动量交换；
+渲染器（`trit-swrast`）从此只依赖**契约 + 几何**，不再和求解器共用一张 crate 图；帧循环（`trit-runtime`）
+新增状态机，把"这一帧该不该发生"从散落的 bool 变成可检查的迁移表。完整规则见
+[`docs/LAYERS.md`](LAYERS.md)。
+
+| 依赖 | 之前 | 现在 |
+| --- | --- | --- |
+| `trit-swrast` → | `trit-view-adapter`、`trit-spatial`（含 Sim/Slider） | `trit-view-adapter`、`trit-spatial`（纯几何） |
+| `trit-sim` → | 不存在 | `trit-spatial` |
+| `trit-runtime` → | kernel · latency · view-adapter | 同上（sim / check 只在 dev-dependencies） |
+| 检查 | 无 | `crates/trit-runtime/tests/layers.rs` 两条，`cargo test` 即生效 |
+
+### 拆完之后的样子
+
+- `trit-spatial` **13** 个测试（几何 + 空间结构），`trit-sim` **25** 个（响应 + 动量）。合计仍是 38，
+  一行逻辑没改：`use crate::{...}` 换成 `use trit_spatial::{...}`，`SKIN_MM` 跟着 `slide.rs` 走。
+- 全量 **307**（`--features trit-store/sqlite` **312**）：294 旧 + 6 状态机单元 + 5 状态集成 + 2 分层。
+- `trit-runtime` 的 dev-dependencies 才有 `trit-sim` / `trit-check`：出厂链接里没有它们，测试里才把
+  逻辑与响应接起来——这正是 `collision_in_tick` 在做的事。
+
+### 状态机的实测
+
+`cargo run --release -p trit-runtime --example state_demo`（120 Hz 固定步、空场景、HashBackend、
+每 tick 相机走 25 mm）：
+
+| 阶段 | 帧 | ticks | drawn | skipped | us/帧 |
+| --- | --- | --- | --- | --- | --- |
+| running | 40 | 40 | 40 | 0 | 0.408 |
+| paused | 30 | 0 | 0 | 30 | 0.005 |
+| running（恢复 1 帧） | 1 | 1 | 1 | 0 | 0.328 |
+| headless | 60 | 60 | 0 | 60 | 0.016 |
+| running | 20 | 20 | 20 | 0 | 0.293 |
+
+（同上，一次实测；`us/帧` 抖 ±0.1，计数三列逐位可复现。）
+
+三件事对得上：暂停 30 帧 tick 一个没动、相机 x 停在 1 000 mm；恢复那一帧走 25 mm 而不是补 30 帧；
+headless 60 帧零提交但仍然走了 1 500 mm。暂停帧 5 ns —— 一次计数加一次帧号自增，连指针都不轮询。
+
+`Paused → Headless` 被拒绝（`illegal state transition: paused -> headless`）：暂停不是"顺便不渲染"，
+两者对世界的承诺不同。`Shutdown` 之后再来一帧返回 `frame refused: the loop is shutdown`，不是静默
+`Ok(None)`。
+
+### 更正
+
+- **§5.35–§5.38 里的 `trit_spatial::Sim` / `trit_spatial::move_and_slide` 已经搬家**：现在是
+  `trit_sim::Sim`、`trit_sim::move_and_slide`，`SKIN_MM` 同去 `trit-sim`；行为与那几节的数字都不变。
+- 对应的复跑命令要加 `-p`：`cargo run --release -p trit-sim --example push_demo`（`swept_demo`、
+  `slide_demo` 同）。`spatial_demo` / `sweep_demo` 仍在 `trit-spatial`。
+
+### 还没做的
+
+见 `docs/LAYERS.md` §7：渲染线程仍在 `trit-swrast` 内部（同进程、同步提交，解决的是"别占循环"而不是
+进程隔离）；`trit-store` 与引擎同进程；输入还只是轮询契约，没有独立的一层。这些是缺口，不是承诺。
+
+### Windows 复跑
+
+桌面同一个 demo：`ticks` / `drawn` / `skipped` 三列与 Linux 逐位相同（121 / 61 / 90），相机 x 也相同
+（3 025 mm）；`Paused` 帧 **0.003 µs**、`Headless` 帧 **0.008 µs**（Linux 0.005 / 0.016）。整数计数跨平台
+逐位一致——这一层没有浮点，差异只在微秒列的噪声里。
+
+### 验证
+
+- `cargo test --workspace` **307**、`--features trit-store/sqlite` **312**；`fmt`、`clippy --all-targets`
+  干净；`crates/trit-runtime/tests/layers.rs` 在 CI 的 Linux 与 Windows 两趟都跑。
+- 新增 `crates/trit-runtime/src/state.rs`（6 个单元测试）、`tests/state_machine.rs`（5 个）、
+  `tests/layers.rs`（2 个）、`examples/state_demo.rs`、`docs/LAYERS.md`。
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。

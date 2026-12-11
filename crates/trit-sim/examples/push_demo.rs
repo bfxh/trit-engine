@@ -7,7 +7,8 @@
 
 use std::time::Instant;
 
-use trit_spatial::{Aabb, Sim};
+use trit_sim::Sim;
+use trit_spatial::Aabb;
 
 const STEP_120: u64 = 8_333_333;
 const FAST: i64 = 216_000;

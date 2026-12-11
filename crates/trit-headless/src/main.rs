@@ -1,3 +1,5 @@
+//! **sample** — M0 coordinate/zone demo. The smallest end-to-end use of the kernel.
+//!
 //! M0 headless demo: build a small frame/zone graph, resolve coordinates,
 //! locate zones, exercise origin rebase, and print a camera-relative vector.
 //!

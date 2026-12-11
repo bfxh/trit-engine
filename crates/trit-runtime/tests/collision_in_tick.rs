@@ -13,7 +13,8 @@
 use trit_check::{check, Body, CheckConfig, Health, Kind, Point};
 use trit_kernel::prelude::*;
 use trit_runtime::Runtime;
-use trit_spatial::{Aabb, Grid, Slider};
+use trit_sim::Slider;
+use trit_spatial::{Aabb, Grid};
 use trit_view_adapter::HashBackend;
 
 const HALF: i64 = 75;

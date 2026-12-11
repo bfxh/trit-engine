@@ -17,7 +17,8 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use trit_spatial::{move_and_slide, Aabb, Grid, Slider};
+use trit_sim::{move_and_slide, Slider};
+use trit_spatial::{Aabb, Grid};
 
 fn env_u64(key: &str, default: u64) -> u64 {
     std::env::var(key)

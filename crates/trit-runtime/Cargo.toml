@@ -15,4 +15,5 @@ trit-latency = { path = "../trit-latency" }
 
 [dev-dependencies]
 trit-spatial = { path = "../trit-spatial" }
+trit-sim = { path = "../trit-sim" }
 trit-check = { path = "../trit-check" }

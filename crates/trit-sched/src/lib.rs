@@ -1,3 +1,5 @@
+//! **L0 · platform** — thread priority and affinity. The only crate allowed to call the OS (`unsafe` FFI lives here and nowhere else).
+//!
 //! Thread priority and CPU affinity for the frame loop.
 //!
 //! The pacer measures how late a loop wakes up; how late it *can* wake is a

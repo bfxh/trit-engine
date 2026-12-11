@@ -27,7 +27,8 @@ use std::time::Instant;
 use trit_check::{check, Body, CheckConfig, Health, Kind, Point};
 use trit_kernel::prelude::*;
 use trit_runtime::Runtime;
-use trit_spatial::{Aabb, Grid, Slider};
+use trit_sim::Slider;
+use trit_spatial::{Aabb, Grid};
 use trit_view_adapter::HashBackend;
 
 /// Half extent of a mover: 150 mm cube.

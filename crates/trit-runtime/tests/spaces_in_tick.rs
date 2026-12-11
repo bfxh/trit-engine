@@ -7,7 +7,8 @@
 use trit_check::{Body, CheckConfig, Health, Point, Scene, World};
 use trit_kernel::prelude::*;
 use trit_runtime::Runtime;
-use trit_spatial::{Aabb, Sim};
+use trit_sim::Sim;
+use trit_spatial::Aabb;
 use trit_view_adapter::HashBackend;
 
 const HALF: i64 = 75;

@@ -1,3 +1,5 @@
+//! **L0 · foundation** — frames, world coordinates, zones. No IO, no render, no OS.
+//!
 //! TRIT Engine M0 kernel.
 //!
 //! Scope:

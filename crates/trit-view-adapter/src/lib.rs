@@ -1,3 +1,5 @@
+//! **L1 · contract** — engine → view: the snapshot the renderer is allowed to see, and the backend it talks to.
+//!
 //! D-03 adapter: engine -> LSSMJ view contract.
 //!
 //! Canonical view types live in `lssmj-view` (LSSMJ). This crate only maps

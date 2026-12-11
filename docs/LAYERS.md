@@ -1,0 +1,113 @@
+# 分层：谁可以知道谁
+
+一句话：**几何在最下面，动力学只依赖几何，逻辑只通过一份不可变快照和渲染说话，渲染只吃那份快照。**
+
+这不是风格问题。约束的起因很具体：M1.51 之前一个实例的"能不能看见"要问渲染器，M1.52 之前"这一帧会不会穿墙"要问检查器，两边都能改世界，于是任何一处改动都要在三处验证。分层之后，每一层只能看见它下面那一层，跨层只有一个数据结构。
+
+## 1. 依赖图（`cargo test` 会检查这张图）
+
+```text
+        trit-kernel (L0)      trit-latency (L0)      trit-sched (L0 · 唯一 FFI)
+             ▲   ▲                    ▲                    ▲
+             │   │                    │                    │
+  trit-view-adapter (L1) ──────► trit-runtime (L3) ◄────────┘
+             ▲                    │        ▲
+             │                    │        └──── trit-check (L3)
+        trit-swrast (L4)          │                    │
+             │                    ▼                    ▼
+             └──────────► trit-spatial (L1) ◄──── trit-sim (L2)
+                                 ▲
+                        trit-store (L3) · trit-headless (sample)
+```
+
+箭头是"依赖"，不是"调用顺序"：`swrast` 依赖契约和几何，不依赖运行时；`sim` 依赖几何，不依赖任何上层。
+
+## 2. 每层负责什么
+
+| 层 | crate | 负责 | 允许依赖 | 不许知道 |
+| --- | --- | --- | --- | --- |
+| L0 | `trit-kernel` | 坐标系、世界位置、Zone | 无 | 一切 |
+| L0 | `trit-latency` | marker、环形缓冲、分位数 | 无 | 谁在产生时间 |
+| L0 | `trit-sched` | 线程优先级、亲和性（唯一 FFI） | 无 | 帧、像素、body |
+| L1 | `trit-spatial` | AABB、网格、视锥、射线、sweep | 无 | body 表、帧、像素 |
+| L1 | `trit-view-adapter` | `SceneFrame` 快照与 `ViewBackend` 契约 | kernel | 谁填充快照、谁画它 |
+| L2 | `trit-sim` | body 表、扫掠响应、动量交换 | spatial | 帧循环、像素、检查器 |
+| L3 | `trit-runtime` | 帧循环、状态机、输入、固定步、提交 | kernel · latency · view-adapter（生产）/ sim · check（仅测试） | 像素怎么来 |
+| L3 | `trit-check` | 只看位置的场景体检 | spatial | 帧循环、渲染器 |
+| L3 | `trit-store` | Journal / Snapshot / CAS / GC | kernel | 帧内的一切 |
+| L4 | `trit-swrast` | 把 `SceneFrame` 变成真像素 | view-adapter · spatial | body、tick、循环 |
+| — | `trit-headless` | M0 演示（示例，不是层） | kernel | — |
+
+## 3. 四条规定
+
+1. **只能向下依赖。** 上层知道下层，下层不知道上层存在。`sim` 里出现 `SceneFrame`、`swrast` 里出现 `Sim`，都算破坏。
+2. **渲染不碰世界。** 渲染器拿到 `SceneFrame`（值语义、只读），画完返回 `FrameOutput`；它没有可变借用到任何 body，也不推进 tick。
+3. **动力学不碰像素。** `trit-sim` 的单位只有毫米和纳秒，返回值是位置与统计；它不知道屏幕多大、有没有屏幕。
+4. **平台只在 `trit-sched`。** 六个 crate 都是 `#![forbid(unsafe_code)]`，`unsafe` 只在这一处，且是 `io::Result` 的薄封装。
+
+## 4. 怎么保证它不腐化
+
+两条测试，`cargo test -p trit-runtime --test layers`（CI 的 Linux 和 Windows 两趟都会跑）：
+
+- `crates_only_depend_downward`：解析每个 `crates/*/Cargo.toml` 的 `[dependencies]` / `[build-dependencies]`，跟本文件第 2 节的表逐条比对；新增 crate 不登记表就失败。
+- `no_crate_names_the_layer_above_it`：扫描 `src/**/*.rs` 的标识符（整词匹配，`Sim` 不会误伤 `Simple`），禁止 `trit-sim` 提 `SceneFrame`、`trit-swrast` 提 `Sim`/`Mover`/`move_and_slide` 等。
+
+dev-dependencies 故意不检查：集成测试需要把两条分支接起来（`collision_in_tick` 就是逻辑 + 响应 + 检查器），那是测试的自由。**被检查的是出厂时链接什么。**
+
+## 5. 运行期也分层：状态机
+
+crate 图管的是链接，帧里管的是"这一帧该不该发生"。`GameState` 把它变成状态，而不是散落的 bool：
+
+```text
+Boot ──► Running ──► Paused
+           │  ▲        │
+           ▼  └────────┘
+        Headless
+           │
+           ▼
+        Shutdown（任何状态可进；终态）
+```
+
+| 状态 | tick | present | 说明 |
+| --- | --- | --- | --- |
+| `Boot` | — | — | 场景还没就绪，帧被消费但不做事 |
+| `Running` | ✓ | ✓ | 正常 |
+| `Paused` | — | — | 世界冻住，屏幕停在最后一帧（交换链本来如此） |
+| `Headless` | ✓ | — | 服务器/跑分：逻辑照跑，零提交；它接管 `render_enabled` |
+| `Shutdown` | — | — | 终态，再要帧返回错误，非法迁移也返回错误 |
+
+非法迁移（`Paused → Headless`、`Shutdown → Running`）返回 `TransitionError`，不静默吞掉。实测（`cargo run --release -p trit-runtime --example state_demo`，空场景、HashBackend）：
+
+| 阶段 | 帧 | ticks | drawn | skipped | us/frame |
+| --- | --- | --- | --- | --- | --- |
+| running | 40 | 40 | 40 | 0 | 0.408 |
+| paused | 30 | 0 | 0 | 30 | 0.005 |
+| running（恢复） | 1 | 1 | 1 | 0 | 0.328 |
+| headless | 60 | 60 | 0 | 60 | 0.016 |
+| running | 20 | 20 | 20 | 0 | 0.293 |
+
+（一次实测；`us/frame` 列每次运行抖 ±0.1 µs，`ticks`/`drawn`/`skipped` 三列逐位可复现。）
+
+暂停帧每帧 5 ns：一次计数加一次帧号自增，不建快照、不提交、连指针都不轮询——因为暂停的世界不该因为鼠标移动而改变相机朝向。恢复那 1 帧走了 25 mm，和 tick 数对得上，说明冻结的是世界而不是计数器。
+
+## 6. M1.61 实际动了什么
+
+- **拆 crate**：`Sim`/`Mover`/`SpaceSim`/`Slider`/`move_and_slide` 的 25 个测试从 `trit-spatial` 搬到新的 `trit-sim`（L2）。`trit-spatial` 只剩几何与空间，13 个测试。全量测试 294 → 307（新增 6 个状态机单元 + 5 个状态集成 + 2 个分层检查）。
+- **依赖图收敛**：渲染器从"依赖整个 spatial（含动力学）"变成"依赖几何 + 契约"；动力学不再和几何共用一张 crate 图。
+- **API 位移**：`trit_spatial::Sim` → `trit_sim::Sim`，`trit_spatial::move_and_slide` → `trit_sim::move_and_slide`，`SKIN_MM` 同去 `trit-sim`。行为一个字节没变，§5.35–§5.38 的实测数字仍然成立，只是路径要换。
+- **状态机**：`trit-runtime` 新增 `state.rs`，`frame_with` / `frame_with_dt` 成为"遵守状态"的循环入口，`run_frame_with` 也拒绝在暂停/关闭态下偷偷推进；`frame_with` 在 `Paused` 返回 `Ok(None)`，在 `Shutdown` 返回 `Err(RuntimeError::State)`。
+- **每个 crate 首行标层**：打开 `src/lib.rs` 第一眼就知道它在第几层、不许知道什么。
+
+## 7. 还没分层的，别装作分了
+
+- **渲染线程还在 `trit-swrast` 里面**（`RenderThread`），和逻辑同进程、同步提交。它解决的是"光栅别占循环"，不是进程隔离；真要分离得先把 `SceneFrame` 变成可跨进程的字节或共享内存。
+- **`trit-check` 认识 `trit-spatial` 的 `Grid`**：它需要宽相位来跑得动，这是"认识几何"，不是"认识动力学"。可以接受，但记在这里。
+- **`trit-store` 和引擎同进程**：它默认不在帧内（快照是帧末的可选动作），但要"存储进程"还差一层 IPC。
+- **输入只有轮询契约**：`ViewBackend::latest_pointer` + `drain_input`，设备侧的线程模型没定，所以输入层还没成为独立的一层。
+
+## 8. 新增一个 crate 的清单
+
+1. 在 `crates/trit-runtime/tests/layers.rs` 的 `ALLOWED` 里加一行（写清它允许依赖谁）。
+2. 在 `src/lib.rs` 第一行写 `//! **L<层> · <职责>** — ...`。
+3. 在这份文档第 2 节的表里加一行。
+4. `cargo test -p trit-runtime --test layers`；不顺就说明它依赖了不该依赖的东西，先改代码，别改表。

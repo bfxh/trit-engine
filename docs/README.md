@@ -4,6 +4,7 @@
 
 | 文档 | 回答什么问题 | 体量 |
 | --- | --- | --- |
+| [LAYERS.md](LAYERS.md) | 谁可以依赖谁、为什么这么切、状态机迁移表，以及两条守门测试怎么跑 | 8 KB |
 | [LATENCY.md](LATENCY.md) | 一帧从输入到发光的六段延迟各花多少、怎么测、M1.16 之后每个引擎里程碑落地了什么（§5.x 按节可查） | 162 KB |
 | [STORAGE-M1.5.md](STORAGE-M1.5.md) | Memory 后端、分段 Journal、CommitCoordinator 的总设计与取舍 | 34 KB |
 | [MULTI-ZONE-BENCH.md](MULTI-ZONE-BENCH.md) | 多 Zone 与 1M 条回放的基准怎么跑、数字怎么读 | 33 KB |

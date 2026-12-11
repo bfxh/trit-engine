@@ -17,7 +17,7 @@
 //! restitution or friction: this is the smallest thing that makes a character stop
 //! at a wall instead of ending up behind it.
 
-use crate::{Aabb, Grid, Ray};
+use trit_spatial::{Aabb, Grid, Ray};
 
 /// Gap left between a mover and the surface it stopped at, in millimetres.
 ///

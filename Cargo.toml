@@ -11,6 +11,7 @@ members = [
     "crates/trit-sched",
     "crates/trit-check",
     "crates/trit-spatial",
+    "crates/trit-sim",
 ]
 
 [workspace.package]

@@ -1,3 +1,5 @@
+//! **L3 · orchestration** — the frame loop and the game's states: input, fixed step, snapshot, present, trace. Owns no bodies and draws no pixels.
+//!
 //! One frame of the game loop, in the order the engine actually runs it.
 //!
 //! Everything needed to drive a frame already existed as pieces: [`ViewAdapter`]
@@ -40,8 +42,10 @@ use std::fmt;
 use trit_kernel::prelude::*;
 use trit_latency::{FrameClock, FrameTrace, LatencyReport, Marker, PresentPolicy, TraceRing};
 mod pacing;
+mod state;
 
 pub use pacing::{PaceReport, Pacer, Pacing};
+pub use state::{GameState, StateMachine, TransitionError};
 
 use trit_view_adapter::{
     CameraDrive, CameraPose, FrameOutput, InputEvent, InstanceSpec, PointerSample, SceneFrame,
@@ -153,6 +157,8 @@ pub enum RuntimeError {
     Adapter(trit_view_adapter::AdapterError),
     /// Marker order was invalid.
     Trace(trit_latency::TraceError),
+    /// The loop was asked to run a frame while shut down. See [`GameState`].
+    State(GameState),
 }
 
 impl fmt::Display for RuntimeError {
@@ -160,6 +166,7 @@ impl fmt::Display for RuntimeError {
         match self {
             Self::Adapter(error) => write!(f, "adapter: {error}"),
             Self::Trace(error) => write!(f, "trace: {error}"),
+            Self::State(state) => write!(f, "frame refused: the loop is {}", state.name()),
         }
     }
 }
@@ -169,6 +176,7 @@ impl Error for RuntimeError {
         match self {
             Self::Adapter(error) => Some(error),
             Self::Trace(error) => Some(error),
+            Self::State(_) => None,
         }
     }
 }
@@ -217,6 +225,9 @@ pub struct Runtime {
     render_enabled: bool,
     rendered_frames: u64,
     skipped_frames: u64,
+    /// What the game is doing. Defaults to [`GameState::Running`] so a bare loop
+    /// behaves exactly as it did before this existed.
+    state: StateMachine,
 }
 
 impl Runtime {
@@ -255,6 +266,7 @@ impl Runtime {
             render_enabled: true,
             rendered_frames: 0,
             skipped_frames: 0,
+            state: StateMachine::new(),
         }
     }
 
@@ -410,6 +422,9 @@ impl Runtime {
         dt_ns: u64,
         mut simulate: S,
     ) -> Result<FrameOutcome, RuntimeError> {
+        if !self.state.state().ticks() {
+            return Err(RuntimeError::State(self.state.state()));
+        }
         let frame_id = self.next_frame;
         self.next_frame += 1;
         self.clock.frame(frame_id);
@@ -529,6 +544,11 @@ impl Runtime {
         clear_rgba: [f32; 4],
         simulate: S,
     ) -> Result<Option<FrameOutcome>, RuntimeError> {
+        match self.idle_frame() {
+            Ok(true) => return Ok(None),
+            Ok(false) => {}
+            Err(state) => return Err(RuntimeError::State(state)),
+        }
         if self.render_enabled {
             Ok(Some(self.run_frame_with(
                 backend, instances, clear_rgba, simulate,
@@ -548,6 +568,11 @@ impl Runtime {
         dt_ns: u64,
         simulate: S,
     ) -> Result<Option<FrameOutcome>, RuntimeError> {
+        match self.idle_frame() {
+            Ok(true) => return Ok(None),
+            Ok(false) => {}
+            Err(state) => return Err(RuntimeError::State(state)),
+        }
         if self.render_enabled {
             Ok(Some(self.run_frame_with_dt(
                 backend, instances, clear_rgba, dt_ns, simulate,
@@ -556,6 +581,26 @@ impl Runtime {
             self.advance_with_dt(backend, dt_ns, simulate);
             Ok(None)
         }
+    }
+
+    /// Refuse to run a frame if the loop is over, or note a frame that legally
+    /// does nothing.
+    ///
+    /// `Ok(true)` means "this frame was consumed without ticking" (boot, paused);
+    /// `Ok(false)` means the frame may run; `Err` means the loop is shut down.
+    fn idle_frame(&mut self) -> Result<bool, GameState> {
+        let state = self.state.state();
+        if state.is_terminal() {
+            return Err(state);
+        }
+        if state.ticks() {
+            return Ok(false);
+        }
+        // No tick, no present, no trace — but the frame id still moves, so ids
+        // stay unique across a pause and a trace gap always means "not drawn".
+        self.next_frame += 1;
+        self.skipped_frames = self.skipped_frames.saturating_add(1);
+        Ok(true)
     }
 
     /// Turn rendering on or off for [`Runtime::frame_with`]. Returns whether the
@@ -579,6 +624,34 @@ impl Runtime {
     /// Start with rendering off, for headless or benchmark runs.
     pub fn with_rendering(mut self, enabled: bool) -> Self {
         self.render_enabled = enabled;
+        self
+    }
+
+    /// What the game is doing right now.
+    pub fn state(&self) -> GameState {
+        self.state.state()
+    }
+
+    /// Move the game to `next`, or report the transition the table refused.
+    ///
+    /// The render switch follows the state: entering [`GameState::Headless`]
+    /// turns [`Runtime::frame_with`] into a logic-only frame, leaving it turns the
+    /// frame back on. [`Runtime::set_render_enabled`] still exists for toggles
+    /// *inside* `Running` (the M1.54 key binding); this is the layer above it.
+    pub fn set_state(&mut self, next: GameState) -> Result<GameState, TransitionError> {
+        let now = self.state.try_transition(next)?;
+        self.render_enabled = now.presents();
+        Ok(now)
+    }
+
+    /// Start the loop in `start` instead of [`GameState::Running`].
+    ///
+    /// Uses the replay path, so a host can start a paused or headless loop
+    /// directly; leaving `Shutdown` is still refused.
+    pub fn with_state(mut self, start: GameState) -> Self {
+        if self.state.replay_to(start).is_ok() {
+            self.render_enabled = start.presents();
+        }
         self
     }
 
