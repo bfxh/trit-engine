@@ -37,7 +37,7 @@
 | L1 | `trit-view-adapter` | `SceneFrame` 快照与 `ViewBackend` 契约 | kernel | 谁填充快照、谁画它 |
 | L1 | `trit-input` | `InputFrame`、`InputSource`、队列与折叠 | 无（只用外部 `lssmj-view` 的按键/指针类型） | 帧循环、渲染器、快照 |
 | L2 | `trit-sim` | body 表、扫掠响应、动量交换、步末接触观察 | spatial | 帧循环、像素、检查器 |
-| L2 | `trit-world` | zone（场景）、body、静态体、触发器、每 tick 重建的网格 | sim · spatial | 帧循环、渲染器、快照 |
+| L2 | `trit-world` | zone（场景）、body、静态体、触发器、接触边沿、每 tick 重建的网格 | sim · spatial | 帧循环、渲染器、快照 |
 | L3 | `trit-runtime` | 帧循环、状态机、固定步、提交、输入接 tick、拥有世界 | kernel · latency · view-adapter · input · world（生产）/ sim · check（仅测试） | 像素怎么来、按键从哪个设备来 |
 | L3 | `trit-check` | 只看位置的场景体检（可接调用方的体表，也可接循环拥有的世界） | spatial · world | 帧循环、渲染器、怎么 tick |
 | L3 | `trit-store` | Journal / Snapshot / CAS / GC | kernel | 帧内的一切 |
@@ -189,6 +189,13 @@ Boot ──► Running ──► Paused
 - **`trit-world`**（L2）：`with_contacts` 转发给 `Sim`；`tick` 把各 space 的结果抄进 `World::contacts()`，`Contact::space` 即 zone id；重导出 `Contact` / `ContactOther`。`StepStats` / `SpaceStats` 各多一个 `contacts` 计数。
 - **没有新层、没有新依赖**：依赖表 `sim → spatial`、`world → sim · spatial` 不变；`Runtime` 仍不知道接触存在。
 - **观察不是求解**：contacts 开关只决定步末是否记录，不能改变 body 落点；测试用开/关两个世界逐 body 比对位置与速度。
+
+## 7.11 M1.72 实际动了什么：接触的边沿留在 world
+
+- **`trit-world`**（L2）：`ContactPhase::{Begin, Stay, End}`、`ContactEvent { contact, phase }`；`World` 多一份 `prev_contacts`，`tick` 把当前 pair 按 `(space, body, other)` 排序后与上一份归并；`contact_events()` 只保留最近一 tick。
+- **`trit-sim`**（L2）：只给 `Contact` / `ContactOther` 加了 `Ord`（排序键），求解路径一行没改。
+- **没有新层、没有新依赖**：`Runtime` 仍不知道接触；触发器与接触边沿都归 world，游戏逻辑在 runtime 之上读。
+- **关闭即清历史**：`with_contacts(false)` 清 `prev_contacts` 与事件，再打开从 `Begin` 重新开始；不会出现凭空 `End`。
 
 ## 8. 新增一个 crate 的清单
 

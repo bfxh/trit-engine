@@ -87,7 +87,7 @@ impl Mover {
 }
 
 /// The other side of a contact.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ContactOther {
     /// Another mover in the same space.
     Body(u64),
@@ -119,7 +119,7 @@ impl ContactOther {
 /// the skin gap the slider leaves. This is an **end-of-step** observation: a body
 /// that crossed something and ended clear is not reported here (the swept pass
 /// stops that from happening in the first place).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Contact {
     /// Space (zone) the pair belongs to.
     pub space: u64,

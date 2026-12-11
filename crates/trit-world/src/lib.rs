@@ -52,6 +52,10 @@ pub struct World {
     next_trigger: u64,
     /// Touching pairs copied from the solver's last step; empty unless enabled.
     contacts: Vec<Contact>,
+    /// The same pairs one tick earlier, for the Begin / Stay / End diff.
+    prev_contacts: Vec<Contact>,
+    /// Edges produced by the most recent tick; empty unless contacts are enabled.
+    contact_events: Vec<ContactEvent>,
 }
 
 /// One scene: statics, bodies, broad phase.
@@ -158,6 +162,29 @@ pub struct TriggerEvent {
     pub phase: TriggerPhase,
 }
 
+/// Whether a contact just began, persisted, or ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ContactPhase {
+    /// The pair was not touching after the previous tick.
+    Begin,
+    /// The pair was already touching after the previous tick.
+    Stay,
+    /// The pair was touching after the previous tick and is not now.
+    End,
+}
+
+/// A [`Contact`] with the edge it made this tick.
+///
+/// `contact` is the pair as of the current tick for `Begin` / `Stay`, and the
+/// last state it had for `End` (the pair is gone, so there is no current state).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContactEvent {
+    /// The pair, with its depth and axis.
+    pub contact: Contact,
+    /// The edge this pair made.
+    pub phase: ContactPhase,
+}
+
 /// What one [`World::tick`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WorldStats {
@@ -177,6 +204,61 @@ impl Default for World {
     }
 }
 
+/// Order contacts by the pair alone; depth and axis change every tick.
+fn pair_cmp(a: &Contact, b: &Contact) -> std::cmp::Ordering {
+    (a.space, a.body, a.other).cmp(&(b.space, b.body, b.other))
+}
+
+/// Merge two pair-sorted contact lists into one edge per pair.
+fn diff_contacts(prev: &[Contact], current: &[Contact]) -> Vec<ContactEvent> {
+    use std::cmp::Ordering;
+    let mut events = Vec::with_capacity(prev.len().max(current.len()));
+    let (mut i, mut j) = (0, 0);
+    while i < prev.len() && j < current.len() {
+        let event = match pair_cmp(&prev[i], &current[j]) {
+            Ordering::Less => {
+                let event = ContactEvent {
+                    contact: prev[i],
+                    phase: ContactPhase::End,
+                };
+                i += 1;
+                event
+            }
+            Ordering::Greater => {
+                let event = ContactEvent {
+                    contact: current[j],
+                    phase: ContactPhase::Begin,
+                };
+                j += 1;
+                event
+            }
+            Ordering::Equal => {
+                let event = ContactEvent {
+                    contact: current[j],
+                    phase: ContactPhase::Stay,
+                };
+                i += 1;
+                j += 1;
+                event
+            }
+        };
+        events.push(event);
+    }
+    for contact in &prev[i..] {
+        events.push(ContactEvent {
+            contact: *contact,
+            phase: ContactPhase::End,
+        });
+    }
+    for contact in &current[j..] {
+        events.push(ContactEvent {
+            contact: *contact,
+            phase: ContactPhase::Begin,
+        });
+    }
+    events
+}
+
 impl World {
     /// An empty world whose per-zone grids use `cell_mm` cells.
     pub fn new(cell_mm: i64) -> Self {
@@ -193,6 +275,8 @@ impl World {
             trigger_events: Vec::new(),
             next_trigger: 1,
             contacts: Vec::new(),
+            prev_contacts: Vec::new(),
+            contact_events: Vec::new(),
         }
     }
 
@@ -236,6 +320,17 @@ impl World {
     /// `Contact::space` is the zone id. Empty when contacts were not enabled.
     pub fn contacts(&self) -> &[Contact] {
         &self.contacts
+    }
+
+    /// Begin / Stay / End edges produced by the most recent [`World::tick`].
+    ///
+    /// One event per pair per tick, ordered by `(space, body, other)`. Like
+    /// trigger events this is "the last tick's", not a queue: reading does not
+    /// drain it, and a tick with no changes produces an empty slice. Disabling
+    /// contacts drops the history, so re-enabling reports `Begin` even for a
+    /// pair that never stopped touching.
+    pub fn contact_events(&self) -> &[ContactEvent] {
+        &self.contact_events
     }
 
     /// The statistics of the most recent [`World::tick`], if any.
@@ -415,8 +510,16 @@ impl World {
     /// Advance every zone by `dt_ns`, then rebuild its grid.
     pub fn tick(&mut self, dt_ns: u64) -> WorldStats {
         let solver = self.sim.step(dt_ns);
-        self.contacts.clear();
-        self.contacts.extend(self.sim.contacts().copied());
+        let mut current: Vec<Contact> = self.sim.contacts().copied().collect();
+        if self.sim.contacts_enabled() {
+            current.sort_by(pair_cmp);
+            self.contact_events = diff_contacts(&self.prev_contacts, &current);
+            self.prev_contacts = current.clone();
+        } else {
+            self.prev_contacts.clear();
+            self.contact_events.clear();
+        }
+        self.contacts = current;
         self.ticks += 1;
         let mut rebuilds = 0u64;
         let mut bodies = 0u64;

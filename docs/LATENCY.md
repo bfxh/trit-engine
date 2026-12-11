@@ -3058,6 +3058,38 @@ pair: body 1 <-> Body(2), depth -2 mm on axis 0
 - contacts 开着时每步有分配（mover 网格 + 每个 mover 一次静态查询 + 结果 `Vec`），默认关就是为了不替不关心接触的游戏付这笔钱。
 - 不报告 body 与 trigger 的关系（那是 M1.70 的 `Enter` / `Exit`），也不报告接触双方的质量/材质。
 
+### 5.50. 接触的边沿：第一次碰上只报一次（M1.72）
+
+#### 5.50.1 问题：每帧一份快照，游戏每帧自己求差
+
+M1.71 的 `contacts()` 是“这一步结束时谁贴着谁”。伤害、音效、开门只想要**第一次贴上**，不要每帧都触发；而 End 又需要知道“上一次贴到什么程度”。让每个调用方各自保存上一帧的列表、自己比对，等于把这个语义复制到每个系统里，而且很容易把 `Begin` 判成每帧都发生。
+
+#### 5.50.2 形状：world 保留上一 tick 的 pair 表，tick 时合并
+
+- `ContactPhase { Begin, Stay, End }`、`ContactEvent { contact, phase }`。
+- `World` 多存一份 `prev_contacts`；每 tick 把 solver 的当前 pair 按 `(space, body, other)` 全序排好，与上一份做归并：只在当前 → `Begin`，两边都有 → `Stay`，只在上一份 → `End`。
+- `End` 没有当前状态，`contact` 用**最后一次看到**的 depth / axis，不伪造 0。
+- 一条 pair 每 tick 最多一个事件；顺序按 `(space, body, other)`。和触发器事件一样是“最近一 tick 的”，读不清空，没 tick 就保留上一份。
+- `with_contacts(false)` 会清掉历史；再打开时，即使一直贴着也报 `Begin`——没有历史就没有 `Stay` 可言。
+- 关闭 contacts 时三个列表都清空，不会留下半份边沿。
+
+#### 5.50.3 实测（`--example contact_lifecycle_demo`）
+
+```
+tick 1: Begin body 1 -> Static(0) depth -1 mm
+tick 2: Stay body 1 -> Static(0) depth -1 mm
+tick 3: End body 1 -> Static(0) depth -1 mm
+```
+
+5 条测试：墙的 Begin/Stay/End 与 End 保留最后深度、两体只 Begin 一次、关闭后重开重新 Begin、despawn 产生 End、两对按 `(space, body, other)` 排序。
+
+#### 5.50.4 缺口
+
+- 第一次 tick 对任何已贴着的 pair 都报 `Begin`——它不知道“上一帧之前”的历史，这跟触发器第一次 tick 的语义一致。
+- pair 的身份是 body id + 静态体下标；静态体没有稳定 id，重排会让 End/Begin 认错对象。
+- 没有接触点、法线、冲量；`depth_mm` 只是最小重叠轴上的深度。
+- 事件表没有容量上限；一个 body 同时压在很多静态体上时，每 tick 的边沿数等于 pair 数。
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。
