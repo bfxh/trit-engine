@@ -86,6 +86,65 @@ impl Mover {
     }
 }
 
+/// The other side of a contact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContactOther {
+    /// Another mover in the same space.
+    Body(u64),
+    /// A static box, by insertion index in its space.
+    Static(u32),
+}
+
+impl ContactOther {
+    /// The body id or the static index.
+    pub fn id(&self) -> u64 {
+        match self {
+            Self::Body(id) => *id,
+            Self::Static(index) => u64::from(*index),
+        }
+    }
+
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Body(_) => 0,
+            Self::Static(_) => 1,
+        }
+    }
+}
+
+/// A pair that ended a step touching (or within the skin the solver leaves).
+///
+/// `body` is always the mover; `other` is the other mover or the static box.
+/// `depth_mm` is positive for interpenetration, zero for flush and negative for
+/// the skin gap the slider leaves. This is an **end-of-step** observation: a body
+/// that crossed something and ended clear is not reported here (the swept pass
+/// stops that from happening in the first place).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Contact {
+    /// Space (zone) the pair belongs to.
+    pub space: u64,
+    /// The mover on this side.
+    pub body: u64,
+    /// The other side.
+    pub other: ContactOther,
+    /// Overlap on the separating axis; negative is a gap, down to two skins.
+    pub depth_mm: i64,
+    /// Axis of the least overlap (0 = x, 1 = y, 2 = z).
+    pub axis: u8,
+}
+
+/// Per-step switches, passed through `Sim` so `SpaceSim` does not take eight
+/// arguments.
+#[derive(Clone, Copy, Debug)]
+struct StepOptions {
+    max_slides: u8,
+    push_passes: u8,
+    swept: bool,
+    sweep_passes: u8,
+    impulses: bool,
+    contacts: bool,
+}
+
 /// One coordinate space: its statics, its movers, and the grid over the statics.
 #[derive(Debug)]
 pub struct SpaceSim {
@@ -101,6 +160,8 @@ pub struct SpaceSim {
     /// What this space's last step did. `Sim::step` sums these, but the sum
     /// cannot answer "which zone pushed"; the per-space copy can.
     last: SpaceStats,
+    /// Touching pairs after the last step, sorted; empty unless contacts are on.
+    contacts: Vec<Contact>,
 }
 
 impl SpaceSim {
@@ -115,6 +176,7 @@ impl SpaceSim {
             slider: Slider::new(),
             mover_grid: Grid::new(cell_mm),
             last: SpaceStats::default(),
+            contacts: Vec::new(),
         }
     }
 
@@ -136,6 +198,13 @@ impl SpaceSim {
     /// What this space's last step did.
     pub fn last(&self) -> SpaceStats {
         self.last
+    }
+
+    /// Touching pairs after the last step, sorted by `(body, other)`.
+    ///
+    /// Empty unless [`Sim::with_contacts`] was enabled.
+    pub fn contacts(&self) -> &[Contact] {
+        &self.contacts
     }
 
     /// One mover by id.
@@ -242,15 +311,15 @@ impl SpaceSim {
     }
 
     /// Advance every mover in this space by `dt_ns`.
-    fn step(
-        &mut self,
-        dt_ns: u64,
-        max_slides: u8,
-        push_passes: u8,
-        swept: bool,
-        sweep_passes: u8,
-        impulses: bool,
-    ) -> SpaceStats {
+    fn step(&mut self, dt_ns: u64, options: StepOptions) -> SpaceStats {
+        let StepOptions {
+            max_slides,
+            push_passes,
+            swept,
+            sweep_passes,
+            impulses,
+            contacts,
+        } = options;
         self.ensure_grid();
         let mut stats = SpaceStats::default();
         for mover in self.movers.iter_mut() {
@@ -293,8 +362,80 @@ impl SpaceSim {
         // separation plus anything a wall clamp had to undo. It used to count
         // only the clamp, so a heap of bodies reported `pushed = 10, pushed_mm = 0`.
         stats.pushed_mm += separated_mm;
+        if contacts {
+            self.observe_contacts();
+            stats.contacts = self.contacts.len() as u64;
+        } else {
+            self.contacts.clear();
+        }
         self.last = stats;
         stats
+    }
+
+    /// Rebuild the touching pairs after the step.
+    ///
+    /// Broad phase is a grid of the mover boxes grown by [`SKIN_MM`], then an
+    /// exact `contact` on the real boxes. Statics use the space's static grid the
+    /// same way. This is deliberately an observation, not a fifth solver pass:
+    /// the pair is already resting where the solver put it.
+    fn observe_contacts(&mut self) {
+        self.contacts.clear();
+        self.mover_grid.clear();
+        // Each side of a body pair keeps one skin, so a stopped pair can sit
+        // `2 * SKIN_MM` apart. Query one further: the grown boxes must overlap
+        // strictly for `Grid` to return them.
+        let eps = SKIN_MM * 2;
+        let reach = eps + 1;
+        for mover in &self.movers {
+            self.mover_grid.insert(mover.body.expanded(reach));
+        }
+        for (ia, ib) in self.mover_grid.pairs() {
+            let a = &self.movers[ia as usize];
+            let b = &self.movers[ib as usize];
+            let Some((depth, axis)) = a.body.contact(&b.body, eps) else {
+                continue;
+            };
+            let (body, other) = if a.id <= b.id {
+                (a.id, b.id)
+            } else {
+                (b.id, a.id)
+            };
+            self.contacts.push(Contact {
+                space: self.space,
+                body,
+                other: ContactOther::Body(other),
+                depth_mm: depth,
+                axis: axis as u8,
+            });
+        }
+        let Self {
+            grid,
+            movers,
+            contacts,
+            ..
+        } = self;
+        let mut ids = Vec::new();
+        for mover in movers.iter() {
+            grid.query_into(mover.body.expanded(reach), &mut ids);
+            for &id in ids.iter() {
+                let Some(obstacle) = grid.get(id) else {
+                    continue;
+                };
+                let Some((depth, axis)) = mover.body.contact(&obstacle, eps) else {
+                    continue;
+                };
+                contacts.push(Contact {
+                    space: self.space,
+                    body: mover.id,
+                    other: ContactOther::Static(id),
+                    depth_mm: depth,
+                    axis: axis as u8,
+                });
+            }
+        }
+        contacts.sort_unstable_by_key(|contact| {
+            (contact.body, contact.other.rank(), contact.other.id())
+        });
     }
 
     /// Cut every mover's request at the first time another body is in the way.
@@ -552,6 +693,8 @@ pub struct SpaceStats {
     pub clamped: u64,
     /// Momentum exchanges applied between bodies this step.
     pub impulses: u64,
+    /// Touching pairs observed after the step (contacts off: 0).
+    pub contacts: u64,
 }
 
 /// What the whole world did in one step.
@@ -573,6 +716,8 @@ pub struct StepStats {
     pub clamped: u64,
     /// Momentum exchanges applied between bodies.
     pub impulses: u64,
+    /// Touching pairs observed after the step (contacts off: 0).
+    pub contacts: u64,
 }
 
 impl StepStats {
@@ -585,6 +730,7 @@ impl StepStats {
         self.pushed += space.pushed;
         self.clamped += space.clamped;
         self.impulses += space.impulses;
+        self.contacts += space.contacts;
     }
 }
 
@@ -597,6 +743,7 @@ pub struct Sim {
     swept: bool,
     sweep_passes: u8,
     impulses: bool,
+    contacts: bool,
     spaces: Vec<SpaceSim>,
 }
 
@@ -610,6 +757,7 @@ impl Sim {
             swept: true,
             sweep_passes: 3,
             impulses: true,
+            contacts: false,
             spaces: Vec::new(),
         }
     }
@@ -656,6 +804,29 @@ impl Sim {
     /// Whether contacts trade momentum.
     pub fn impulses(&self) -> bool {
         self.impulses
+    }
+
+    /// Record end-of-step touching pairs (off by default).
+    ///
+    /// On, each space rebuilds a grown mover grid once per step and queries its
+    /// static grid per mover; off, that work does not run and
+    /// [`Sim::contacts`] stays empty. This is an observation layer, not a solver
+    /// input: turning it on cannot change where a body ends up.
+    pub fn with_contacts(mut self, contacts: bool) -> Self {
+        self.contacts = contacts;
+        self
+    }
+
+    /// Whether end-of-step contacts are recorded.
+    pub fn contacts_enabled(&self) -> bool {
+        self.contacts
+    }
+
+    /// Touching pairs from the most recent step, across every space.
+    ///
+    /// Sorted per space; empty when contacts are off.
+    pub fn contacts(&self) -> impl Iterator<Item = &Contact> {
+        self.spaces.iter().flat_map(|space| space.contacts.iter())
     }
 
     /// Contacts resolved per mover per step (default 4: a corner needs 2).
@@ -722,17 +893,16 @@ impl Sim {
     /// rebuild per space.
     pub fn step(&mut self, dt_ns: u64) -> StepStats {
         let mut stats = StepStats::default();
-        let (max_slides, push_passes) = (self.max_slides, self.push_passes);
-        let (swept, sweep_passes, impulses) = (self.swept, self.sweep_passes, self.impulses);
+        let options = StepOptions {
+            max_slides: self.max_slides,
+            push_passes: self.push_passes,
+            swept: self.swept,
+            sweep_passes: self.sweep_passes,
+            impulses: self.impulses,
+            contacts: self.contacts,
+        };
         for space in &mut self.spaces {
-            stats.add(space.step(
-                dt_ns,
-                max_slides,
-                push_passes,
-                swept,
-                sweep_passes,
-                impulses,
-            ));
+            stats.add(space.step(dt_ns, options));
         }
         stats
     }

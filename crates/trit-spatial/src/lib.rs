@@ -72,6 +72,26 @@ impl Aabb {
         (0..3).all(|axis| self.min[axis] < other.max[axis] && other.min[axis] < self.max[axis])
     }
 
+    /// Overlap on the least-overlapping axis, allowing a gap of `eps_mm`.
+    ///
+    /// Positive depth means interpenetration, zero means flush, negative means a
+    /// gap (down to `-eps_mm`). `None` means the boxes are further apart than
+    /// `eps_mm` on at least one axis. [`Aabb::separation`] is the strict version:
+    /// it stops at zero and cannot report "touching".
+    pub fn contact(&self, other: &Aabb, eps_mm: i64) -> Option<(i64, usize)> {
+        let mut best: Option<(i64, usize)> = None;
+        for axis in 0..3 {
+            let overlap = self.max[axis].min(other.max[axis]) - self.min[axis].max(other.min[axis]);
+            if overlap < -eps_mm {
+                return None;
+            }
+            if best.is_none_or(|(depth, _)| overlap < depth) {
+                best = Some((overlap, axis));
+            }
+        }
+        best
+    }
+
     /// Box containing both.
     pub fn union(&self, other: &Aabb) -> Aabb {
         Aabb {

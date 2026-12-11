@@ -36,7 +36,7 @@
 | L1 | `trit-spatial` | AABB、网格、视锥、射线、sweep | 无 | body 表、帧、像素 |
 | L1 | `trit-view-adapter` | `SceneFrame` 快照与 `ViewBackend` 契约 | kernel | 谁填充快照、谁画它 |
 | L1 | `trit-input` | `InputFrame`、`InputSource`、队列与折叠 | 无（只用外部 `lssmj-view` 的按键/指针类型） | 帧循环、渲染器、快照 |
-| L2 | `trit-sim` | body 表、扫掠响应、动量交换 | spatial | 帧循环、像素、检查器 |
+| L2 | `trit-sim` | body 表、扫掠响应、动量交换、步末接触观察 | spatial | 帧循环、像素、检查器 |
 | L2 | `trit-world` | zone（场景）、body、静态体、触发器、每 tick 重建的网格 | sim · spatial | 帧循环、渲染器、快照 |
 | L3 | `trit-runtime` | 帧循环、状态机、固定步、提交、输入接 tick、拥有世界 | kernel · latency · view-adapter · input · world（生产）/ sim · check（仅测试） | 像素怎么来、按键从哪个设备来 |
 | L3 | `trit-check` | 只看位置的场景体检（可接调用方的体表，也可接循环拥有的世界） | spatial · world | 帧循环、渲染器、怎么 tick |
@@ -182,6 +182,13 @@ Boot ──► Running ──► Paused
 - **每个 tick 的时序**：先跑求解器、把 body 位置抄回、重建 zone 的 body 网格，然后才 diff trigger。所以事件描述的是这一 tick 结束时的位置，宽相位也是这一 tick 的网格。
 - **没有新层、没有新依赖**：仍在 `trit-world`（L2），依赖表 `world → sim · spatial` 不变；`Runtime` 不知道 trigger 存在，游戏从 `rt.world()` 读事件。
 - **事件是“最近一次 tick 的”，不是队列**：读不清空、不累积；暂停的世界保留上一 tick 的事件。这样调用方不需要决定“谁来消费”，也不会因为漏读一帧而把队列撑大。
+
+## 7.10 M1.71 实际动了什么：接触是求解器的观察出口
+
+- **`trit-sim`**（L2）：`Contact { space, body, other, depth_mm, axis }`、`ContactOther::{Body, Static}`；`Sim::with_contacts` / `contacts()`，`SpaceSim::contacts()`。步末在 `resolve_pushes` 之后重建一次放大的 mover 网格、查静态网格，再用 `Aabb::contact` 做窄相位。
+- **`trit-world`**（L2）：`with_contacts` 转发给 `Sim`；`tick` 把各 space 的结果抄进 `World::contacts()`，`Contact::space` 即 zone id；重导出 `Contact` / `ContactOther`。`StepStats` / `SpaceStats` 各多一个 `contacts` 计数。
+- **没有新层、没有新依赖**：依赖表 `sim → spatial`、`world → sim · spatial` 不变；`Runtime` 仍不知道接触存在。
+- **观察不是求解**：contacts 开关只决定步末是否记录，不能改变 body 落点；测试用开/关两个世界逐 body 比对位置与速度。
 
 ## 8. 新增一个 crate 的清单
 

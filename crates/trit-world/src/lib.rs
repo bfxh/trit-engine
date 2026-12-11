@@ -26,6 +26,7 @@
 
 use std::collections::HashMap;
 
+pub use trit_sim::{Contact, ContactOther};
 use trit_sim::{Sim, SpaceStats, StepStats};
 use trit_spatial::{Aabb, Grid};
 
@@ -49,6 +50,8 @@ pub struct World {
     trigger_inside: HashMap<u64, Vec<u64>>,
     trigger_events: Vec<TriggerEvent>,
     next_trigger: u64,
+    /// Touching pairs copied from the solver's last step; empty unless enabled.
+    contacts: Vec<Contact>,
 }
 
 /// One scene: statics, bodies, broad phase.
@@ -189,6 +192,7 @@ impl World {
             trigger_inside: HashMap::new(),
             trigger_events: Vec::new(),
             next_trigger: 1,
+            contacts: Vec::new(),
         }
     }
 
@@ -215,6 +219,23 @@ impl World {
     pub fn with_push_passes(mut self, passes: u8) -> Self {
         self.sim = self.sim.with_push_passes(passes);
         self
+    }
+
+    /// Record end-of-step touching pairs (off by default).
+    ///
+    /// Forwards to [`trit_sim::Sim::with_contacts`]. The pairs are available as
+    /// [`World::contacts`] after the next tick; turning this on cannot change
+    /// where a body ends up.
+    pub fn with_contacts(mut self, enabled: bool) -> Self {
+        self.sim = self.sim.with_contacts(enabled);
+        self
+    }
+
+    /// Touching pairs from the most recent [`World::tick`], across all zones.
+    ///
+    /// `Contact::space` is the zone id. Empty when contacts were not enabled.
+    pub fn contacts(&self) -> &[Contact] {
+        &self.contacts
     }
 
     /// The statistics of the most recent [`World::tick`], if any.
@@ -394,6 +415,8 @@ impl World {
     /// Advance every zone by `dt_ns`, then rebuild its grid.
     pub fn tick(&mut self, dt_ns: u64) -> WorldStats {
         let solver = self.sim.step(dt_ns);
+        self.contacts.clear();
+        self.contacts.extend(self.sim.contacts().copied());
         self.ticks += 1;
         let mut rebuilds = 0u64;
         let mut bodies = 0u64;

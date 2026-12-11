@@ -3025,6 +3025,39 @@ trigger 1 on body 1: 100 mm per tick
 - 每个 trigger 每 tick 一次 `query`，返回 `Vec` 会分配；trigger 少时无所谓，上千个时要改成复用缓冲。
 - 没有 debug draw：`trigger` 目前只是数据，渲染层要自己决定画不画。
 
+### 5.49. 接触事件：求解器说“谁停在了谁旁边”（M1.71）
+
+#### 5.49.1 问题：知道“在体积里”不等于知道“撞上了”
+
+M1.70 的触发器回答“谁进了哪个区域”，但它对碰撞一无所知：一个 body 可以穿过触发区而从未碰过任何东西，也可以在触发区外面撞上墙。伤害、音效、门、拾取需要的是后者——**这一步结束时，谁和谁贴在一起**。求解器已经把这些 body 推到了确定的位置，但除了 `pushed` / `blocked` 两个计数，没有把“和谁”说出来。
+
+#### 5.49.2 形状：tick 之后观察一次，不参与求解
+
+- `Sim::with_contacts(true)` / `World::with_contacts(true)`，**默认关**。关着时这条路径一步都不跑，`contacts()` 为空。
+- 每个 space 在 `resolve_pushes` 之后重建一次 mover 网格（每个 box 按接触容差放大），静态体走原有的静态网格；宽相位之后用 `Aabb::contact` 在**真实 box** 上做窄相位。
+- `Contact { space, body, other: ContactOther, depth_mm, axis }`；`ContactOther::{Body(u64), Static(u32)}`。`space` 就是 world 的 zone id，`Static` 的索引对应 `Zone::statics` 的顺序。
+- `depth_mm`：正数是互穿，0 是贴面，负数是求解器留的 skin 间隙（body 对最多 −2 mm，body 对静态体最多 −1 mm）。`axis` 是最小重叠轴。
+- 每个 pair 只报一行：body 对以 id 较小的一侧为 `body`；结果按 `(body, Body 先于 Static, other id)` 排序。
+- **只是观察**：测试用同一个世界开/关 contacts 各跑一步，逐 body 比对 `center_mm` 与 `velocity_mm_s`，必须完全相同。开 contacts 不能改变求解结果。
+
+这是**步末状态**，不是 `Enter` / `Exit` 事件：一个每 tick 都在墙边的 body 每 tick 都会出现在列表里，调用方自己跟上一步的列表求差。它也和 sweep 的 TOI 不同——一个“穿过去又落在空处”的 body 不会出现在这里，因为 swept 本来就不该让它穿过去。
+
+#### 5.49.3 实测（`--example contact_demo`）
+
+```
+wall: body 1 -> Static(0), depth -1 mm on axis 0
+pair: body 1 <-> Body(2), depth -2 mm on axis 0
+```
+
+一面墙前停住的 body 报 `Static(0)`、间隙 1 mm；两个对撞的 body 报一次 `Body`、各留 1 mm，共 2 mm。5 条测试覆盖：墙、body 对、默认关闭、远距离不报、排序且不改变步进。
+
+#### 5.49.4 缺口
+
+- 只有“步末还贴着”的 pair；没有 `Begin` / `End` 边沿，也没有接触点、法线向量、冲量大小——`axis` 只说是哪根轴。
+- `Static(u32)` 是 `Zone::statics` 的下标；目前没有删除静态体的 API，将来有了需要一个稳定 id。
+- contacts 开着时每步有分配（mover 网格 + 每个 mover 一次静态查询 + 结果 `Vec`），默认关就是为了不替不关心接触的游戏付这笔钱。
+- 不报告 body 与 trigger 的关系（那是 M1.70 的 `Enter` / `Exit`），也不报告接触双方的质量/材质。
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。
