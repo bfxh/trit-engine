@@ -259,10 +259,10 @@ fn a_push_in_one_zone_does_not_excuse_overlap_in_another() {
 
     // Each line carries the counters it was judged against, so "zone 2 is dirty"
     // can be read next to "zone 2 pushed 0 mm" without asking the world again.
-    let one = gate.zone(1).expect("zone 1");
+    let one = gate.zone(0, 1).expect("zone 1");
     assert!(one.solve.pushed > 0, "zone 1 separated its pair");
     assert!(one.pushed_mm() > 0);
-    let two = gate.zone(2).expect("zone 2");
+    let two = gate.zone(0, 2).expect("zone 2");
     assert_eq!(
         two.solve.pushed,
         world.zone_solve(2).expect("zone 2").pushed
@@ -271,7 +271,7 @@ fn a_push_in_one_zone_does_not_excuse_overlap_in_another() {
         two.pushed_mm(),
         world.zone_solve(2).expect("zone 2").pushed_mm
     );
-    assert!(gate.zone(9).is_none());
+    assert!(gate.zone(0, 9).is_none());
 }
 
 #[test]

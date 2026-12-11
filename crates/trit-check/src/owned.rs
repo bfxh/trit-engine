@@ -33,7 +33,7 @@
 //!   100 mm door would otherwise be checked as a 50 mm cube and every body inside
 //!   it would be missed.
 
-use trit_world::{World, Zone, ZoneSolve};
+use trit_world::{World, WorldSet, Zone, ZoneSolve};
 
 use crate::{
     check_bounded, Body, Bounds, Camera, CheckConfig, Health, Kind, Point, Report, StaticBody,
@@ -148,6 +148,7 @@ pub struct Checker {
     geometry: Vec<StaticBody>,
     bounds: Vec<Bounds>,
     report: Report,
+    scene_reports: Vec<Report>,
     health: Health,
     cursor: usize,
     zone_checks: u64,
@@ -187,6 +188,48 @@ impl Checker {
         self.cycles += 1;
         self.cursor = 0;
         &self.report
+    }
+
+    /// Audit every scene of a set in one call, one report per scene.
+    ///
+    /// Per scene, not one merged report: a finding's `space` is a zone id, and
+    /// every world numbers its zones from 1, so merging two scenes would silently
+    /// alias "zone 1 body 7" of scene A with "zone 1 body 7" of scene B. The
+    /// returned slice is in scene load order; [`Checker::report`] keeps the last
+    /// scene's report for the single-world API.
+    ///
+    /// No camera: an eye belongs to one scene. Gating or auditing that scene alone
+    /// is the honest way to run `camera-inside`.
+    pub fn observe_set(&mut self, set: &WorldSet, config: &CheckConfig) -> &[Report] {
+        self.scene_reports.clear();
+        for world in set.worlds() {
+            self.scratch.clear();
+            self.geometry.clear();
+            self.bounds.clear();
+            for zone in world.zones() {
+                push_zone(zone, &mut self.scratch);
+                push_zone_statics(zone, &mut self.geometry);
+                if let Some(aabb) = world.bounds(zone.id()) {
+                    self.bounds.push(Bounds::new(zone.id(), aabb));
+                }
+            }
+            let mut report =
+                check_bounded(&self.scratch, &self.geometry, &self.bounds, None, config);
+            record_sweeps(world, None, config, &mut report);
+            record_stuck(world, None, config, &mut report);
+            self.health.observe(&report);
+            self.zone_checks += world.zones().len() as u64;
+            self.full_sweeps += 1;
+            self.scene_reports.push(report);
+        }
+        self.cycles += 1;
+        self.cursor = 0;
+        &self.scene_reports
+    }
+
+    /// One report per scene from the last [`Checker::observe_set`], load order.
+    pub fn scene_reports(&self) -> &[Report] {
+        &self.scene_reports
     }
 
     /// Audit one zone by index (creation order). The camera is the caller's
@@ -310,6 +353,59 @@ fn push_zone_statics(zone: &Zone, out: &mut Vec<StaticBody>) {
     }
 }
 
+/// What a gate can judge in one pass: one world, or several worlds ticked as one.
+///
+/// The gate only needs three things from a source — how many worlds, each world,
+/// and how many ticks the source has run — so a set does not have to flatten
+/// itself into a fake world with colliding zone ids.
+pub trait SceneSource {
+    /// Worlds in this source.
+    fn scene_count(&self) -> usize;
+    /// One world by index.
+    fn scene(&self, index: usize) -> &World;
+    /// Ticks this source has run (one tick advances every scene once).
+    fn tick_count(&self) -> u64;
+    /// Whether there is at least one tick to judge.
+    fn has_tick(&self) -> bool;
+}
+
+impl SceneSource for World {
+    fn scene_count(&self) -> usize {
+        1
+    }
+
+    fn scene(&self, index: usize) -> &World {
+        assert_eq!(index, 0, "a single world has one scene");
+        self
+    }
+
+    fn tick_count(&self) -> u64 {
+        self.ticks()
+    }
+
+    fn has_tick(&self) -> bool {
+        self.last_stats().is_some()
+    }
+}
+
+impl SceneSource for WorldSet {
+    fn scene_count(&self) -> usize {
+        self.len()
+    }
+
+    fn scene(&self, index: usize) -> &World {
+        self.get(index).expect("scene index in range")
+    }
+
+    fn tick_count(&self) -> u64 {
+        self.ticks()
+    }
+
+    fn has_tick(&self) -> bool {
+        self.last_stats().is_some()
+    }
+}
+
 /// What one tick left behind, judged against what the solver says it did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GateVerdict {
@@ -373,7 +469,9 @@ impl GateVerdict {
 /// One zone's verdict from the last tick the gate judged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ZoneGate {
-    /// The zone id, as the world assigned it.
+    /// Scene index, as [`Gate::observe_set`] loaded it (`0` when gating one world).
+    pub scene: u32,
+    /// The zone id, as the world assigned it. Zone ids repeat across scenes.
     pub zone: u64,
     /// That zone's verdict.
     pub verdict: GateVerdict,
@@ -391,6 +489,26 @@ impl ZoneGate {
     pub fn pushed_mm(&self) -> i64 {
         self.solve.pushed_mm
     }
+}
+
+/// One scene's line from the last tick the gate judged.
+///
+/// A scene is a whole world, so this is the worst of its zones plus that scene's
+/// own push total — the "8 个场景里哪个在烧钱" question answered in one row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SceneGate {
+    /// Scene index, in `WorldSet` load order.
+    pub scene: u32,
+    /// The worst zone verdict in this scene (`clean` when it has no zones).
+    pub verdict: GateVerdict,
+    /// Zones in the scene.
+    pub zones: u64,
+    /// Zones whose verdict was not `clean` or `resolved`.
+    pub dirty_zones: u64,
+    /// Bodies this scene's solver separated in the judged tick.
+    pub pushed: u64,
+    /// Depenetration this scene applied, millimetres.
+    pub pushed_mm: i64,
 }
 
 #[derive(Debug)]
@@ -411,6 +529,8 @@ pub struct Gate {
     worst_residual_zone: Option<u64>,
     worst_unexplained_zone: Option<u64>,
     worst_zone: Option<u64>,
+    worst_scene: Option<u32>,
+    scenes: Vec<SceneGate>,
     zones: Vec<ZoneGate>,
 }
 
@@ -440,6 +560,8 @@ impl Gate {
             worst_residual_zone: None,
             worst_unexplained_zone: None,
             worst_zone: None,
+            worst_scene: None,
+            scenes: Vec::new(),
             zones: Vec::new(),
         }
     }
@@ -455,19 +577,10 @@ impl Gate {
     /// A gate that did not see every tick cannot certify the run, so a gap makes
     /// [`Gate::is_ok`] false rather than vanishing.
     pub fn observe(&mut self, world: &World) -> Option<GateVerdict> {
-        world.last_stats()?;
-        let tick = world.ticks();
-        if let Some(last) = self.last_tick {
-            if tick <= last {
-                return None;
-            }
-            self.skipped += tick - last - 1;
-        }
-        self.last_tick = Some(tick);
-        Some(self.judge(world))
+        self.observe_source(world)
     }
 
-    /// Judge the world as it stands, one check per zone.
+    /// Judge one world as it stands, one check per zone (scene `0`).
     ///
     /// Each zone is checked against its own solver counters
     /// ([`trit_world::World::zone_solve`]), so a push in one zone cannot excuse an
@@ -475,83 +588,145 @@ impl Gate {
     /// [`Gate::observe`]'s job; this entry is for a caller that wants the verdict
     /// without the bookkeeping.
     pub fn judge(&mut self, world: &World) -> GateVerdict {
+        self.judge_source(world)
+    }
+
+    /// Judge every scene of a set in one tick.
+    ///
+    /// A set is one game tick over several worlds, so the gate produces one total
+    /// ledger: all zones of all scenes, each judged against its own scene's solver,
+    /// plus a [`SceneGate`] row per scene. Zone ids repeat across scenes; the scene
+    /// index is what tells them apart.
+    pub fn judge_set(&mut self, set: &WorldSet) -> GateVerdict {
+        self.judge_source(set)
+    }
+
+    /// Judge the last tick of a set, with the same skipped-tick bookkeeping.
+    pub fn observe_set(&mut self, set: &WorldSet) -> Option<GateVerdict> {
+        self.observe_source(set)
+    }
+
+    /// Judge the last tick of any scene source, with skipped-tick bookkeeping.
+    pub fn observe_source<S: SceneSource>(&mut self, source: &S) -> Option<GateVerdict> {
+        if !source.has_tick() {
+            return None;
+        }
+        let tick = source.tick_count();
+        if let Some(last) = self.last_tick {
+            if tick <= last {
+                return None;
+            }
+            self.skipped += tick - last - 1;
+        }
+        self.last_tick = Some(tick);
+        Some(self.judge_source(source))
+    }
+
+    fn judge_source<S: SceneSource>(&mut self, source: &S) -> GateVerdict {
         self.zones.clear();
+        self.scenes.clear();
         let mut worst: Option<GateVerdict> = None;
-        for zone in world.zones() {
-            self.scratch.clear();
-            self.geometry.clear();
-            self.bounds.clear();
-            push_zone(zone, &mut self.scratch);
-            push_zone_statics(zone, &mut self.geometry);
-            if let Some(aabb) = world.bounds(zone.id()) {
-                self.bounds.push(Bounds::new(zone.id(), aabb));
-            }
-            let report = check_bounded(
-                &self.scratch,
-                &self.geometry,
-                &self.bounds,
-                None,
-                &self.config,
-            );
-            let mut pairs = 0u64;
-            let mut depth_mm = 0i64;
-            let mut outside = 0u64;
-            for finding in report.findings() {
-                if finding.kind == Kind::OutOfBounds {
-                    outside += 1;
+        for index in 0..source.scene_count() {
+            let world = source.scene(index);
+            let scene = index as u32;
+            let mut scene_worst: Option<GateVerdict> = None;
+            let mut scene_pushed = 0u64;
+            let mut scene_pushed_mm = 0i64;
+            let mut scene_dirty = 0u64;
+            for zone in world.zones() {
+                self.scratch.clear();
+                self.geometry.clear();
+                self.bounds.clear();
+                push_zone(zone, &mut self.scratch);
+                push_zone_statics(zone, &mut self.geometry);
+                if let Some(aabb) = world.bounds(zone.id()) {
+                    self.bounds.push(Bounds::new(zone.id(), aabb));
                 }
-                // Geometry counts the same as a body pair here: a body left inside
-                // a wall is overlap the solver should have separated, and the whole
-                // point of the gate is to catch it while the scene looks static.
-                if matches!(finding.kind, Kind::Interpenetration | Kind::StaticOverlap) {
-                    pairs += 1;
-                    depth_mm = depth_mm.max(finding.amount_mm);
-                }
-            }
-            let solve = world.zone_solve(zone.id()).unwrap_or_default();
-            let pushed = solve.pushed > 0;
-            let verdict = if outside > 0 {
-                GateVerdict::OutOfBounds {
-                    bodies: outside,
-                    zone: Some(zone.id()),
-                }
-            } else {
-                match (pairs > 0, pushed) {
-                    (false, false) => GateVerdict::Clean,
-                    (false, true) => GateVerdict::Resolved,
-                    (true, true) => {
-                        if depth_mm > self.worst_residual_mm {
-                            self.worst_residual_mm = depth_mm;
-                            self.worst_residual_zone = Some(zone.id());
-                        }
-                        GateVerdict::Residual {
-                            pairs,
-                            depth_mm,
-                            zone: Some(zone.id()),
-                        }
+                let report = check_bounded(
+                    &self.scratch,
+                    &self.geometry,
+                    &self.bounds,
+                    None,
+                    &self.config,
+                );
+                let mut pairs = 0u64;
+                let mut depth_mm = 0i64;
+                let mut outside = 0u64;
+                for finding in report.findings() {
+                    if finding.kind == Kind::OutOfBounds {
+                        outside += 1;
                     }
-                    (true, false) => {
-                        if depth_mm > self.worst_unexplained_mm {
-                            self.worst_unexplained_mm = depth_mm;
-                            self.worst_unexplained_zone = Some(zone.id());
-                        }
-                        GateVerdict::Unexplained {
-                            pairs,
-                            depth_mm,
-                            zone: Some(zone.id()),
-                        }
+                    // Geometry counts the same as a body pair here: a body left inside
+                    // a wall is overlap the solver should have separated, and the whole
+                    // point of the gate is to catch it while the scene looks static.
+                    if matches!(finding.kind, Kind::Interpenetration | Kind::StaticOverlap) {
+                        pairs += 1;
+                        depth_mm = depth_mm.max(finding.amount_mm);
                     }
                 }
-            };
-            self.zones.push(ZoneGate {
-                zone: zone.id(),
-                verdict,
-                solve,
+                let solve = world.zone_solve(zone.id()).unwrap_or_default();
+                let pushed = solve.pushed > 0;
+                let verdict = if outside > 0 {
+                    GateVerdict::OutOfBounds {
+                        bodies: outside,
+                        zone: Some(zone.id()),
+                    }
+                } else {
+                    match (pairs > 0, pushed) {
+                        (false, false) => GateVerdict::Clean,
+                        (false, true) => GateVerdict::Resolved,
+                        (true, true) => {
+                            if depth_mm > self.worst_residual_mm {
+                                self.worst_residual_mm = depth_mm;
+                                self.worst_residual_zone = Some(zone.id());
+                            }
+                            GateVerdict::Residual {
+                                pairs,
+                                depth_mm,
+                                zone: Some(zone.id()),
+                            }
+                        }
+                        (true, false) => {
+                            if depth_mm > self.worst_unexplained_mm {
+                                self.worst_unexplained_mm = depth_mm;
+                                self.worst_unexplained_zone = Some(zone.id());
+                            }
+                            GateVerdict::Unexplained {
+                                pairs,
+                                depth_mm,
+                                zone: Some(zone.id()),
+                            }
+                        }
+                    }
+                };
+                self.zones.push(ZoneGate {
+                    scene,
+                    zone: zone.id(),
+                    verdict,
+                    solve,
+                });
+                scene_pushed += solve.pushed;
+                scene_pushed_mm += solve.pushed_mm;
+                if !verdict.is_ok() {
+                    scene_dirty += 1;
+                }
+                if severity(&verdict) > scene_worst.as_ref().map_or((0, 0, 0), severity) {
+                    scene_worst = Some(verdict);
+                }
+                if severity(&verdict) > worst.as_ref().map_or((0, 0, 0), severity) {
+                    worst = Some(verdict);
+                    self.worst_scene = Some(scene);
+                    self.worst_zone = Some(zone.id());
+                }
+            }
+            self.scenes.push(SceneGate {
+                scene,
+                verdict: scene_worst.unwrap_or(GateVerdict::Clean),
+                zones: world.zones().len() as u64,
+                dirty_zones: scene_dirty,
+                pushed: scene_pushed,
+                pushed_mm: scene_pushed_mm,
             });
-            if severity(&verdict) > worst.as_ref().map_or((0, 0, 0), severity) {
-                worst = Some(verdict);
-                self.worst_zone = Some(zone.id());
-            }
         }
         self.ticks += 1;
         let verdict = worst.unwrap_or(GateVerdict::Clean);
@@ -565,9 +740,19 @@ impl Gate {
         verdict
     }
 
-    /// Each zone's verdict from the last judged tick, in world order.
+    /// Each zone's verdict from the last judged tick, in scene then zone order.
     pub fn zones(&self) -> &[ZoneGate] {
         &self.zones
+    }
+
+    /// Each scene's line from the last judged tick, in load order.
+    pub fn scenes(&self) -> &[SceneGate] {
+        &self.scenes
+    }
+
+    /// One scene's line from the last judged tick.
+    pub fn scene(&self, scene: u32) -> Option<&SceneGate> {
+        self.scenes.iter().find(|line| line.scene == scene)
     }
 
     /// Zones whose verdict was not `clean` or `resolved` in the last tick.
@@ -580,16 +765,30 @@ impl Gate {
 
     /// Zone whose verdict carried the last judged tick.
     ///
-    /// The overall verdict is the worst zone's, and this says which one: a
-    /// "residual" line that does not name a zone makes the caller guess among
-    /// eight scenes.
+    /// Meaningful on its own only when gating one world: zone ids repeat across
+    /// scenes. With a set, use [`Gate::worst_at`] or [`Gate::worst_scene`].
     pub fn worst_zone(&self) -> Option<u64> {
         self.worst_zone
     }
 
+    /// Scene whose verdict carried the last judged tick.
+    pub fn worst_scene(&self) -> Option<u32> {
+        self.worst_scene
+    }
+
+    /// `(scene, zone)` that carried the last judged tick.
+    pub fn worst_at(&self) -> Option<(u32, u64)> {
+        match (self.worst_scene, self.worst_zone) {
+            (Some(scene), Some(zone)) => Some((scene, zone)),
+            _ => None,
+        }
+    }
+
     /// One zone's line from the last judged tick.
-    pub fn zone(&self, zone: u64) -> Option<&ZoneGate> {
-        self.zones.iter().find(|gate| gate.zone == zone)
+    pub fn zone(&self, scene: u32, zone: u64) -> Option<&ZoneGate> {
+        self.zones
+            .iter()
+            .find(|gate| gate.scene == scene && gate.zone == zone)
     }
 
     /// Bodies the internal body list can hold without reallocating.

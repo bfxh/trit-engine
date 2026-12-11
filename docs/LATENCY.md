@@ -3419,6 +3419,31 @@ flush body after 35 ticks: x 2150..2750 (wall face 2750)
 **测试账**：没有新增用例（断言加在既有用例里），默认仍 **453**、sqlite **458**。
 
 **缺口**：`poll_one` 的 rebase 仍以第一次 poll 的循环时钟为锚，两次回放跨进程不可能逐位对齐设备时间戳——对齐的是**输入序列**，不是时间戳；`ZoneGate` 的求解账是“这一 tick”的，不是历史累计。
+#### 5.62 M1.84：世界拥有多场景——一次 tick、一份总账、每场景一行
+
+多场景在体检侧早就有了（`trit-check::scene`，靠 `origin_mm` 把不同关卡搬进同一坐标系），但那是**检查器**在拼坐标；真正跑游戏的是每帧一个 `World`，八个场景得调用方轮流 `tick`、轮流 `Gate::observe`。问题不在性能，在**相位与总账**：轮流 tick 的八个世界没有“同一帧”的概念，Gate 每个 tick 只看到一个场景，漏掉的 tick 还会记成 `skipped`。
+
+- `trit-world::WorldSet`：拥有若干 `World`（场景），`tick(dt)` 把每个场景各推进一次，`ticks()` 是**游戏 tick 数**，不是各场景之和；`SetStats` 汇总 scenes / zones / bodies / grid_rebuilds 与 `StepStats` 的九个计数。`add_scene(cell_mm)` 新建，`add(world)` 收养已有世界（保留它的 tick 历史）。
+- **场景不合并空间**：两个场景在相同坐标是两局游戏，不是互相嵌套的物体。测试钉住：两场景各一个原点 body，tick 后 `solver.pushed == 0`。
+- `Gate::observe_set` / `judge_set`：一次判完整个 set，每个 zone 仍用它**本场景**的 `zone_solve`，一个场景的 push 不能替另一个场景的重叠记账。`ZoneGate` 增加 `scene`（zone id 跨场景重复，只有 `(scene, zone)` 唯一），新增 `SceneGate` 每场景一行：worst verdict、zones、dirty_zones、pushed、pushed_mm；`Gate::worst_at()` 返回 `(scene, zone)`，`Gate::scenes()` / `scene(i)` 取行。`observe` / `judge` 仍是单世界入口（scene 0），内部走同一个 `SceneSource` trait。
+- `Checker::observe_set`：一次全量审计所有场景，**每场景一份 Report**。不合并是故意的：finding 的 `space` 就是 zone id，八个世界都从 1 编号，合并会把 A 场景的 “zone 1 body 7” 和 B 场景的同名对当成一对。相机不进 set（眼属于某一个场景），要判 `camera-inside` 就单独审那个场景。
+- `Gate` 的全局计数仍按**整体裁决**计一次（一个 set tick 算一 tick，不是八 tick）；每场景的细账在 `SceneGate` 里。
+
+**实测（八场景 demo，scene 5 十体堆）**：
+
+```text
+8 scenes, one tick: 24 bodies in 8 zones, solver pushed 24 bodies / 4623 mm
+  scene 0: resolved (1 zones, 0 dirty, pushed 2 bodies / 50 mm)
+  ...
+  scene 5: residual (1 zones, 1 dirty, pushed 10 bodies / 4273 mm)
+  ...
+overall residual: worst in scene 5 zone 1, 1 zone(s) dirty across the set
+checker: 8 reports in one pass, dirty scenes [5]
+```
+
+**测试账**：+4 世界（每场景各 tick 一次、空 set 计数、同坐标不互相推、收养保留历史）+ 3 体检（脏场景点名、跨场景不互相豁免、Checker 每场景一份报告），默认 **453 → 460**、sqlite **465**。
+
+**缺口**：`WorldSet` 还没有和 `Runtime` 接上（帧循环仍只拥有一个 `World`）；`Checker` 的轮转入口 `observe_next` 仍只覆盖单世界，多场景轮转要做 `(scene, zone)` 游标；`SceneGate` 的“每场景预算”（时间/内存）没有，只有计数；场景装卸（`remove_scene`）会打乱索引，现在没有。
 
 ## 6. 依据
 

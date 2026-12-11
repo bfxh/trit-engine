@@ -67,9 +67,12 @@ mod owned;
 mod scene;
 pub use inspector::{FrameInspection, InspectionMode, Inspector};
 pub use owned::{
-    bodies_of, bounds_of, check_world, statics_of, Checker, Gate, GateVerdict, ZoneGate,
+    bodies_of, bounds_of, check_world, statics_of, Checker, Gate, GateVerdict, SceneGate,
+    SceneSource, ZoneGate,
 };
 pub use scene::{Scene, World, WorldFinding, WorldKind, WorldReport};
+/// Several worlds ticked as one game tick.
+pub use trit_world::WorldSet;
 /// The solver counters a zone's verdict was judged against.
 pub use trit_world::ZoneSolve;
 
