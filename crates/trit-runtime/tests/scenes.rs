@@ -5,7 +5,7 @@
 //! scene and draws nothing. Scenes must not steal each other's tick count.
 
 use trit_kernel::prelude::*;
-use trit_runtime::{Runtime, RuntimeError};
+use trit_runtime::{Runtime, RuntimeError, SceneId};
 use trit_spatial::Aabb;
 use trit_view_adapter::{
     FrameOutput, HashBackend, InputEvent, PointerSample, SceneFrame, ViewBackend, ViewError,
@@ -80,6 +80,8 @@ fn every_scene_ticks_once_per_step_and_only_the_active_one_is_drawn() {
     }
     let mut rt = runtime().with_scenes(set);
     assert_eq!(rt.scene_count(), 8);
+    let ids: Vec<SceneId> = rt.scene_ids().to_vec();
+    assert_eq!(rt.active_scene(), Some(ids[0]));
     let mut backend = Counting::default();
 
     for _ in 0..30 {
@@ -90,11 +92,11 @@ fn every_scene_ticks_once_per_step_and_only_the_active_one_is_drawn() {
         assert_eq!(outcome.steps, 1);
     }
 
-    for scene in 0..8 {
+    for id in &ids {
         assert_eq!(
-            rt.scene(scene).expect("scene").ticks(),
+            rt.scene(*id).expect("scene").ticks(),
             30,
-            "scene {scene} missed a tick"
+            "a scene missed a tick"
         );
     }
     assert_eq!(rt.scenes().ticks(), 30, "a set tick is one game tick");
@@ -104,7 +106,8 @@ fn every_scene_ticks_once_per_step_and_only_the_active_one_is_drawn() {
         "scene 0 has one body and is the active one"
     );
 
-    assert!(rt.set_active_scene(7));
+    assert!(rt.set_active_scene(ids[7]));
+    assert_eq!(rt.active_scene(), Some(ids[7]));
     rt.frame_owned_dt(&mut backend, CLEAR, 1, FRAME_NS, |_, _| {})
         .expect("frame")
         .expect("drawn");
@@ -125,14 +128,15 @@ fn a_logic_only_frame_ticks_every_scene_and_submits_nothing() {
             .spawn(1, cube([0, 0, 0], 100), [100, 0, 0], 1);
     }
     let mut rt = runtime().with_scenes(set);
+    let ids: Vec<SceneId> = rt.scene_ids().to_vec();
     let mut backend = Counting::default();
 
     for _ in 0..120 {
         rt.advance_owned_dt(&mut backend, FRAME_NS).expect("logic");
     }
 
-    for scene in 0..8 {
-        assert_eq!(rt.scene(scene).expect("scene").ticks(), 120);
+    for id in &ids {
+        assert_eq!(rt.scene(*id).expect("scene").ticks(), 120);
     }
     assert_eq!(rt.rendered_frames(), 0);
     assert_eq!(rt.skipped_frames(), 120);
@@ -152,21 +156,102 @@ fn scenes_can_be_attached_one_at_a_time_and_active_follows() {
         Err(RuntimeError::NoWorld)
     ));
 
-    assert_eq!(rt.attach_scene(scene(2)), 0);
-    assert_eq!(rt.attach_scene(scene(3)), 1);
+    let first = rt.attach_scene(scene(2));
+    let second = rt.attach_scene(scene(3));
     assert_eq!(rt.scene_count(), 2);
-    assert_eq!(rt.active_scene(), 0, "attaching does not steal the camera");
+    assert_eq!(rt.scene_ids(), &[first, second]);
+    assert_eq!(
+        rt.active_scene(),
+        Some(first),
+        "attaching does not steal the camera"
+    );
     assert_eq!(rt.world().expect("active").body_count(), 2);
 
-    assert!(rt.set_active_scene(1));
+    assert!(rt.set_active_scene(second));
     assert_eq!(rt.world().expect("active").body_count(), 3);
-    assert!(!rt.set_active_scene(9));
-    assert_eq!(rt.active_scene(), 1, "a rejected switch changes nothing");
+
+    // A removed scene's handle is stale, not reused.
+    let third = rt.attach_scene(scene(4));
+    assert!(rt.remove_scene(third).is_some());
+    assert!(!rt.set_active_scene(third));
+    assert_eq!(
+        rt.active_scene(),
+        Some(second),
+        "a rejected switch changes nothing"
+    );
 
     rt.frame_owned_dt(&mut backend, CLEAR, 1, FRAME_NS, |_, _| {})
         .expect("frame")
         .expect("drawn");
-    assert_eq!(rt.scene(0).expect("scene 0").ticks(), 1);
-    assert_eq!(rt.scene(1).expect("scene 1").ticks(), 1);
+    assert_eq!(rt.scene(first).expect("scene 0").ticks(), 1);
+    assert_eq!(rt.scene(second).expect("scene 1").ticks(), 1);
     assert_eq!(*backend.instances.last().expect("frame"), 3);
+}
+
+#[test]
+fn removing_a_scene_keeps_the_other_handles_valid() {
+    let mut rt = runtime();
+    let a = rt.attach_scene(scene(1));
+    let b = rt.attach_scene(scene(2));
+    let c = rt.attach_scene(scene(3));
+    assert_eq!(rt.scene_ids(), &[a, b, c]);
+    assert!(rt.set_active_scene(b));
+
+    assert_eq!(rt.remove_scene(b).expect("scene b").body_count(), 2);
+    assert_eq!(rt.scene_count(), 2);
+    assert_eq!(rt.scene_ids(), &[a, c], "indices shift, handles do not");
+    assert!(rt.scene(b).is_none(), "a stale handle stops resolving");
+    assert_eq!(
+        rt.active_scene(),
+        Some(c),
+        "the scene that slid into the slot takes over"
+    );
+    assert_eq!(rt.scene(a).expect("a").body_count(), 1);
+    assert_eq!(rt.scene(c).expect("c").body_count(), 3);
+    assert!(rt.remove_scene(a).is_some());
+    assert!(rt.remove_scene(c).is_some());
+    assert_eq!(rt.scene_count(), 0);
+    assert!(rt.active_scene().is_none());
+
+    let mut backend = Counting::default();
+    assert!(matches!(
+        rt.frame_owned_dt(&mut backend, CLEAR, 1, FRAME_NS, |_, _| {}),
+        Err(RuntimeError::NoWorld)
+    ));
+}
+
+#[test]
+fn each_scene_remembers_its_camera_position() {
+    let mut rt = runtime();
+    let a = rt.attach_scene(scene(1));
+    let b = rt.attach_scene(scene(2));
+    let mut backend = Counting::default();
+
+    rt.frame_owned_dt(&mut backend, CLEAR, 1, FRAME_NS, |camera, _| {
+        camera.local_mm.x += 5_000;
+    })
+    .expect("frame")
+    .expect("drawn");
+    let scene_a_camera = rt.camera();
+    assert_ne!(scene_a_camera.local_mm.x, 0);
+
+    assert!(rt.set_active_scene(b));
+    assert_eq!(
+        rt.camera().local_mm.x,
+        0,
+        "a new scene starts at its own camera, not scene a's"
+    );
+
+    rt.frame_owned_dt(&mut backend, CLEAR, 1, FRAME_NS, |camera, _| {
+        camera.local_mm.x += 1_000;
+    })
+    .expect("frame")
+    .expect("drawn");
+
+    assert!(rt.set_active_scene(a));
+    assert_eq!(
+        rt.camera(),
+        scene_a_camera,
+        "switching back restores scene a's camera"
+    );
 }

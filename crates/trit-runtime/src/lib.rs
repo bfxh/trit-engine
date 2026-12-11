@@ -202,6 +202,31 @@ impl From<trit_latency::TraceError> for RuntimeError {
     }
 }
 
+/// A stable name for a scene the loop owns.
+///
+/// Indices shift when a scene is removed; handles do not. A handle is never
+/// reused, so a stale handle simply stops resolving instead of pointing at
+/// whatever slid into its slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SceneId(u32);
+
+impl SceneId {
+    /// The raw number, for logs and tests.
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+
+/// What the render path remembers per scene: where its camera was.
+///
+/// Orientation is input state (one player, one look direction); position is
+/// scene state because scenes may live in different frames or origins.
+#[derive(Clone, Copy, Debug)]
+struct SceneView {
+    camera: WorldPos,
+    prev_camera: WorldPos,
+}
+
 /// The frame loop: one tick in, one submitted frame out, one trace kept.
 #[derive(Debug)]
 pub struct Runtime {
@@ -240,7 +265,13 @@ pub struct Runtime {
     /// The scenes the loop owns. Every scene is ticked once per fixed step; the
     /// frame's instances are built from the active one.
     scenes: WorldSet,
-    /// Scene the render path draws. Logic always ticks every scene.
+    /// Stable handles, parallel to the scenes' load order.
+    scene_ids: Vec<SceneId>,
+    /// Next handle to hand out. Never reused.
+    next_scene_id: u32,
+    /// Camera position per scene, parallel to `scene_ids`.
+    views: Vec<SceneView>,
+    /// Index into `scenes` that the render path draws. Logic ticks every scene.
     active_scene: usize,
     /// Input pushed by the caller for the next frame (see [`Runtime::frame_with_input`]).
     supplied: Option<InputFrame>,
@@ -286,6 +317,9 @@ impl Runtime {
             skipped_frames: 0,
             state: StateMachine::new(),
             scenes: WorldSet::new(),
+            scene_ids: Vec::new(),
+            next_scene_id: 1,
+            views: Vec::new(),
             active_scene: 0,
             supplied: None,
             supplied_pointer: None,
@@ -665,22 +699,86 @@ impl Runtime {
     /// Give the loop several scenes, ticked together.
     ///
     /// Every scene is ticked once per fixed step, in load order, before the frame
-    /// is built; only [`Runtime::active_scene`] is drawn. That is the "logic runs,
-    /// rendering can be switched off" split at scene level: `advance_owned_dt`
-    /// ticks all of them and submits nothing.
+    /// is built; only the active scene is drawn. That is the "logic runs, rendering
+    /// can be switched off" split at scene level: `advance_owned_dt` ticks all of
+    /// them and submits nothing.
     pub fn with_scenes(mut self, scenes: WorldSet) -> Self {
         self.scenes = scenes;
         self.active_scene = 0;
+        self.scene_ids = (0..self.scenes.len())
+            .map(|_| self.fresh_scene_id())
+            .collect();
+        self.views = (0..self.scenes.len())
+            .map(|_| SceneView {
+                camera: self.camera,
+                prev_camera: self.prev_camera,
+            })
+            .collect();
         self
     }
 
-    /// Adopt one more scene, returning its index. It is not made active.
-    pub fn attach_scene(&mut self, world: World) -> usize {
+    fn fresh_scene_id(&mut self) -> SceneId {
+        let id = SceneId(self.next_scene_id);
+        self.next_scene_id = self
+            .next_scene_id
+            .checked_add(1)
+            .expect("scene id overflow");
+        id
+    }
+
+    fn scene_index(&self, id: SceneId) -> Option<usize> {
+        self.scene_ids.iter().position(|candidate| *candidate == id)
+    }
+
+    fn save_view(&mut self) {
+        if let Some(view) = self.views.get_mut(self.active_scene) {
+            view.camera = self.camera;
+            view.prev_camera = self.prev_camera;
+        }
+    }
+
+    fn load_view(&mut self, index: usize) {
+        if let Some(view) = self.views.get(index).copied() {
+            self.camera = view.camera;
+            self.prev_camera = view.prev_camera;
+        }
+    }
+
+    /// Adopt one more scene, returning its stable handle. It is not made active.
+    pub fn attach_scene(&mut self, world: World) -> SceneId {
         let index = self.scenes.add(world);
-        if self.scenes.len() == 1 {
+        let id = self.fresh_scene_id();
+        self.scene_ids.push(id);
+        self.views.push(SceneView {
+            camera: self.camera,
+            prev_camera: self.prev_camera,
+        });
+        if index == 0 {
             self.active_scene = 0;
         }
-        index
+        id
+    }
+
+    /// Take a scene out by handle, returning its world.
+    ///
+    /// Handles of the remaining scenes stay valid — only indices shift. If the
+    /// removed scene was the active one, the next scene at that slot (or the new
+    /// last one) becomes active and its camera position is restored; removing the
+    /// last scene leaves the loop with no world ([`RuntimeError::NoWorld`]).
+    pub fn remove_scene(&mut self, id: SceneId) -> Option<World> {
+        let index = self.scene_index(id)?;
+        let world = self.scenes.remove(index)?;
+        self.scene_ids.remove(index);
+        self.views.remove(index);
+        if self.scenes.is_empty() {
+            self.active_scene = 0;
+        } else if index < self.active_scene {
+            self.active_scene -= 1;
+        } else if index == self.active_scene {
+            self.active_scene = index.min(self.scenes.len() - 1);
+            self.load_view(self.active_scene);
+        }
+        Some(world)
     }
 
     /// The scene set the loop owns.
@@ -688,21 +786,32 @@ impl Runtime {
         &self.scenes
     }
 
-    /// The scene set, mutably. Changing the set must not leave
-    /// [`Runtime::active_scene`] pointing past the end; it is clamped on the next
-    /// render.
+    /// The scene set, mutably. Changing the set directly bypasses handle
+    /// bookkeeping; prefer [`Runtime::attach_scene`] / [`Runtime::remove_scene`].
     pub fn scenes_mut(&mut self) -> &mut WorldSet {
         &mut self.scenes
     }
 
-    /// One scene by index.
-    pub fn scene(&self, index: usize) -> Option<&World> {
-        self.scenes.get(index)
+    /// Stable handles, in load order.
+    pub fn scene_ids(&self) -> &[SceneId] {
+        &self.scene_ids
     }
 
-    /// One scene by index, mutably (spawning, statics, velocities).
-    pub fn scene_mut(&mut self, index: usize) -> Option<&mut World> {
+    /// One scene by handle.
+    pub fn scene(&self, id: SceneId) -> Option<&World> {
+        self.scene_index(id)
+            .and_then(|index| self.scenes.get(index))
+    }
+
+    /// One scene by handle, mutably (spawning, statics, velocities).
+    pub fn scene_mut(&mut self, id: SceneId) -> Option<&mut World> {
+        let index = self.scene_index(id)?;
         self.scenes.get_mut(index)
+    }
+
+    /// One scene by load-order index, for iteration.
+    pub fn scene_at(&self, index: usize) -> Option<&World> {
+        self.scenes.get(index)
     }
 
     /// Scenes the loop owns.
@@ -710,20 +819,27 @@ impl Runtime {
         self.scenes.len()
     }
 
-    /// Scene the render path draws.
-    pub fn active_scene(&self) -> usize {
-        self.active_scene
+    /// Handle of the scene the render path draws.
+    pub fn active_scene(&self) -> Option<SceneId> {
+        self.scene_ids.get(self.active_scene).copied()
     }
 
-    /// Choose the scene the render path draws. `false` means the index is out of
-    /// range; the previous choice stays.
-    pub fn set_active_scene(&mut self, index: usize) -> bool {
-        if index < self.scenes.len() {
-            self.active_scene = index;
-            true
-        } else {
-            false
+    /// Choose the scene the render path draws by handle.
+    ///
+    /// Each scene remembers its camera position, so switching saves the current
+    /// one and restores the target's. `false` means the handle is unknown (never
+    /// attached, or its scene was removed); the previous choice stays.
+    pub fn set_active_scene(&mut self, id: SceneId) -> bool {
+        let Some(index) = self.scene_index(id) else {
+            return false;
+        };
+        if index == self.active_scene {
+            return true;
         }
+        self.save_view();
+        self.active_scene = index;
+        self.load_view(index);
+        true
     }
 
     /// The active scene, if there is one.

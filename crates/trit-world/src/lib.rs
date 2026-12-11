@@ -1397,6 +1397,19 @@ impl WorldSet {
         self.worlds.len() - 1
     }
 
+    /// Take a scene out, shifting the indices after it down by one.
+    ///
+    /// Removal is index-shifting, like a `Vec`: a caller that keeps indices must
+    /// renumber, which is why `Runtime` wraps this layer in stable scene handles.
+    /// The set's tick count does not change — it is the loop's tick count, not a
+    /// sum over scenes, and a scene added later starts at its own zero.
+    pub fn remove(&mut self, index: usize) -> Option<World> {
+        if index >= self.worlds.len() {
+            return None;
+        }
+        Some(self.worlds.remove(index))
+    }
+
     /// Scenes loaded.
     pub fn len(&self) -> usize {
         self.worlds.len()

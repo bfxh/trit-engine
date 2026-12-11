@@ -83,3 +83,30 @@ fn adopting_a_world_keeps_its_history() {
     assert_eq!(set.get(0).expect("scene").ticks(), 2);
     assert_eq!(stats.bodies, 1);
 }
+
+#[test]
+fn removing_a_scene_shifts_the_rest_without_rewinding_the_clock() {
+    let mut set = WorldSet::new();
+    for bodies in 1..=3 {
+        let index = set.add_scene(2_000);
+        let world = set.get_mut(index).expect("scene");
+        for i in 0..bodies {
+            world.spawn(1, cube([i * 400, 100, 0], 100), [0, 0, 0], 1);
+        }
+    }
+    set.tick(16_666_667);
+    let removed = set.remove(1).expect("scene 1");
+    assert_eq!(removed.body_count(), 2);
+    assert_eq!(removed.ticks(), 1);
+    assert_eq!(set.len(), 2);
+    assert_eq!(set.get(0).expect("first").body_count(), 1);
+    assert_eq!(set.get(1).expect("second").body_count(), 3);
+    assert!(set.remove(9).is_none());
+    assert_eq!(set.ticks(), 1, "removal does not rewind the loop clock");
+
+    set.tick(16_666_667);
+    assert_eq!(set.ticks(), 2);
+    assert_eq!(set.get(0).expect("first").ticks(), 2);
+    assert_eq!(set.get(1).expect("second").ticks(), 2);
+    assert_eq!(removed.ticks(), 1, "a removed world keeps its own history");
+}

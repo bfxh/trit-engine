@@ -3460,6 +3460,20 @@ M1.84 让世界能拥有多场景，但 `Runtime` 仍只有一个 `World`：八�
 **缺口**：没有 `remove_scene`（删场景会打乱索引，active 与外部持有的 index 都会失效）；`Gate`/`Checker` 已能一次判完 set，但 `Runtime` 仍不依赖 `trit-check`，帧后那次调用还是调用方的；一个场景一套相机，`Runtime` 只有一个 `camera`，渲染非 active 场景时相机语义未定义。
 
 
+#### 5.64 M1.86：场景装卸与每场景相机
+
+M1.85 让循环拥有八个场景，但只给了一个 `active_scene: usize`——删一个场景，后面所有索引移位，`active` 与调用方手里的索引会同时指向错的场景，而且没有任何 API 能删。
+
+- `WorldSet::remove(index) -> Option<World>`：移除并返回世界，后面的场景前移。集合的 `ticks` 不回退；被删的世界保留自己的 tick 历史（它不是被销毁，只是不再被这个循环推进）。
+- `Runtime` 改成句柄：`SceneId(u32)` 单调递增、永不复用，`attach_scene(world) -> SceneId`，`remove_scene(id) -> Option<World>`，`scene(id)`、`scene_at(index)`、`scene_ids()`、`active_scene() -> Option<SceneId>`、`set_active_scene(id) -> bool`。索引仍可用于遍历（`scene_at`），但不再是身份——一个过期句柄只会“查不到”，不会悄悄指到滑进槽位的另一个场景。
+- **每场景相机**：`SceneView { camera, prev_camera }` 在切走时保存、切回时恢复。位置是场景状态（不同场景可能在不同原点），朝向仍是输入状态（一个玩家一个视线方向），所以朝向不按场景拆。新建场景从当前相机开始；删掉 active 场景时同槽位的下一个接管（否则新的最后一个），并恢复它自己的相机。
+- 删除是幂等失败：过期句柄 `remove_scene` 返回 `None`，`set_active_scene` 返回 `false` 且不改选择。删空后帧循环仍报 `NoWorld`。
+
+**测试账**：+1 世界（删除移位、时钟不回退、被删世界保留历史）+ 2 runtime（删场景后其余句柄仍有效、切场景恢复各自相机），默认 **463 → 466**、sqlite **468 → 471**。
+
+**缺口**：只按场景保存相机位置，朝向仍全局；没有场景存档 / 从磁盘装卸；`Checker::observe_next` 的轮转仍是单世界；`Runtime` 仍不依赖 `trit-check`。
+
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。
