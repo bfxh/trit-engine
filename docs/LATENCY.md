@@ -1863,6 +1863,106 @@ GPU 后端——每个实例一次 draw call——这笔账会完全不同。这
 - 新增测试：射线打近面/背向/偏移/起点在盒内、0.45 时刻穿薄墙、旁边经过不命中、500 个随机盒子上
   `Grid::raycast` 与暴力全测同解（40 条随机射线）、`pass-through` 检出与"空跑不误报"。
 
+## 5.31 M1.53 落地情况（多场景：同时开着的关卡，和只有它们才有的缺陷）
+
+§5.28–§5.30 的 `check()` 都收一个 `&[Body]`，隐含"全世界在一个坐标系"。流式关卡一开这个前提
+就碎了：`body.space` 不再统一，`check()` 只会把这些 body 记进 `cross_space_pairs` 然后跳过——
+那不是"检查通过"，是"根本没有两个场景的概念"。这一节补容器和三类只有多场景才存在的判定。
+
+### `Scene` 与 `World`
+
+- `Scene { space, origin_mm, bodies, camera, enabled, dirty, cached, bounds }`：`origin_mm` 把
+  场景局部坐标搬到世界（`world_box = body 的盒 + origin`）。`enabled=false` 是"在内存里但没开"，
+  不参与任何判定；`dirty` 是"自上次 `check()` 之后改过"；`cached` 是上一次的 `Report`。
+- `World { scenes, config, grid, last_space }`：一个 `CheckConfig` 管所有场景。`add` 按 `space`
+  覆盖——同一个关卡重复加载不会叠成两份；`remove` 卸载并**保留** id→space 的记忆。
+- `World::check()` 四段：① 建 id→space 表，检测跨场景跳转；② 重复 id；③ 逐场景 `check()`，
+  只算 `dirty` 的，其余直接克隆缓存；④ 跨场景宽相位（场景包围盒 → body）。
+
+### 三类新判定
+
+| 判定 | 级别 | 判据 | 单场景为什么报不出来 |
+| --- | --- | --- | --- |
+| `ghost-overlap` | error | 两个场景的世界包围盒相交，且两边各有一个 body 的 AABB 在**世界坐标**里互相嵌入（`Aabb::penetration > overlap_eps_mm`），`amount_mm` 是最省分离轴深度 | 两边 `space` 不同，`check()` 把它们从宽相位里剔掉了 |
+| `duplicate-id` | error | 同一个 `id` 出现在两个 `enabled` 场景；三处冲突报两次（`windows(2)`），不藏在第一对后面 | 单场景里 id 唯一是前提，没人验 |
+| `scene-hop` | info | 上一帧 id 在 A、这一帧在 B（`last_space` 里有记忆） | 没有"另一个场景"可跳 |
+
+`scene-hop` 是**信息**不是缺陷：过场、传送门、关卡切换都会让 id 换场景。它存在是为了让第 ③ 段
+知道要**丢掉这个 body 的 `prev_center_mm`**——不清的话，A 的旧位置会跟 B 的新位置相减，60 m 的
+位移立刻变成 `teleport` + `tunneling` 两条假警报。有一条测试专门证明"不清会报 1 次 teleport"。
+
+### 两级宽相位：先比场景，再比盒子
+
+8 个 50 m 的场景放在 60 m 格点上，两两包围盒都不相交（28 对）。第一级 28 次盒测试就把 4 000 个
+body 的跨场景比较全部否掉：
+
+| 口径 | 耗时 |
+| --- | --- |
+| 场景包围盒两两比较（8 场景） | **0.038 ms** |
+| 两级之前（每个 body 直接跟别的场景比） | ≈2.0 ms |
+
+第二级只在包围盒真的相交时跑：`bodies_a × bodies_b ≤ 4 096` 走朴素双循环，更大的走复用 grid
+（`mem::replace` 把 `World.grid` 取出来，用完放回），用 `index_a < a_count ≤ index_b` 认跨场景
+对。`Grid::clear` 保留空桶（上限 `2 × len`、至少 256，超了整表丢弃），所以这张跨场景 grid 每帧
+不重新分配哈希表；`occupied_cells` 只数非空桶，与 §5.29 的口径一致。
+
+### 一帧只重查动的那个场景
+
+`scene_demo`：8 场景 × 500 body = 4 000 body，60 帧，只有一个场景在 3 000 mm 内来回走。
+
+| 口径 | p50 |
+| --- | --- |
+| 每帧世界检查（1 个场景 dirty） | **1.16–1.32 ms**（三次跑） |
+| 全部 8 个场景 dirty | 8.1–10.7 ms |
+| 同样 4 000 body 塞进一个场景 | 7.5–8.4 ms，且跨场景判定**根本不存在** |
+
+结论不绕：**流式只在"大部分场景是静态的"时候赚**。1.2 ms 里几乎全是那个 500 body 场景自己的
+一次检查（与 §5.29 的 1k 盒子 2.5 ms 同阶），多场景本身的账只有 0.04 ms；全量重载时逐场景检查
+反而比合并成一坨慢（8 份网格 + 8 份固定开销），这也符合预期。最差帧 10.5–11.2 ms 是首帧 8 个
+场景全 dirty。
+
+### 卸载再回来，不能变成传送
+
+`remove` 不删 `last_space` 里的记忆（只在超过 `4 × 存活 body` 时整表收缩）。所以"关卡 3 走了
+再回来"是同一个 space、同一个 id：不报 hop，也不报 teleport；回来时 id 落到别的 space 才报 hop
+并丢掉旧位置。demo 里跑通：`unload scene 3 -> 7 scenes, reload -> 8 scenes, 0 hops, clean: true`。
+
+### 注入验证
+
+`scene_demo` 在干净世界上分别注入三种缺陷，每次只 `check()` 一次：
+
+```
+ghost-overlap    120 mm  scene 1 id 100001 vs scene 2 id 200001  [error]
+duplicate-id   id 100001 in scene 1 and scene 2  [error]
+scene-hop      id 100001 left scene 1, old position dropped; scene 2 teleports 0  [info]
+```
+
+### Windows 复跑
+
+同一份 `scene_demo`：稳态 **1.02 ms**（Linux 1.16–1.32 ms）、全 8 dirty **8.39 ms**
+（8.1–10.7 ms）、合并成单场景 **6.77 ms**（7.5–8.4 ms）。方向一致：稳态约 1 ms，合并场景
+恒定 7 ms 上下且做不了跨场景判定，稳态比约 6.6×（Linux 6.4–7.0×）。
+
+### 边界
+
+- **没有流式调度**：谁决定加载哪个关卡、优先级、预算，这一节不管；给的是"多开了几个场景之后，
+  检查怎么算"。
+- **只做轴对齐包围盒**：场景包围盒是 body 的并集，不含相机；旋转、LOD、高度场都不算。
+- 跨场景只查"实体互穿"和"id 冲突"，**不查** pass-through（A 场景的墙 + B 场景的高速物体）：
+  sweep 要两边各自的位移历史，现在仍在场景内部做。
+- `ghost-overlap` 的前提是包围盒相交。一个 1 mm 的薄片穿到 3 km 外的场景里，包围盒不相交就查
+  不到——这是有意的取舍：包围盒都不相交的场景对不可能是"叠在一起的两个关卡"。
+- 逐场景检查仍是单线程；dirty 场景多的时候是串行的 8 份。
+
+### 验证
+
+- `cargo test --workspace` **256**（`trit-check` 19、`trit-spatial` 13、`trit-swrast` 16），
+  `--features trit-store/sqlite` **261**；`fmt`、`clippy --all-targets` 干净。
+- 复跑：`cargo run --release -p trit-check --example scene_demo`
+  （`TRIT_SCENE_COUNT` / `TRIT_SCENE_BODIES` / `TRIT_SCENE_FRAMES` 可改规模）。
+- 新增测试：静态场景不重查、一个 dirty 只重查一个、跨场景 100 mm 嵌入、拉远 100 mm 变干净、
+  同 space 重复加载是覆盖不是叠加、卸载后重进是 hop 不是 teleport、hop 后不误报 teleport。
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。

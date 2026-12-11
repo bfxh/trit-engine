@@ -52,6 +52,9 @@ use std::fmt;
 
 use trit_spatial::{sweep_toi, Aabb, Grid};
 
+mod scene;
+pub use scene::{Scene, World, WorldFinding, WorldKind, WorldReport};
+
 /// A point or offset in millimetres, integer like the rest of the engine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Point {

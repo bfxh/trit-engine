@@ -115,6 +115,22 @@ impl Aabb {
     pub fn half(&self, axis: usize) -> i64 {
         (self.max[axis] - self.min[axis]) / 2
     }
+
+    /// How deep the two boxes overlap on their **cheapest** separation axis:
+    /// `> 0` is the shortest distance they would have to move apart, `<= 0` means
+    /// they do not share volume.
+    ///
+    /// Same number the scene checker reports as penetration depth, exposed here
+    /// because a cross-scene sweep needs it too and duplicating the axis logic in
+    /// two crates is how the two answers start to disagree.
+    pub fn penetration(&self, other: &Aabb) -> i64 {
+        let mut depth = i64::MAX;
+        for axis in 0..3 {
+            let overlap = self.max[axis].min(other.max[axis]) - self.min[axis].max(other.min[axis]);
+            depth = depth.min(overlap);
+        }
+        depth
+    }
 }
 
 /// A uniform grid over integer millimetres: the coarse phase of "what is near what".
@@ -162,6 +178,28 @@ impl Grid {
         id
     }
 
+    /// Empty the grid but keep its allocations.
+    ///
+    /// A streamed world rebuilds its broad phase every frame; reusing the hash map
+    /// and the id list keeps that from turning into an allocator benchmark. Ids
+    /// restart at 0, exactly as on a fresh grid.
+    pub fn clear(&mut self) {
+        // Keep the buckets: a streamed world refills the same cells every frame,
+        // and dropping 4 000 small vectors per frame costs more than the hashing
+        // does. If the grid wandered far more cells than it holds boxes, drop the
+        // table instead of hoarding empty buckets forever.
+        let keep = self.items.len().saturating_mul(2).max(256);
+        if self.cells.len() > keep {
+            self.cells.clear();
+        } else {
+            for bucket in self.cells.values_mut() {
+                bucket.clear();
+            }
+        }
+        self.items.clear();
+        self.bounds = None;
+    }
+
     /// Number of boxes inserted.
     pub fn len(&self) -> usize {
         self.items.len()
@@ -179,7 +217,10 @@ impl Grid {
 
     /// How many cells hold at least one box.
     pub fn occupied_cells(&self) -> usize {
-        self.cells.len()
+        self.cells
+            .values()
+            .filter(|bucket| !bucket.is_empty())
+            .count()
     }
 
     /// Candidate pairs: boxes that share a cell, `(a, b)` with `a < b`, sorted.
@@ -765,6 +806,28 @@ mod tests {
 
         let beside = sweep_toi(&Aabb::cube([5_000, 0, -100], 10), [0, 0, 200], &wall);
         assert_eq!(beside, None);
+    }
+
+    #[test]
+    fn penetration_is_the_cheapest_axis_and_clear_resets_ids() {
+        let a = Aabb::cube([0, 0, 0], 500);
+        assert_eq!(a.penetration(&Aabb::cube([120, 0, 0], 500)), 880);
+        assert_eq!(a.penetration(&Aabb::cube([1_000, 0, 0], 500)), 0);
+        assert!(a.penetration(&Aabb::cube([2_000, 0, 0], 500)) < 0);
+
+        let mut grid = Grid::new(2_000);
+        grid.insert(Aabb::cube([0, 0, 0], 500));
+        grid.insert(Aabb::cube([600, 0, 0], 500));
+        let before = grid.overlapping_pairs();
+        grid.clear();
+        assert!(grid.is_empty());
+        assert_eq!(grid.occupied_cells(), 0);
+        assert_eq!(grid.bounds(), None);
+        // Same scene rebuilt after a clear must give the same ids and pairs.
+        let id = grid.insert(Aabb::cube([0, 0, 0], 500));
+        assert_eq!(id, 0);
+        grid.insert(Aabb::cube([600, 0, 0], 500));
+        assert_eq!(grid.overlapping_pairs(), before);
     }
 
     #[test]
