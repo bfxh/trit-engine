@@ -78,6 +78,17 @@ fn main() {
         "{frames} frames at 120 Hz (period {:.3} ms), wait only, no work between deadlines",
         PERIOD_NS as f64 / 1e6
     );
+    // Print the compiled-in default, not the constant: the point of a per-platform
+    // window is that this line differs between the Linux and Windows runs of the
+    // very same source.
+    match Pacing::DEFAULT {
+        Pacing::Hybrid { spin_ns } => println!(
+            "platform default: hybrid spin {} µs ({})",
+            spin_ns / 1_000,
+            std::env::consts::OS
+        ),
+        other => println!("platform default: {:?} ({})", other, std::env::consts::OS),
+    }
     println!(
         "{:<22} {:>9} {:>9} {:>9} {:>9} {:>11} {:>9}",
         "policy", "late p50", "late p90", "late p99", "late max", "spin total", "wall"

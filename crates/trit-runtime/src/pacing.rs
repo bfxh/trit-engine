@@ -38,12 +38,27 @@ pub enum Pacing {
 }
 
 impl Pacing {
-    /// The default for a 60–144 Hz loop: sleep, then spin the last 300 µs.
+    /// The spin window to start with on the platform this was measured on.
     ///
-    /// 300 µs is comfortably above a scheduler wake-up on an idle machine and
-    /// small enough that the burn (0.3 ms of a 8.3 ms frame, 3.6 %) is invisible
-    /// next to the rasterizer.
-    pub const DEFAULT: Pacing = Pacing::Hybrid { spin_ns: 300_000 };
+    /// The window only has to cover *one* wake-up, and how long that is depends on
+    /// the OS sleep implementation, so the number is per platform and measured
+    /// (LATENCY.md §5.21 for Linux, §5.24 for Windows), not guessed:
+    ///
+    /// - Linux, 2 vCPU: `sleep` returns within 65–90 µs, so 300 µs covers it and
+    ///   costs 2.7 % CPU; a 100 µs window is narrower than the wake itself.
+    /// - Windows 11, same box class: `sleep` returns within 290–500 µs, so a
+    ///   300 µs window is still inside the wake — the residual tail is exactly
+    ///   the window (p90 198 µs) — while 1 ms reaches 0.3 µs at 8.4 % CPU.
+    ///
+    /// If a port lands somewhere else, `pacing_demo` is the thing to run: the
+    /// right window is the first one whose p90 stops tracking the window size.
+    pub const DEFAULT: Pacing = Pacing::Hybrid {
+        spin_ns: if cfg!(target_os = "windows") {
+            1_000_000
+        } else {
+            300_000
+        },
+    };
 
     /// A short name for reports.
     pub fn name(&self) -> &'static str {
