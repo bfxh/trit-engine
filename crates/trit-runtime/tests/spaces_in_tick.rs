@@ -129,7 +129,7 @@ fn run(spaces: usize, movers: usize, ticks: u64) -> Run {
                 .iter()
                 .enumerate()
                 .map(|(i, wall)| {
-                    let c = wall.center();
+                    let c = wall.aabb().center();
                     Body::new(
                         space.space() * 1_000_000 + 900_000 + i as u64,
                         0,

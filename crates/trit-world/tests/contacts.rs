@@ -14,7 +14,7 @@ fn cube(center: [i64; 3], half: i64) -> Aabb {
 #[test]
 fn a_body_stopped_by_a_wall_reports_a_static_contact() {
     let mut world = World::new(1_000).with_contacts(true);
-    world.add_static(0, cube([500, 0, 0], 100));
+    let wall = world.add_static(0, cube([500, 0, 0], 100));
     let body = world.spawn(0, cube([0, 0, 0], 50), [1_000, 0, 0], 1);
     world.tick(1_000_000_000);
 
@@ -23,7 +23,7 @@ fn a_body_stopped_by_a_wall_reports_a_static_contact() {
     let contact = contacts[0];
     assert_eq!(contact.space, 0);
     assert_eq!(contact.body, body);
-    assert_eq!(contact.other, ContactOther::Static(0));
+    assert_eq!(contact.other, ContactOther::Static(wall));
     assert_eq!(contact.axis, 0);
     assert!(
         (-trit_sim::SKIN_MM..=0).contains(&contact.depth_mm),

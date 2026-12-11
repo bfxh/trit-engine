@@ -28,5 +28,5 @@
 mod sim;
 mod slide;
 
-pub use sim::{Contact, ContactOther, Mover, Sim, SpaceSim, SpaceStats, StepStats};
+pub use sim::{Contact, ContactOther, Mover, Sim, SpaceSim, SpaceStats, StaticBox, StepStats};
 pub use slide::{move_and_slide, MoveResult, Slider, SKIN_MM};

@@ -18,7 +18,7 @@ fn box3(min: [i64; 3], max: [i64; 3]) -> Aabb {
 #[test]
 fn overlap_separates_bodies_from_statics() {
     let mut world = World::new(1_000);
-    world.add_static(0, box3([500, -500, -500], [600, 500, 500]));
+    let wall = world.add_static(0, box3([500, -500, -500], [600, 500, 500]));
     let body = world.spawn(0, cube([0, 0, 0], 50), [0, 0, 0], 1);
 
     let around_body = world.overlaps(0, cube([0, 0, 0], 60));
@@ -27,11 +27,11 @@ fn overlap_separates_bodies_from_statics() {
 
     let around_wall = world.overlaps(0, box3([450, -10, -10], [700, 10, 10]));
     assert!(around_wall.bodies.is_empty(), "body ends at x = 50");
-    assert_eq!(around_wall.statics, vec![0]);
+    assert_eq!(around_wall.statics, vec![wall]);
 
     let both = world.overlaps(0, box3([-100, -100, -100], [700, 100, 100]));
     assert_eq!(both.bodies, vec![body]);
-    assert_eq!(both.statics, vec![0]);
+    assert_eq!(both.statics, vec![wall]);
     assert!(!both.is_empty());
 }
 
@@ -54,7 +54,7 @@ fn overlap_does_not_cross_zones() {
 fn raycast_returns_the_nearest_body_and_static() {
     let mut world = World::new(1_000);
     let body = world.spawn(0, cube([0, 0, 0], 50), [0, 0, 0], 1);
-    world.add_static(0, box3([200, -500, -500], [300, 500, 500]));
+    let wall = world.add_static(0, box3([200, -500, -500], [300, 500, 500]));
 
     let forward = Ray::new([-1_000, 0, 0], [1.0, 0.0, 0.0]);
     let hit = world.raycast(0, &forward, 5_000.0).expect("body first");
@@ -63,7 +63,7 @@ fn raycast_returns_the_nearest_body_and_static() {
 
     let backward = Ray::new([1_000, 0, 0], [-1.0, 0.0, 0.0]);
     let hit = world.raycast(0, &backward, 5_000.0).expect("wall first");
-    assert_eq!(hit.target, HitTarget::Static(0));
+    assert_eq!(hit.target, HitTarget::Static(wall));
     assert!((hit.t - 700.0).abs() < 1e-3, "t = {}", hit.t);
 }
 
@@ -82,12 +82,12 @@ fn raycast_respects_max_t_and_unknown_zones() {
 #[test]
 fn raycast_sees_a_static_before_any_tick() {
     let mut world = World::new(1_000);
-    world.add_static(0, box3([200, -500, -500], [300, 500, 500]));
+    let wall = world.add_static(0, box3([200, -500, -500], [300, 500, 500]));
     let ray = Ray::new([-1_000, 0, 0], [1.0, 0.0, 0.0]);
     let hit = world
         .raycast(0, &ray, 5_000.0)
         .expect("the static grid is live");
-    assert_eq!(hit.target, HitTarget::Static(0));
+    assert_eq!(hit.target, HitTarget::Static(wall));
     assert!((hit.t - 1_200.0).abs() < 1e-3, "t = {}", hit.t);
 }
 

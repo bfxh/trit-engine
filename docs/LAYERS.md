@@ -37,7 +37,7 @@
 | L1 | `trit-view-adapter` | `SceneFrame` 快照与 `ViewBackend` 契约 | kernel | 谁填充快照、谁画它 |
 | L1 | `trit-input` | `InputFrame`、`InputSource`、队列与折叠 | 无（只用外部 `lssmj-view` 的按键/指针类型） | 帧循环、渲染器、快照 |
 | L2 | `trit-sim` | body 表、扫掠响应、动量交换、步末接触观察 | spatial | 帧循环、像素、检查器 |
-| L2 | `trit-world` | zone（场景）、body、静态体、触发器、接触边沿、空间查询、每 tick 重建的网格 | sim · spatial | 帧循环、渲染器、快照 |
+| L2 | `trit-world` | zone（场景）、body、带 id 的静态体、触发器、接触边沿、空间查询、每 tick 重建的网格 | sim · spatial | 帧循环、渲染器、快照 |
 | L3 | `trit-runtime` | 帧循环、状态机、固定步、提交、输入接 tick、拥有世界 | kernel · latency · view-adapter · input · world（生产）/ sim · check（仅测试） | 像素怎么来、按键从哪个设备来 |
 | L3 | `trit-check` | 只看位置的场景体检（可接调用方的体表，也可接循环拥有的世界） | spatial · world | 帧循环、渲染器、怎么 tick |
 | L3 | `trit-store` | Journal / Snapshot / CAS / GC | kernel | 帧内的一切 |
@@ -203,6 +203,13 @@ Boot ──► Running ──► Paused
 - **`trit-spatial`**（L2）：`Grid::raycast` 现在会把起点在包围盒外的射线裁进来；这是修 bug，不是新层。
 - **`despawn` 立即重建 body 网格**：查询不能读到已经删掉的 body；tick 仍然是全量重建。
 - **没有新依赖**：`Runtime` 不知道查询存在；游戏逻辑在 runtime 之上读 world，渲染器仍然只拿 `Body`。
+
+## 7.13 M1.74 实际动了什么：静态体从下标变成 id
+
+- **`trit-sim`**（L2）：`StaticBox { id, aabb }`；`add_static` 自动编号、`add_static_id` 接调用方 id、`remove_static`、`set_statics` 重编号；`ContactOther::Static` 从 `u32` 下标改成 `u64` 稳定 id，`observe_contacts` 负责翻译。
+- **`trit-world`**（L2）：`add_static -> u64`（世界级、从 1 开始、不复用）、`remove_static`；`Zone::statics()` 返回 `&[StaticBox]`；`ZoneOverlap.statics` / `HitTarget::Static` 改成 id。
+- **查询网格当场重建**：删静态体后 `raycast` / `overlaps` 立刻看不到它；求解器下一步才丢。
+- **没有新层、没有新依赖**：`Runtime` 仍不知道静态体；渲染器仍只拿 `Body`。
 
 ## 8. 新增一个 crate 的清单
 

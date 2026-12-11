@@ -11,23 +11,23 @@ fn cube(center: [i64; 3], half: i64) -> Aabb {
     )
 }
 
-fn wall_world() -> (World, u64) {
+fn wall_world() -> (World, u64, u64) {
     let mut world = World::new(1_000).with_contacts(true);
-    world.add_static(0, Aabb::new([200, -500, -500], [400, 500, 500]));
+    let wall = world.add_static(0, Aabb::new([200, -500, -500], [400, 500, 500]));
     let body = world.spawn(0, cube([0, 0, 0], 50), [150_000, 0, 0], 1);
-    (world, body)
+    (world, body, wall)
 }
 
 #[test]
 fn a_wall_contact_begins_stays_and_ends() {
-    let (mut world, body) = wall_world();
+    let (mut world, body, wall) = wall_world();
 
     world.tick(1_000_000_000);
     assert_eq!(world.contact_events().len(), 1);
     let begin = world.contact_events()[0];
     assert_eq!(begin.phase, ContactPhase::Begin);
     assert_eq!(begin.contact.body, body);
-    assert_eq!(begin.contact.other, ContactOther::Static(0));
+    assert_eq!(begin.contact.other, ContactOther::Static(wall));
     assert!(
         (-2 * trit_sim::SKIN_MM..=0).contains(&begin.contact.depth_mm),
         "stopped within the skin, got {}",
@@ -46,7 +46,7 @@ fn a_wall_contact_begins_stays_and_ends() {
     let end = world.contact_events()[0];
     assert_eq!(end.phase, ContactPhase::End);
     assert_eq!(end.contact.body, body);
-    assert_eq!(end.contact.other, ContactOther::Static(0));
+    assert_eq!(end.contact.other, ContactOther::Static(wall));
     assert_eq!(end.contact.depth_mm, last_depth, "End keeps the last state");
     assert_eq!(end.contact.axis, 0);
 
@@ -78,7 +78,7 @@ fn two_bodies_begin_once_and_then_stay() {
 
 #[test]
 fn turning_contacts_off_forgets_the_history() {
-    let (mut world, _) = wall_world();
+    let (mut world, _, _) = wall_world();
     world.tick(1_000_000_000);
     assert_eq!(world.contact_events()[0].phase, ContactPhase::Begin);
 
@@ -98,7 +98,7 @@ fn turning_contacts_off_forgets_the_history() {
 
 #[test]
 fn despawning_a_touching_body_ends_the_pair() {
-    let (mut world, body) = wall_world();
+    let (mut world, body, _wall) = wall_world();
     world.tick(1_000_000_000);
     assert_eq!(world.contact_events()[0].phase, ContactPhase::Begin);
 

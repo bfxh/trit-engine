@@ -91,8 +91,8 @@ impl Mover {
 pub enum ContactOther {
     /// Another mover in the same space.
     Body(u64),
-    /// A static box, by insertion index in its space.
-    Static(u32),
+    /// A static box, by its stable id.
+    Static(u64),
 }
 
 impl ContactOther {
@@ -100,7 +100,7 @@ impl ContactOther {
     pub fn id(&self) -> u64 {
         match self {
             Self::Body(id) => *id,
-            Self::Static(index) => u64::from(*index),
+            Self::Static(id) => *id,
         }
     }
 
@@ -133,6 +133,34 @@ pub struct Contact {
     pub axis: u8,
 }
 
+/// A static obstacle with an id that survives edits to the space.
+///
+/// The solver's grid still uses insertion indices internally; contacts and
+/// queries translate those back to this id, so removing one wall does not
+/// rename every wall after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaticBox {
+    id: u64,
+    aabb: Aabb,
+}
+
+impl StaticBox {
+    /// A box with the caller's id.
+    pub fn new(id: u64, aabb: Aabb) -> Self {
+        Self { id, aabb }
+    }
+
+    /// Stable id, assigned by the space or by the caller.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The box, in the space's millimetres.
+    pub fn aabb(&self) -> Aabb {
+        self.aabb
+    }
+}
+
 /// Per-step switches, passed through `Sim` so `SpaceSim` does not take eight
 /// arguments.
 #[derive(Clone, Copy, Debug)]
@@ -149,7 +177,8 @@ struct StepOptions {
 #[derive(Debug)]
 pub struct SpaceSim {
     space: u64,
-    statics: Vec<Aabb>,
+    statics: Vec<StaticBox>,
+    next_static: u64,
     grid: Grid,
     dirty: bool,
     rebuilds: u64,
@@ -169,6 +198,7 @@ impl SpaceSim {
         Self {
             space,
             statics: Vec::new(),
+            next_static: 0,
             grid: Grid::new(cell_mm),
             dirty: false,
             rebuilds: 0,
@@ -186,7 +216,7 @@ impl SpaceSim {
     }
 
     /// Static obstacles, in this space's millimetres.
-    pub fn statics(&self) -> &[Aabb] {
+    pub fn statics(&self) -> &[StaticBox] {
         &self.statics
     }
 
@@ -220,16 +250,44 @@ impl SpaceSim {
         self.rebuilds
     }
 
-    /// Add a static box. The grid is rebuilt at the start of the next step.
+    /// Add a static box with a space-assigned id. The grid is rebuilt at the
+    /// start of the next step.
     pub fn add_static(&mut self, aabb: Aabb) -> &mut Self {
-        self.statics.push(aabb);
+        let id = self.next_static;
+        self.next_static += 1;
+        self.add_static_id(id, aabb)
+    }
+
+    /// Add a static box with a caller-supplied id.
+    ///
+    /// The space keeps ids stable across removals; a duplicate id is allowed
+    /// but makes [`SpaceSim::remove_static`] remove every box with that id.
+    pub fn add_static_id(&mut self, id: u64, aabb: Aabb) -> &mut Self {
+        self.next_static = self.next_static.max(id.saturating_add(1));
+        self.statics.push(StaticBox::new(id, aabb));
         self.dirty = true;
         self
     }
 
-    /// Replace every static box.
+    /// Remove every static box with `id`; true if one was removed.
+    pub fn remove_static(&mut self, id: u64) -> bool {
+        let before = self.statics.len();
+        self.statics.retain(|wall| wall.id() != id);
+        let removed = self.statics.len() != before;
+        if removed {
+            self.dirty = true;
+        }
+        removed
+    }
+
+    /// Replace every static box, assigning ids `0..n`.
     pub fn set_statics(&mut self, statics: Vec<Aabb>) -> &mut Self {
-        self.statics = statics;
+        self.statics = statics
+            .into_iter()
+            .enumerate()
+            .map(|(id, aabb)| StaticBox::new(id as u64, aabb))
+            .collect();
+        self.next_static = self.statics.len() as u64;
         self.dirty = true;
         self
     }
@@ -304,7 +362,7 @@ impl SpaceSim {
         }
         self.grid.clear();
         for wall in &self.statics {
-            self.grid.insert(*wall);
+            self.grid.insert(wall.aabb());
         }
         self.dirty = false;
         self.rebuilds += 1;
@@ -412,22 +470,23 @@ impl SpaceSim {
             grid,
             movers,
             contacts,
+            statics,
             ..
         } = self;
         let mut ids = Vec::new();
         for mover in movers.iter() {
             grid.query_into(mover.body.expanded(reach), &mut ids);
-            for &id in ids.iter() {
-                let Some(obstacle) = grid.get(id) else {
+            for &index in ids.iter() {
+                let Some(wall) = statics.get(index as usize) else {
                     continue;
                 };
-                let Some((depth, axis)) = mover.body.contact(&obstacle, eps) else {
+                let Some((depth, axis)) = mover.body.contact(&wall.aabb(), eps) else {
                     continue;
                 };
                 contacts.push(Contact {
                     space: self.space,
                     body: mover.id,
-                    other: ContactOther::Static(id),
+                    other: ContactOther::Static(wall.id()),
                     depth_mm: depth,
                     axis: axis as u8,
                 });

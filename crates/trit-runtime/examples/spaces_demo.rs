@@ -167,7 +167,7 @@ fn main() {
                 .iter()
                 .enumerate()
                 .map(|(i, wall)| {
-                    let c = wall.center();
+                    let c = wall.aabb().center();
                     // The collider is a slab; the check body is a cube, so it sits
                     // at the bottom of the slab, where the movers are.
                     Body::new(

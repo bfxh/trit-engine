@@ -15,8 +15,7 @@ fn cube(center: [i64; 3], half: i64) -> Aabb {
 
 fn main() {
     let mut walled = World::new(1_000).with_contacts(true);
-    let wall = 0;
-    walled.add_static(0, cube([500, 0, 0], 100));
+    let wall = walled.add_static(0, cube([500, 0, 0], 100));
     let body = walled.spawn(0, cube([0, 0, 0], 50), [1_000, 0, 0], 1);
     walled.tick(1_000_000_000);
     for contact in walled.contacts() {

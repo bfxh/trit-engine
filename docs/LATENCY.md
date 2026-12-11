@@ -3035,7 +3035,7 @@ M1.70 的触发器回答“谁进了哪个区域”，但它对碰撞一无所�
 
 - `Sim::with_contacts(true)` / `World::with_contacts(true)`，**默认关**。关着时这条路径一步都不跑，`contacts()` 为空。
 - 每个 space 在 `resolve_pushes` 之后重建一次 mover 网格（每个 box 按接触容差放大），静态体走原有的静态网格；宽相位之后用 `Aabb::contact` 在**真实 box** 上做窄相位。
-- `Contact { space, body, other: ContactOther, depth_mm, axis }`；`ContactOther::{Body(u64), Static(u32)}`。`space` 就是 world 的 zone id，`Static` 的索引对应 `Zone::statics` 的顺序。
+- `Contact { space, body, other: ContactOther, depth_mm, axis }`；`ContactOther::{Body(u64), Static(u64)}`。`space` 就是 world 的 zone id，`Static` 是静态体的 id（当时是 `Zone::statics` 的插入下标，M1.74 改成稳定 id）。
 - `depth_mm`：正数是互穿，0 是贴面，负数是求解器留的 skin 间隙（body 对最多 −2 mm，body 对静态体最多 −1 mm）。`axis` 是最小重叠轴。
 - 每个 pair 只报一行：body 对以 id 较小的一侧为 `body`；结果按 `(body, Body 先于 Static, other id)` 排序。
 - **只是观察**：测试用同一个世界开/关 contacts 各跑一步，逐 body 比对 `center_mm` 与 `velocity_mm_s`，必须完全相同。开 contacts 不能改变求解结果。
@@ -3045,16 +3045,16 @@ M1.70 的触发器回答“谁进了哪个区域”，但它对碰撞一无所�
 #### 5.49.3 实测（`--example contact_demo`）
 
 ```
-wall: body 1 -> Static(0), depth -1 mm on axis 0
+wall: body 1 -> Static(1), depth -1 mm on axis 0
 pair: body 1 <-> Body(2), depth -2 mm on axis 0
 ```
 
-一面墙前停住的 body 报 `Static(0)`、间隙 1 mm；两个对撞的 body 报一次 `Body`、各留 1 mm，共 2 mm。5 条测试覆盖：墙、body 对、默认关闭、远距离不报、排序且不改变步进。
+一面墙前停住的 body 报 `Static(1)`、间隙 1 mm（M1.74 起静态体 id 从 1 开始；当时是插入下标 0）；两个对撞的 body 报一次 `Body`、各留 1 mm，共 2 mm。5 条测试覆盖：墙、body 对、默认关闭、远距离不报、排序且不改变步进。
 
 #### 5.49.4 缺口
 
 - 只有“步末还贴着”的 pair；没有 `Begin` / `End` 边沿，也没有接触点、法线向量、冲量大小——`axis` 只说是哪根轴。
-- `Static(u32)` 是 `Zone::statics` 的下标；目前没有删除静态体的 API，将来有了需要一个稳定 id。
+- `Static` 当时是 `Zone::statics` 的下标；M1.74 已改成稳定 id 并补上删除（§5.52）。
 - contacts 开着时每步有分配（mover 网格 + 每个 mover 一次静态查询 + 结果 `Vec`），默认关就是为了不替不关心接触的游戏付这笔钱。
 - 不报告 body 与 trigger 的关系（那是 M1.70 的 `Enter` / `Exit`），也不报告接触双方的质量/材质。
 
@@ -3076,9 +3076,9 @@ M1.71 的 `contacts()` 是“这一步结束时谁贴着谁”。伤害、音效
 #### 5.50.3 实测（`--example contact_lifecycle_demo`）
 
 ```
-tick 1: Begin body 1 -> Static(0) depth -1 mm
-tick 2: Stay body 1 -> Static(0) depth -1 mm
-tick 3: End body 1 -> Static(0) depth -1 mm
+tick 1: Begin body 1 -> Static(1) depth -1 mm
+tick 2: Stay body 1 -> Static(1) depth -1 mm
+tick 3: End body 1 -> Static(1) depth -1 mm
 ```
 
 5 条测试：墙的 Begin/Stay/End 与 End 保留最后深度、两体只 Begin 一次、关闭后重开重新 Begin、despawn 产生 End、两对按 `(space, body, other)` 排序。
@@ -3108,17 +3108,51 @@ tick 3: End body 1 -> Static(0) depth -1 mm
 ```
 overlap body: bodies [1] statics []
 forward: Body(1) at t = 950 mm
-backward: Static(0) at t = 700 mm (body 1 is behind it)
+backward: Static(1) at t = 700 mm (body 1 is behind it)
 ```
 
 7 条 world 测试：body/static 分开、跨 zone 隔离、最近命中（正反两个方向）、`max_t` 与未知 zone、tick 前就能打静态体、despawn 后查询立刻为空、tick 后射线跟着 body 走；另加 1 条 spatial 单测锁住“从网格外进入”。
 
 #### 5.51.4 缺口
 
-- 静态体没有删除 API，也没有稳定 id；`Static(u32)` 仍然是插入下标。
+- 静态体在 M1.74 之前没有删除 API、也没有稳定 id；现在两者都有（§5.52）。
 - 每次查询分配一个 `Vec`，没有 `query_into` 或迭代器；高频 AI 视线查询需要复用缓冲。
 - 没有 layer / mask 过滤，也不分 solid / sensor；触发器仍然是单独一套。
 - 只支持 AABB，没有三角形网格或高度场；`t` 是 `f32`，毫米级大坐标下精度有限。
+
+### 5.52. 静态体有了 id，也能离开（M1.74）
+
+#### 5.52.1 问题：门打不开，墙拆不掉，接触还会认错人
+
+到 M1.73 为止，静态体只是 `Vec<Aabb>` 里的一个位置：没有 id，没有删除 API，`ContactOther::Static(u32)` / `HitTarget::Static(u32)` 拿的是插入下标。关一扇门只能重建整个 zone；拆掉第一面墙，后面每面墙的下标都会往前挪，上一 tick 的接触、存档里的引用、调用方手里的句柄全部指错对象。
+
+#### 5.52.2 形状：id 在 sim 里生成，world 透传
+
+- `trit-sim`：`StaticBox { id, aabb }`，`SpaceSim::statics()` 返回 `&[StaticBox]`。`add_static` 自动分配 id，`add_static_id` 接受调用方 id，`remove_static(id)` 删除并标脏，`set_statics` 按 `0..n` 重新编号。
+- 求解器的网格仍然用插入下标（`Grid` 的 item id），但 `observe_contacts` 在生成 `Contact` 时把下标翻成 `StaticBox::id`；所以 `ContactOther::Static(u64)` 从“下标”变成“稳定 id”。
+- `World::add_static(zone, aabb) -> u64` 分配世界级 id（从 1 开始，跨 zone 唯一，删除后不复用）。`World::remove_static(zone, id)` 同时改三处：zone 的静态表、zone 的查询网格（当场重建）、求解器的静态表（下一步生效）。
+- `World::overlaps` 的 `statics` 与 `World::raycast` 的 `HitTarget::Static` 都改成返回稳定 id，不再暴露网格下标。
+- 接触的生命周期沿用 M1.72：删掉一面还贴着的墙，下一 tick 会为这个 id 产出 `End`，`contact` 里保留最后一次看到的 depth/axis。
+
+这更正的旧说法：§5.49 / §5.50 / §5.51 里“`Static(u32)` 是插入下标、静态体没有删除 API / 稳定 id”已经过时；当时的 demo 输出 `Static(0)` 是因为下标从 0 开始，现在同样的 demo 输出 `Static(1)`（世界 id 从 1 开始）。
+
+#### 5.52.3 实测（`--example static_demo`）
+
+```
+door 1 stops body 1 at x = 149
+before: Static(1) at t = 1200 mm
+after removing 1: Static(2) at t = 1500 mm
+body walks through the open door to x = 449, then wall 2 stops it
+```
+
+5 条测试：id 唯一且留在 zone 表；删门后查询立刻消失、下一 tick body 能过去；删第一面墙后第二面墙 id 不变、射线仍命中它；删掉正贴着的墙下一 tick 报 `End`；删除后的 id 不复用。
+
+#### 5.52.4 缺口
+
+- 静态体仍是“不可动”的：没有 kinematic / moving platform，移动的门要每 tick 删了重加，id 会变。
+- `remove_static` 是 `Vec::retain` + 重建查询网格，O(静态体数)；几百面墙没问题，几万面需要空闲表或分块。
+- sim 允许重复 id（`add_static_id` 不去重），`remove_static` 会把同 id 的全删掉；world 分配器不会生成重复 id。
+- 没有 per-static 的用户数据（材质、伤害、开关状态），gameplay 侧还得自己维护 id → 数据的表。
 
 ## 6. 依据
 

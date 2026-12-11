@@ -26,7 +26,7 @@
 
 use std::collections::HashMap;
 
-pub use trit_sim::{Contact, ContactOther};
+pub use trit_sim::{Contact, ContactOther, StaticBox};
 use trit_sim::{Sim, SpaceStats, StepStats};
 use trit_spatial::Grid;
 pub use trit_spatial::{Aabb, Ray};
@@ -36,8 +36,8 @@ pub use trit_spatial::{Aabb, Ray};
 pub enum HitTarget {
     /// A body, by its world-wide id.
     Body(u64),
-    /// A static box, by its order in [`Zone::statics`].
-    Static(u32),
+    /// A static box, by its stable id.
+    Static(u64),
 }
 
 /// Boxes a [`World::overlaps`] query touched in one zone.
@@ -47,8 +47,8 @@ pub struct ZoneOverlap {
     pub zone: u64,
     /// Body ids, in body-table order.
     pub bodies: Vec<u64>,
-    /// Static indices, in insertion order.
-    pub statics: Vec<u32>,
+    /// Static ids, in static-table order.
+    pub statics: Vec<u64>,
 }
 
 impl ZoneOverlap {
@@ -83,6 +83,7 @@ pub struct World {
     ticks: u64,
     grid_rebuilds: u64,
     next_body: u64,
+    next_static: u64,
     last_stats: Option<WorldStats>,
     triggers: Vec<Trigger>,
     /// Bodies inside each trigger after the last tick, sorted by id.
@@ -102,7 +103,7 @@ pub struct World {
 pub struct Zone {
     id: u64,
     bodies: Vec<Body>,
-    statics: Vec<Aabb>,
+    statics: Vec<StaticBox>,
     grid: Grid,
     /// Static boxes, for queries that must not wait for a tick. The solver has
     /// its own copy; this one only serves [`World::overlaps`] / [`World::raycast`].
@@ -311,6 +312,7 @@ impl World {
             ticks: 0,
             grid_rebuilds: 0,
             next_body: 1,
+            next_static: 1,
             last_stats: None,
             triggers: Vec::new(),
             trigger_inside: HashMap::new(),
@@ -386,7 +388,7 @@ impl World {
             .static_grid
             .query(query)
             .into_iter()
-            .filter(|&index| (index as usize) < zone_ref.statics.len())
+            .filter_map(|index| zone_ref.statics.get(index as usize).map(StaticBox::id))
             .collect();
         ZoneOverlap {
             zone,
@@ -407,7 +409,15 @@ impl World {
             .grid
             .raycast(ray, max_t)
             .and_then(|(index, t)| zone_ref.bodies.get(index as usize).map(|body| (body.id, t)));
-        let wall = zone_ref.static_grid.raycast(ray, max_t);
+        let wall = zone_ref
+            .static_grid
+            .raycast(ray, max_t)
+            .and_then(|(index, t)| {
+                zone_ref
+                    .statics
+                    .get(index as usize)
+                    .map(|wall| (wall.id(), t))
+            });
         match (body, wall) {
             (Some((_, t)), Some((index, wall_t))) if wall_t < t => Some(RayHit {
                 zone,
@@ -493,17 +503,52 @@ impl World {
         self.zones.iter().map(|zone| zone.bodies.len()).sum()
     }
 
-    /// Add a static box to `zone` (created on demand).
-    pub fn add_static(&mut self, zone: u64, aabb: Aabb) {
+    /// Add a static box to `zone` (created on demand) and get its stable id.
+    ///
+    /// The id is world-wide, not per zone. Removing another static never renames
+    /// this one, so a door or a destructible wall can be held by id.
+    pub fn add_static(&mut self, zone: u64, aabb: Aabb) -> u64 {
+        let id = self.next_static;
+        self.next_static += 1;
         {
             let zone_ref = self.zone_mut(zone);
-            zone_ref.statics.push(aabb);
+            zone_ref.statics.push(StaticBox::new(id, aabb));
             zone_ref.static_grid.insert(aabb);
         }
         // The zone's list is for gameplay queries; the solver keeps its own copy
         // in the static grid. Forgetting this line is exactly the bug the wall
         // test caught: the body sailed through at 3.4 m.
-        self.sim.space_mut(zone).add_static(aabb);
+        self.sim.space_mut(zone).add_static_id(id, aabb);
+        id
+    }
+
+    /// Remove a static box from `zone` by id; true if it was there.
+    ///
+    /// The solver drops it on the next step and the query grid is rebuilt now,
+    /// so [`World::raycast`] / [`World::overlaps`] stop seeing it immediately.
+    /// Contacts that already reference it produce their `End` on the next tick.
+    pub fn remove_static(&mut self, zone: u64, id: u64) -> bool {
+        let removed = {
+            let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == zone) else {
+                return false;
+            };
+            let before = zone_ref.statics.len();
+            zone_ref.statics.retain(|wall| wall.id() != id);
+            if zone_ref.statics.len() == before {
+                false
+            } else {
+                zone_ref.static_grid.clear();
+                for wall in &zone_ref.statics {
+                    zone_ref.static_grid.insert(wall.aabb());
+                }
+                true
+            }
+        };
+        if !removed {
+            return false;
+        }
+        self.sim.space_mut(zone).remove_static(id);
+        true
     }
 
     /// Add a non-solid trigger volume to `zone` (created on demand).
@@ -743,7 +788,7 @@ impl Zone {
     }
 
     /// Statics, in insertion order.
-    pub fn statics(&self) -> &[Aabb] {
+    pub fn statics(&self) -> &[StaticBox] {
         &self.statics
     }
 
