@@ -530,6 +530,14 @@ impl Ray {
 /// body moving 60 mm per tick never overlap at either end of the tick, and only
 /// the swept volume shows the crossing.
 pub fn sweep_toi(a: &Aabb, delta: [i64; 3], b: &Aabb) -> Option<f32> {
+    sweep_toi_axis(a, delta, b).map(|(t, _)| t)
+}
+
+/// [`sweep_toi`] plus the axis whose slab set the entry time.
+///
+/// The axis is the face `a` arrives through, so a caller that wants to keep a gap
+/// can shorten only that component instead of all three.
+pub fn sweep_toi_axis(a: &Aabb, delta: [i64; 3], b: &Aabb) -> Option<(f32, usize)> {
     // Minkowski sum: sweeping `a` against `b` is casting `a`'s centre against `b`
     // grown by `a`'s half extents.
     let grown = Aabb::new(
@@ -549,8 +557,8 @@ pub fn sweep_toi(a: &Aabb, delta: [i64; 3], b: &Aabb) -> Option<f32> {
         origin: centre,
         dir: [delta[0] as f32, delta[1] as f32, delta[2] as f32],
     };
-    let t = ray.hit(&grown)?;
-    (t <= 1.0).then_some(t)
+    let (t, axis) = ray.hit_axis(&grown)?;
+    (t <= 1.0).then_some((t, axis))
 }
 
 /// A box in metres, the unit the view code works in.

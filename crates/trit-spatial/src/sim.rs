@@ -14,11 +14,11 @@
 //! ```
 //!
 //! What it deliberately is not: no broad phase across spaces, no rotation, no
-//! moving obstacles, no body-vs-body response. Statics are per space, movers are
-//! per space, and a body in space 7 cannot see space 3's walls even when their
-//! numbers overlap.
+//! moving obstacles, and no momentum transfer between bodies. Bodies do stop each
+//! other: the step is swept, so two boxes closing faster than their gap end the
+//! step touching instead of passing through (see [`SpaceSim::swept_pass`]).
 
-use crate::{Aabb, Grid, MoveResult, Slider, SKIN_MM};
+use crate::{sweep_toi_axis, Aabb, Grid, MoveResult, Slider, SKIN_MM};
 
 /// One body that moves: its box, its velocity, and what the last step did.
 #[derive(Clone, Debug)]
@@ -28,6 +28,8 @@ pub struct Mover {
     prev: Aabb,
     velocity_mm_s: [i64; 3],
     asked: [i64; 3],
+    /// What the body sweep allowed, before statics had their say.
+    plan: [i64; 3],
     last: MoveResult,
 }
 
@@ -65,6 +67,14 @@ impl Mover {
     /// The movement the last step asked for, before anything blocked it.
     pub fn asked(&self) -> [i64; 3] {
         self.asked
+    }
+
+    /// Whether another body cut this mover's request in the sweep, before statics.
+    ///
+    /// `was_blocked` also covers walls; this one is only true when a body stopped
+    /// the mover short of where it asked to go.
+    pub fn clamped(&self) -> bool {
+        self.plan != self.asked
     }
 }
 
@@ -155,6 +165,7 @@ impl SpaceSim {
             prev: body,
             velocity_mm_s,
             asked: [0; 3],
+            plan: [0; 3],
             last: empty,
         });
         self
@@ -191,9 +202,24 @@ impl SpaceSim {
     }
 
     /// Advance every mover in this space by `dt_ns`.
-    fn step(&mut self, dt_ns: u64, max_slides: u8, push_passes: u8) -> SpaceStats {
+    fn step(
+        &mut self,
+        dt_ns: u64,
+        max_slides: u8,
+        push_passes: u8,
+        swept: bool,
+        sweep_passes: u8,
+    ) -> SpaceStats {
         self.ensure_grid();
         let mut stats = SpaceStats::default();
+        for mover in self.movers.iter_mut() {
+            mover.prev = mover.body;
+            mover.asked = scale(mover.velocity_mm_s, dt_ns);
+            mover.plan = mover.asked;
+        }
+        if swept {
+            stats.clamped = self.swept_pass(sweep_passes);
+        }
         let Self {
             grid,
             movers,
@@ -201,15 +227,12 @@ impl SpaceSim {
             ..
         } = self;
         for mover in movers.iter_mut() {
-            let delta = scale(mover.velocity_mm_s, dt_ns);
-            mover.prev = mover.body;
-            mover.asked = delta;
-            mover.last = slider.slide(grid, mover.body, delta, max_slides);
+            mover.last = slider.slide(grid, mover.prev, mover.plan, max_slides);
             mover.body = mover.last.to;
             stats.bodies += 1;
             stats.slides += u64::from(mover.last.slides);
             stats.pushed_mm += mover.last.pushed_mm;
-            if mover.last.delta != delta {
+            if mover.last.delta != mover.asked {
                 stats.blocked += 1;
             }
         }
@@ -217,13 +240,112 @@ impl SpaceSim {
         stats
     }
 
+    /// Cut every mover's request at the first time another body is in the way.
+    ///
+    /// Broad phase is the swept box (`prev ∪ prev + plan`), narrow phase is
+    /// [`sweep_toi_axis`] on the relative motion, so a pair that would cross
+    /// completely inside one step is caught: that is the case an end-of-step
+    /// overlap check cannot see at all.
+    ///
+    /// Four decisions worth naming:
+    ///
+    /// - **Repeated until nothing changes, at most `passes` times.** One pass is
+    ///   order-independent but does not propagate down a queue: the second body
+    ///   still plans as if the first had kept going, so it drives into it. Each
+    ///   extra pass re-measures against the plans the previous pass produced, which
+    ///   is one link of chain per pass — the same budget story as the
+    ///   depenetration passes.
+    /// - **Both sides lose their share.** Closing head-on at 3 600 mm/step, both
+    ///   movers stop; there is no momentum transfer and neither pushes the other
+    ///   along.
+    /// - **Touching blocks, overlapping does not.** A pair that is already touching
+    ///   reports a time of impact of zero; that is a hard stop, not a pass. A pair
+    ///   that is already *inside* each other is left to the depenetration pass,
+    ///   because freezing it at time zero would make the overlap permanent.
+    /// - **The time of impact is measured on the straight request**, not on the
+    ///   path `move_and_slide` would take, because that path is only known after
+    ///   statics are resolved. A body sliding along a wall is therefore stopped
+    ///   by things it would have slid past.
+    fn swept_pass(&mut self, passes: u8) -> u64 {
+        if self.movers.len() < 2 || passes == 0 {
+            return 0;
+        }
+        let mut touched = vec![false; self.movers.len()];
+        for _ in 0..passes {
+            self.mover_grid.clear();
+            for mover in &self.movers {
+                let swept = mover.prev.union(&mover.prev.translated(mover.plan));
+                self.mover_grid.insert(swept);
+            }
+            let pairs = self.mover_grid.pairs();
+            if pairs.is_empty() {
+                break;
+            }
+            // Per mover: the smallest time of impact, and the axis it arrived through.
+            let mut limit = vec![1.0f32; self.movers.len()];
+            let mut face = vec![usize::MAX; self.movers.len()];
+            for (ia, ib) in pairs {
+                let (ia, ib) = (ia as usize, ib as usize);
+                let (a, b) = (&self.movers[ia], &self.movers[ib]);
+                let rel = [
+                    a.plan[0] - b.plan[0],
+                    a.plan[1] - b.plan[1],
+                    a.plan[2] - b.plan[2],
+                ];
+                if rel == [0, 0, 0] {
+                    // Same motion, or both still: nothing can be learned from a sweep.
+                    continue;
+                }
+                let Some((mut t, axis)) = sweep_toi_axis(&a.prev, rel, &b.prev) else {
+                    continue;
+                };
+                if t <= 0.0 {
+                    // Zero time of impact is either "they touch" (a hard stop) or
+                    // "they already overlap" (depenetration's problem).
+                    if a.prev.overlaps(&b.prev) {
+                        continue;
+                    }
+                    t = 0.0;
+                }
+                if t < limit[ia] {
+                    limit[ia] = t;
+                    face[ia] = axis;
+                }
+                // The b side arrives through the opposite face of the same slab.
+                if t < limit[ib] {
+                    limit[ib] = t;
+                    face[ib] = axis;
+                }
+            }
+            let mut any = false;
+            for index in 0..self.movers.len() {
+                if limit[index] >= 1.0 {
+                    continue;
+                }
+                let mover = &mut self.movers[index];
+                let plan = clamp_to(mover.plan, limit[index], face[index]);
+                if plan == mover.plan {
+                    continue;
+                }
+                mover.plan = plan;
+                touched[index] = true;
+                any = true;
+            }
+            if !any {
+                break;
+            }
+        }
+        touched.iter().filter(|touched| **touched).count() as u64
+    }
+
     /// Separate movers that ended the step overlapping, then push them back out
     /// of any wall they were shoved into.
     ///
-    /// This is **end-of-step depenetration**, not swept body-vs-body: two movers
-    /// that cross completely inside one step end the step apart and are not
-    /// pushed back. It fixes crowding (a queue bunching up, spawn-on-top) and it
-    /// is why `StepStats::pushed` is a count, not a proof of contact.
+    /// This is the backstop, not the main response: [`Self::swept_pass`] already
+    /// stops anything that would arrive, so what is left here is what no sweep can
+    /// see — bodies that were created overlapping, or pushed into each other by a
+    /// clamp. It separates them and never claims they stopped each other, which is
+    /// why `StepStats::pushed` is a count, not a proof of contact.
     fn resolve_pushes(&mut self, max_slides: u8, push_passes: u8) -> u64 {
         if self.movers.len() < 2 || push_passes == 0 {
             return 0;
@@ -297,6 +419,8 @@ pub struct SpaceStats {
     pub blocked: u64,
     /// Movers separated from another mover this step.
     pub pushed: u64,
+    /// Movers a body sweep cut short this step.
+    pub clamped: u64,
 }
 
 /// What the whole world did in one step.
@@ -314,6 +438,8 @@ pub struct StepStats {
     pub blocked: u64,
     /// Movers separated from another mover.
     pub pushed: u64,
+    /// Movers a body sweep cut short.
+    pub clamped: u64,
 }
 
 impl StepStats {
@@ -324,6 +450,7 @@ impl StepStats {
         self.pushed_mm += space.pushed_mm;
         self.blocked += space.blocked;
         self.pushed += space.pushed;
+        self.clamped += space.clamped;
     }
 }
 
@@ -333,6 +460,8 @@ pub struct Sim {
     cell_mm: i64,
     max_slides: u8,
     push_passes: u8,
+    swept: bool,
+    sweep_passes: u8,
     spaces: Vec<SpaceSim>,
 }
 
@@ -343,8 +472,40 @@ impl Sim {
             cell_mm: cell_mm.max(SKIN_MM * 2),
             max_slides: 4,
             push_passes: 2,
+            swept: true,
+            sweep_passes: 3,
             spaces: Vec::new(),
         }
+    }
+
+    /// Turn the body sweep on or off (on by default).
+    ///
+    /// Off is the pre-M1.59 behaviour — bodies only get separated after the fact,
+    /// so a fast pair swaps sides inside one step. It exists for A/B numbers and
+    /// for reproducing old results, not as a shipping mode.
+    pub fn with_swept(mut self, swept: bool) -> Self {
+        self.swept = swept;
+        self
+    }
+
+    /// Whether the body sweep runs each step.
+    pub fn swept(&self) -> bool {
+        self.swept
+    }
+
+    /// Sweep passes per step (default 3; 0 disables the sweep).
+    ///
+    /// One pass stops a pair but does not propagate down a queue: a chain of `n`
+    /// bodies needs `n - 1` passes to come to rest in one step. Extra passes cost
+    /// one broad phase each and stop early once nothing changes.
+    pub fn with_sweep_passes(mut self, passes: u8) -> Self {
+        self.sweep_passes = passes;
+        self
+    }
+
+    /// Sweep passes per step.
+    pub fn sweep_passes(&self) -> u8 {
+        self.sweep_passes
     }
 
     /// Contacts resolved per mover per step (default 4: a corner needs 2).
@@ -406,11 +567,37 @@ impl Sim {
     /// rebuild per space.
     pub fn step(&mut self, dt_ns: u64) -> StepStats {
         let mut stats = StepStats::default();
+        let (max_slides, push_passes, swept, sweep_passes) = (
+            self.max_slides,
+            self.push_passes,
+            self.swept,
+            self.sweep_passes,
+        );
         for space in &mut self.spaces {
-            stats.add(space.step(dt_ns, self.max_slides, self.push_passes));
+            stats.add(space.step(dt_ns, max_slides, push_passes, swept, sweep_passes));
         }
         stats
     }
+}
+
+/// Shorten one axis at `t`, then give back the skin so contact never becomes
+/// overlap. Truncation, not rounding: rounding up would land inside the other box.
+fn clamp_to(delta: [i64; 3], t: f32, face: usize) -> [i64; 3] {
+    let mut out = [0i64; 3];
+    for axis in 0..3 {
+        let d = delta[axis];
+        if d == 0 {
+            continue;
+        }
+        let n = (d as f64 * t as f64) as i64;
+        let n = if axis == face && n != 0 {
+            n - d.signum() * SKIN_MM
+        } else {
+            n
+        };
+        out[axis] = if d > 0 { n.max(0) } else { n.min(0) };
+    }
+    out
 }
 
 /// Move one box along one axis.
@@ -546,32 +733,27 @@ mod tests {
     }
 
     #[test]
-    fn movers_that_end_the_step_overlapping_are_separated() {
+    fn spawn_overlap_is_separated_by_the_backstop() {
+        // The sweep cannot help: both bodies are inside each other before the
+        // step and neither moves, so there is no time of impact to find.
         let mut sim = Sim::new(2_000);
-        // Closing at 1 200 mm per step with a 1 100 mm gap: they end ~100 mm
-        // inside each other, which depenetration has to fix.
         sim.space_mut(1)
-            .add_body(1, Aabb::cube([0, 500, 0], 150), [72_000, 0, 0])
-            .add_body(2, Aabb::cube([1_100, 500, 0], 150), [-72_000, 0, 0]);
+            .add_body(1, Aabb::cube([0, 500, 0], 150), [0, 0, 0])
+            .add_body(2, Aabb::cube([200, 500, 0], 150), [0, 0, 0]);
         let stats = sim.step(STEP_120);
         assert_eq!(stats.pushed, 2);
+        assert_eq!(stats.clamped, 0, "no motion, nothing to sweep");
         let a = sim.space(1).expect("space").mover(1).expect("a").body();
         let b = sim.space(1).expect("space").mover(2).expect("b").body();
         assert!(!a.overlaps(&b), "{:?} vs {:?}", a, b);
-        // They were already crossing when the step ended, so which one is on the
-        // left is whatever the movement did; depenetration only separates them.
-        assert_eq!(
-            (a.max[0] - b.min[0]).abs().min((b.max[0] - a.min[0]).abs()),
-            0
-        );
     }
 
     #[test]
     fn without_passes_the_overlap_stays() {
         let mut sim = Sim::new(2_000).with_push_passes(0);
         sim.space_mut(1)
-            .add_body(1, Aabb::cube([0, 500, 0], 150), [72_000, 0, 0])
-            .add_body(2, Aabb::cube([1_100, 500, 0], 150), [-72_000, 0, 0]);
+            .add_body(1, Aabb::cube([0, 500, 0], 150), [0, 0, 0])
+            .add_body(2, Aabb::cube([200, 500, 0], 150), [0, 0, 0]);
         let stats = sim.step(STEP_120);
         assert_eq!(stats.pushed, 0);
         let a = sim.space(1).expect("space").mover(1).expect("a").body();
@@ -580,18 +762,156 @@ mod tests {
     }
 
     #[test]
-    fn a_full_crossing_inside_one_step_is_not_pushed_back() {
-        // The documented limit: depenetration sees the end of the step, not the
-        // path. Two movers that swap sides in one step end apart.
+    fn a_full_crossing_inside_one_step_is_stopped() {
+        // M1.58 wrote this case down as a limit: they cross and end apart, so
+        // depenetration saw nothing. The sweep sees the path, not the end state.
         let mut sim = Sim::new(2_000);
         sim.space_mut(1)
             .add_body(1, Aabb::cube([0, 500, 0], 150), fast())
             .add_body(2, Aabb::cube([1_000, 500, 0], 150), [-216_000, 0, 0]);
         let stats = sim.step(STEP_120);
-        assert_eq!(stats.pushed, 0, "nothing to separate: they already passed");
-        let a = sim.space(1).expect("space").mover(1).expect("a").body();
-        let b = sim.space(1).expect("space").mover(2).expect("b").body();
+        assert_eq!(stats.clamped, 2, "both sides lose their share");
+        assert_eq!(
+            stats.pushed, 0,
+            "nothing to separate: they never overlapped"
+        );
+        let a = sim.space(1).expect("space").mover(1).expect("a");
+        let b = sim.space(1).expect("space").mover(2).expect("b");
+        assert!(a.body().center()[0] < b.body().center()[0], "no swap");
+        assert!(!a.body().overlaps(&b.body()));
+        let gap = b.body().min[0] - a.body().max[0];
+        assert!(
+            (SKIN_MM..=2 * SKIN_MM).contains(&gap),
+            "gap {} should be the skin plus truncation",
+            gap
+        );
+        assert!(a.clamped() && b.clamped());
+        assert!(a.was_blocked() && b.was_blocked());
+    }
+
+    #[test]
+    fn a_still_body_blocks_a_fast_one_and_does_not_move() {
+        let mut sim = Sim::new(2_000);
+        sim.space_mut(1)
+            .add_body(1, Aabb::cube([0, 500, 0], 150), fast())
+            .add_body(2, Aabb::cube([1_000, 500, 0], 150), [0, 0, 0]);
+        for _ in 0..4 {
+            sim.step(STEP_120);
+        }
+        let space = sim.space(1).expect("space");
+        let a = space.mover(1).expect("a").body();
+        let b = space.mover(2).expect("b").body();
+        assert_eq!(b.center(), [1_000, 500, 0], "the still body never moves");
+        assert_eq!(a.center()[0], 1_000 - 150 - 150 - SKIN_MM);
+        assert!(a.center()[0] < 1_000, "it never got past the blocker");
+    }
+
+    #[test]
+    fn a_body_the_sweep_misses_does_not_block() {
+        // Same x motion, far apart in z: the swept boxes never meet.
+        let mut sim = Sim::new(2_000);
+        sim.space_mut(1)
+            .add_body(1, Aabb::cube([0, 500, 0], 150), fast())
+            .add_body(2, Aabb::cube([1_000, 500, 4_000], 150), [-216_000, 0, 0]);
+        let stats = sim.step(STEP_120);
+        assert_eq!(stats.clamped, 0);
+        let space = sim.space(1).expect("space");
+        assert!(space.mover(1).expect("a").body().center()[0] > 1_000);
+    }
+
+    #[test]
+    fn turning_the_sweep_off_brings_the_old_crossing_back() {
+        let mut sim = Sim::new(2_000).with_swept(false);
+        assert!(!sim.swept());
+        sim.space_mut(1)
+            .add_body(1, Aabb::cube([0, 500, 0], 150), fast())
+            .add_body(2, Aabb::cube([1_000, 500, 0], 150), [-216_000, 0, 0]);
+        let stats = sim.step(STEP_120);
+        assert_eq!(stats.clamped, 0);
+        let space = sim.space(1).expect("space");
+        let a = space.mover(1).expect("a").body();
+        let b = space.mover(2).expect("b").body();
         assert!(a.center()[0] > b.center()[0], "they swapped sides");
+    }
+
+    #[test]
+    fn a_diagonal_approach_is_stopped_on_the_face_it_hits() {
+        let mut sim = Sim::new(2_000);
+        sim.space_mut(1)
+            .add_body(1, Aabb::cube([0, 0, 0], 150), [216_000, 216_000, 0])
+            .add_body(2, Aabb::cube([1_200, 1_200, 0], 150), [0, 0, 0]);
+        let stats = sim.step(STEP_120);
+        assert_eq!(stats.clamped, 1, "the still body has nothing to lose");
+        let space = sim.space(1).expect("space");
+        let a = space.mover(1).expect("a").body();
+        let b = space.mover(2).expect("b").body();
+        assert!(!a.overlaps(&b), "{:?} vs {:?}", a, b);
+        assert!(a.max[0] < b.min[0], "the face it hit is separated");
+        assert!(
+            (a.center()[0] - a.center()[1]).abs() <= SKIN_MM,
+            "kept the 45° angle"
+        );
+    }
+
+    #[test]
+    fn a_queue_piles_up_behind_a_stopped_leader_without_overlapping() {
+        // Leader parked at x = 10 000, three followers 1 000 mm apart, each a bit
+        // slower than the one behind it, so every pair has relative motion and the
+        // chain has something to resolve.
+        fn run(swept: bool) -> Vec<Aabb> {
+            let mut sim = Sim::new(2_000).with_swept(swept);
+            sim.space_mut(1)
+                .add_body(0, Aabb::cube([10_000, 500, 0], 150), [0, 0, 0]);
+            sim.space_mut(1)
+                .add_body(1, Aabb::cube([1_000, 500, 0], 150), [216_000, 0, 0])
+                .add_body(2, Aabb::cube([2_000, 500, 0], 150), [180_000, 0, 0])
+                .add_body(3, Aabb::cube([3_000, 500, 0], 150), [144_000, 0, 0]);
+            for _ in 0..10 {
+                sim.step(STEP_120);
+                let bodies: Vec<Aabb> = sim
+                    .space(1)
+                    .expect("space")
+                    .movers()
+                    .iter()
+                    .map(|mover| mover.body())
+                    .collect();
+                for pair in bodies.windows(2) {
+                    assert!(
+                        !pair[0].overlaps(&pair[1]),
+                        "step ended overlapping: {:?} vs {:?}",
+                        pair[0],
+                        pair[1]
+                    );
+                }
+            }
+            sim.space(1)
+                .expect("space")
+                .movers()
+                .iter()
+                .map(|mover| mover.body())
+                .collect()
+        }
+
+        let bodies = run(true);
+        assert!(
+            bodies[1..]
+                .windows(2)
+                .all(|pair| pair[0].min[0] < pair[1].min[0]),
+            "the followers kept their order"
+        );
+        assert_eq!(bodies[0].center()[0], 10_000, "the leader never moves");
+        assert!(
+            bodies[1..]
+                .iter()
+                .all(|body| body.max[0] <= bodies[0].min[0]),
+            "nobody got past the leader"
+        );
+
+        let naive = run(false);
+        assert!(
+            naive[1..].iter().any(|body| body.min[0] > 10_000),
+            "without the sweep the queue drives straight through the leader"
+        );
     }
 
     #[test]
@@ -610,6 +930,7 @@ mod tests {
         assert_eq!(stats.slides, 1);
         assert_eq!(stats.blocked, 1);
         assert_eq!(stats.pushed_mm, 0);
+        assert_eq!(stats.clamped, 0, "the two bodies are 4 m apart in z");
     }
 
     #[test]

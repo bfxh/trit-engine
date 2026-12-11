@@ -2360,6 +2360,80 @@ pending 的前一帧，所以账要这样记）。
 - 复跑：`cargo test -p trit-spatial sim::`、`cargo test -p trit-swrast --test render_off_thread`、
   `cargo run --release -p trit-check --example scene_demo`。
 
+## 5.37 M1.59：两个 mover 迎面而来，swept 看见的是路径
+
+**结论**：`Sim::step` 在静态响应之前多了一道 body-vs-body 的 swept 宽/窄相位——对每一对用相对
+运动求 TOI，把请求在接触时刻截断。§5.36 写死的那个边界（一步内完全对穿、`pushed` 为 0）现在被
+真正修掉：测试 `a_full_crossing_inside_one_step_is_not_pushed_back` 改名
+`a_full_crossing_inside_one_step_is_stopped`，断言从"它们换了边"翻转成"谁也没过去、间隙 1–2 mm"。
+
+| 400 body / 200 对 / 5 tick / 每步 1 800 mm | 穿过去的对 | 终态重叠 | ns/body/帧 |
+| --- | --- | --- | --- |
+| 不做 swept（M1.58 行为） | **200 / 200** | 0 | 323–335 |
+| swept（M1.59） | **0** | 0 | 761–768 |
+
+2 000 body 的同构场景：323–384 → **755–757 ns/body/帧**，2.0–2.3×，随 body 数持平（窄相位配对
+数线性长，宽相位被网格压住）。
+
+### 怎么算的
+
+`sweep_toi_axis`（`sweep_toi` 的带轴版本）：闵可夫斯基和把"扫 a 撞 b"变成"a 的球心沿相对位移去
+射 b 的膨胀盒"，slab 法顺带给出穿进的是哪个面。`Sim::step` 因此拆成四段：
+
+1. 每个 mover 记 `prev = body`、`asked = round(v·dt)`、`plan = asked`；
+2. `swept_pass`：宽相位拿 `prev ∪ prev+plan` 建网格取候选对，窄相位用 `rel = plan_a − plan_b`
+   求 TOI，每个 mover 取最小 t，按比例截断 `plan`（**截断**不是四舍五入，再沿命中轴退 1 mm，
+   所以停下时留的是 skin 不是重叠）；
+3. 静态 `move_and_slide` 拿 `plan` 走；
+4. 步末互压消解保留，降级成兜底——只处理"出生就重叠"和"被别人顶进墙里"。
+
+### 三个必须写下来的判断
+
+- **`t = 0` 有两种意思**。贴着时 TOI 也是 0，那是硬停；已经互相陷进去时也是 0，那个不能停——
+  停住等于把重叠永久冻结。用 `prev.overlaps()` 区分：重叠的交给消解，贴着的算挡住。少了这条，
+  队列静止后的第一帧就会整体穿进去（第一版就是这么错的）。
+- **相对速度为零的对，swept 看到的是"没有相对运动"，不是"没有威胁"**。同速同向的两台车间距不变，
+  本来就不会撞；队列压缩靠的是前车停下、后车还在走，所以 `swept_pass` 必须迭代：一趟只传播一个
+  链节，默认 3 趟（`with_sweep_passes`）。
+- **TOI 量的是直线请求，不是 `move_and_slide` 之后的路**。那条路要等静态响应算完才知道，所以贴墙
+  滑动的 body 会被它其实滑得过去的东西挡住——保守，但不循环依赖。
+
+### 一趟只传播一个链节
+
+| 队列（领队静止，i 号 follower 速度 (n+1−i)×8 000 mm/s，20 tick，1 800 mm 上限） | 越过领队 | 最小间隙 | `clamped` |
+| --- | --- | --- | --- |
+| 8 follower / 3 趟 | 0 | 0 mm | 71 |
+| 32 follower / 3 趟 | **1** | **−58 mm** | 296 |
+| 32 follower / 32 趟 | 0 | 0 mm | 299 |
+
+32 链在默认预算下会漏一个、并在堆里留 58 mm 重叠：这是"趟数 = 链长"的直接后果，不是另一处
+bug。要么按链长给预算，要么接受它多花几帧收敛（后续帧继续 clamp 会把重叠吃掉）。
+
+### 代价与边界
+
+- 400 body 稳态是不做 swept 的 **2.0–2.3×**；2 000 body 仍持平，说明代价跟着"候选对数"而不是
+  body 数走。
+- 只有停下，没有动量传递：迎面撞上静止 body，静止那个不动、撞的那个停在 skin 外；两个都在动就
+  各停在接触位置，不是各让一半速度。推箱子、被挤压加速要另做（真正的顺序冲量）。
+- 仍然只轴对齐、没有旋转和斜面法线，也没有子步：一步内被 clamp 之后沿墙滑走的那段不再参与第二次
+  swept。
+- 2000 个 body 挤在同一个 cell 里会退化成全配对；`with_swept(false)` 是应急开关，也是这张表里
+  "M1.58 行为"的来源。
+
+### Windows 复跑
+
+桌面 `swept_demo`：400 body **251 → 491 ns/body/帧**（1.96×），穿越对数 200/200 → 0；队列三行与 Linux 逐字相同（同一份整数计划，没有浮点分叉）。
+
+### 验证
+
+- `cargo test --workspace` **291**（`trit-spatial` 30 → **35**）、`--features trit-store/sqlite`
+  **296**；`fmt`、`clippy --all-targets` 干净。
+- 复跑：`cargo run --release -p trit-spatial --example swept_demo`
+  （`TRIT_SWEPT_N`、`TRIT_SWEPT_TICKS`）。
+- 新增测试 8 条：迎面停住、静止体挡人且不动、z 方向错开不挡、关掉 swept 回到旧行为、45° 斜向
+  停在被撞的面、出生重叠交给兜底、队列压缩不重叠（含 naive 对照）、`clamped` 计数。改写的 3 条
+  在 §5.36 写过名字：对穿、出生重叠、只动一个的那条各归其位。
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。
