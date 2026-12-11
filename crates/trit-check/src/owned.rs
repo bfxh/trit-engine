@@ -66,7 +66,32 @@ pub fn statics_of(world: &World) -> Vec<StaticBody> {
 
 /// Run the whole check set over an owned world, geometry included.
 pub fn check_world(world: &World, camera: Option<&Camera>, config: &CheckConfig) -> Report {
-    check_with(&bodies_of(world), &statics_of(world), camera, config)
+    let mut report = check_with(&bodies_of(world), &statics_of(world), camera, config);
+    record_sweeps(world, None, config, &mut report);
+    report
+}
+
+/// Fold the geometry edits the last tick took responsibility for into `report`.
+///
+/// A sweep cannot come out of `check_with`: a checker looking at one frame has no
+/// old box. The edit does, so the world keeps the record and this is where it
+/// becomes a finding — same report, same cap, same severity table.
+fn record_sweeps(world: &World, only_zone: Option<u64>, config: &CheckConfig, report: &mut Report) {
+    for sweep in world.static_sweeps() {
+        if only_zone.is_some_and(|zone| zone != sweep.zone) {
+            continue;
+        }
+        report.record(
+            crate::Finding {
+                kind: Kind::StaticSweep,
+                severity: Kind::StaticSweep.severity(),
+                id: sweep.body,
+                other: Some(sweep.geometry),
+                amount_mm: sweep.travelled_mm,
+            },
+            config,
+        );
+    }
 }
 
 /// A checker that keeps its scratch and its history.
@@ -108,6 +133,7 @@ impl Checker {
             push_zone_statics(zone, &mut self.geometry);
         }
         self.report = check_with(&self.scratch, &self.geometry, camera, config);
+        record_sweeps(world, None, config, &mut self.report);
         self.health.observe(&self.report);
         self.zone_checks += world.zones().len() as u64;
         self.full_sweeps += 1;
@@ -130,8 +156,11 @@ impl Checker {
         if let Some(zone) = world.zones().get(index) {
             push_zone(zone, &mut self.scratch);
             push_zone_statics(zone, &mut self.geometry);
+            self.report = check_with(&self.scratch, &self.geometry, camera, config);
+            record_sweeps(world, Some(zone.id()), config, &mut self.report);
+        } else {
+            self.report = check_with(&self.scratch, &self.geometry, camera, config);
         }
-        self.report = check_with(&self.scratch, &self.geometry, camera, config);
         self.health.observe(&self.report);
         self.zone_checks += 1;
         &self.report

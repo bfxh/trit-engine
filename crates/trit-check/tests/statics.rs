@@ -179,3 +179,26 @@ fn a_streamed_scene_brings_its_own_geometry() {
     assert!(after.is_clean(), "{}", after.summary());
     assert_eq!(after.dirty_scenes(), 1);
 }
+
+#[test]
+fn the_world_bridge_reports_a_moved_wall_crossing_a_body() {
+    let mut world = World::new(2_000);
+    let door_id = world.add_static(1, wall());
+    let body_id = world.spawn(1, cube([500, 100, 0], 100), [0, 0, 0], 1);
+    // 0 -> 800: the wall's path goes through the crate, which never gets a frame
+    // in which it is touching anything.
+    assert!(world.move_static(1, door_id, Aabb::new([700, 0, -1_000], [900, 3_000, 1_000])));
+    world.tick(16_666_667);
+
+    let report = check_world(&world, None, &CheckConfig::default());
+    assert_eq!(report.count(Kind::StaticSweep), 1, "{}", report.summary());
+    let finding = report
+        .findings()
+        .iter()
+        .find(|f| f.kind == Kind::StaticSweep)
+        .expect("static sweep");
+    assert_eq!(finding.id, body_id);
+    assert_eq!(finding.other, Some(door_id));
+    assert_eq!(finding.amount_mm, 300, "first contact after 300 mm");
+    assert_eq!(report.count(Kind::StaticOverlap), 0, "{}", report.summary());
+}

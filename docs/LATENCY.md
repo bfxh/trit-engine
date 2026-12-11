@@ -3231,6 +3231,46 @@ crossed: static-pass-through body 2 through geometry Some(1), first contact at 3
 - **没有旋转几何、没有三角网格**：盒子，轴对齐，和引擎其它部分一致。
 - **`Checker` 的几何表每帧重建**：`Vec<StaticBody>` 复用了容量，但内容是逐 zone 逐盒子拷贝；静态几何不变时这是纯浪费，等有增量脏标记再说。
 
+### 5.55. 门穿过玩家：把 M1.75 的缺口变成一条检测（M1.77）
+
+#### 5.55.1 问题：瞬移的几何没有任何人看得见
+
+M1.75 明确写了 `move_static` 是 teleport、不是 kinematic：盒子没有速度、不会带动站在上面的 body、也没有 swept。那条“缺口”在游戏里有一个非常具体的名字——**滑门从玩家身上穿过去**。两端都不重叠：开门前门在玩家左边，开门后门在玩家右边，中间那一下没人记录。逐帧重叠检测在两端都是 0，`Gate` 也只看见“没重叠、没推力”，于是整个引擎对这起事故的结论是干净的。
+
+#### 5.55.2 形状：历史留在世界，判定留在体检
+
+- `StaticSweep { zone, geometry, body, travelled_mm }`：一次编辑穿过了谁、走到第几毫米碰上它。
+- 记录点在 `World::move_static`：**只有编辑同时握着旧盒子和新盒子**。用 `sweep_toi(old, delta, body_box)` 问“盒子沿这条位移扫过去时，有没有碰到这个 body”；`sweep_toi` 会把目标按扫掠体的半长撑大，所以答案正是“门的表面什么时候碰到 body 的表面”。
+- 两端任一端就重叠的 body 直接跳过：那是 `static-overlap` 的事，一条缺陷只报一次。
+- `World::static_sweeps()` 是**一个 tick 的快照**：`tick` 顶部把 `pending_sweeps` 取走，和 `contact_events` 同一节拍。两次 tick 之间做十次编辑，下一次 tick 一起交账；没有编辑的 tick 报空。
+- 体检端是第 10 项 `Kind::StaticSweep`（error），只能由世界桥接产生：单帧的检查器没有旧盒子，`check_with` 永远不会给出这一类。`check_world` / `Checker` 用 `Report::record` 把它折进同一份报告、同一个条数上限；`Scene` 那一层没有对应概念（几何属于场景，编辑发生在世界里）。
+- `Gate` 不参与：它判的是“这 tick 结束时有没有重叠、求解器有没有推”，而扫过恰恰可以以零重叠收尾；硬塞进四态里会让 `clean` 变得含糊。要覆盖它就得用 `check_world`/`Checker`。
+
+#### 5.55.3 实测（`--example door_sweep_demo`，Windows release）
+
+```
+door 1 stands at x = 0, body 1 stands at x = 500
+sweep: geometry 1 crossed body 1 after 300 mm of travel
+check after the edit: static-sweep x1
+  static-sweep body 1 vs geometry Some(1), first contact at 300 mm
+door stops inside the body: 0 sweeps, 1 overlaps
+```
+
+- 门一次编辑从 0 跳到 800：body 站在 400–600，两端都不重叠，`sweep` 报“走了 300 mm 后首次接触”（门被半长撑大后的面在 300）。
+- 同一次移动改成停在 300–500（把 body 包住一半）：**0 条 sweep、1 条 `static-overlap`**——两类缺陷不重复计。
+- 5 条世界测试 + 1 条桥接测试：穿过的距离、停在身上不算扫过、空移不算、记录只活一 tick、几何只扫本 zone。
+
+测试账：默认 **417**、`--features trit-store/sqlite` **422**（+5 世界 + 1 体检）。
+
+#### 5.55.4 缺口
+
+- **一个 tick 内多次编辑各记各的**：门先移到 A 再移到 B，报告两条各自的直线，没有“这一 tick 的真实折线”。
+- **body 也在动时用编辑时刻的位置**：真正的连续碰撞需要把 body 的位移也扫进去；现在是“门相对静止的 body”。
+- **不判夹击**：门把 body 推到另一面墙上（两墙夹住）不是 sweep 能表达的，得看去穿透的反复推挤。
+- **`travelled_mm` 是首次接触距离，不是穿透深度**；要知道“穿进去多深”得记终态重叠，那是另一个判定。
+- **没有旋转几何**：盒子沿直线移动，仅此。
+- **Gate 看不见 sweep**：用 `Gate` 的循环需要在帧后自己多调一次 `check_world` 或 `Checker` 才能覆盖这一类。
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。

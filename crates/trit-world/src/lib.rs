@@ -28,7 +28,7 @@ use std::collections::HashMap;
 
 pub use trit_sim::{Contact, ContactOther, StaticBox};
 use trit_sim::{Sim, SpaceStats, StepStats};
-use trit_spatial::Grid;
+use trit_spatial::{sweep_toi, Grid};
 pub use trit_spatial::{Aabb, Ray};
 
 /// One side of a world query: a body id or a static box's insertion index.
@@ -96,6 +96,10 @@ pub struct World {
     prev_contacts: Vec<Contact>,
     /// Edges produced by the most recent tick; empty unless contacts are enabled.
     contact_events: Vec<ContactEvent>,
+    /// Crossings recorded by `move_static` since the last tick.
+    pending_sweeps: Vec<StaticSweep>,
+    /// The crossings the most recent tick took responsibility for.
+    static_sweeps: Vec<StaticSweep>,
 }
 
 /// One scene: statics, bodies, broad phase.
@@ -205,6 +209,30 @@ pub struct TriggerEvent {
     pub phase: TriggerPhase,
 }
 
+/// A piece of geometry whose one-edit move crossed a body.
+///
+/// [`World::move_static`] is a teleport: the box is somewhere else on the next
+/// read and nothing sweeps it. If the box's path went through a body, that body
+/// was never blocked, never touched, and never had a chance to react — the door
+/// went through the player. Only the edit knows both boxes, so the record is made
+/// there and handed to the next [`World::tick`] (the same one-tick shape as
+/// [`ContactEvent`]).
+///
+/// It is a *crossing*: a body that ends inside the new box is an overlap
+/// ([`crate::Zone::statics`] / the checker's `static-overlap`), not a sweep, and
+/// is not reported here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaticSweep {
+    /// Zone the geometry lives in.
+    pub zone: u64,
+    /// The geometry that moved, by its stable id.
+    pub geometry: u64,
+    /// The body its path crossed.
+    pub body: u64,
+    /// How far the box had travelled when it first reached the body, millimetres.
+    pub travelled_mm: i64,
+}
+
 /// Whether a contact just began, persisted, or ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ContactPhase {
@@ -309,6 +337,50 @@ fn rebuild_static_grid(zone: &mut Zone) {
     }
 }
 
+/// Record the bodies a single geometry edit passed through.
+///
+/// `sweep_toi` grows the target by the sweeper's half extents, so this asks the
+/// exact question the solver would have asked had it swept the box: "while this
+/// box travelled from `old` to `new`, did it reach that body?" Bodies inside
+/// either end box are excluded — those are overlaps, and the checker already has
+/// a kind for them; reporting them here too would double-count one defect.
+fn collect_sweeps(
+    zone: u64,
+    geometry: u64,
+    old: Aabb,
+    new: Aabb,
+    bodies: &[Body],
+    out: &mut Vec<StaticSweep>,
+) {
+    let from = old.center();
+    let to = new.center();
+    let delta = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    if delta == [0, 0, 0] {
+        return;
+    }
+    for body in bodies {
+        let target = body.aabb();
+        if target.overlaps(&old) || target.overlaps(&new) {
+            continue;
+        }
+        let Some(toi) = sweep_toi(&old, delta, &target) else {
+            continue;
+        };
+        if toi <= 0.0 {
+            continue;
+        }
+        let travelled = ((delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]) as f64)
+            .sqrt()
+            * toi as f64;
+        out.push(StaticSweep {
+            zone,
+            geometry,
+            body: body.id,
+            travelled_mm: travelled as i64,
+        });
+    }
+}
+
 impl World {
     /// An empty world whose per-zone grids use `cell_mm` cells.
     pub fn new(cell_mm: i64) -> Self {
@@ -328,6 +400,8 @@ impl World {
             contacts: Vec::new(),
             prev_contacts: Vec::new(),
             contact_events: Vec::new(),
+            pending_sweeps: Vec::new(),
+            static_sweeps: Vec::new(),
         }
     }
 
@@ -562,6 +636,7 @@ impl World {
     /// velocity, does not carry a body standing on it, and a body left inside
     /// the new box is pushed out by depenetration.
     pub fn move_static(&mut self, zone: u64, id: u64, aabb: Aabb) -> bool {
+        let mut sweeps = Vec::new();
         let moved = {
             let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == zone) else {
                 return false;
@@ -569,15 +644,27 @@ impl World {
             let Some(index) = zone_ref.statics.iter().position(|wall| wall.id() == id) else {
                 return false;
             };
+            let old = zone_ref.statics[index].aabb();
             zone_ref.statics[index] = StaticBox::new(id, aabb);
             rebuild_static_grid(zone_ref);
+            collect_sweeps(zone, id, old, aabb, &zone_ref.bodies, &mut sweeps);
             true
         };
         if !moved {
             return false;
         }
+        self.pending_sweeps.extend(sweeps);
         self.sim.space_mut(zone).set_static_aabb(id, aabb);
         true
+    }
+
+    /// Crossings the most recent tick took responsibility for.
+    ///
+    /// One tick of latency, like [`World::contact_events`]: an edit made between
+    /// two ticks is reported by the next tick, because before it the world has
+    /// not decided what that tick means. A tick with no edits clears the list.
+    pub fn static_sweeps(&self) -> &[StaticSweep] {
+        &self.static_sweeps
     }
 
     /// Add a non-solid trigger volume to `zone` (created on demand).
@@ -706,6 +793,9 @@ impl World {
 
     /// Advance every zone by `dt_ns`, then rebuild its grid.
     pub fn tick(&mut self, dt_ns: u64) -> WorldStats {
+        // The edits made since the previous tick become this tick's record, the
+        // same one-tick shape contacts use: a tick that saw no edits reports none.
+        self.static_sweeps = std::mem::take(&mut self.pending_sweeps);
         let solver = self.sim.step(dt_ns);
         let mut current: Vec<Contact> = self.sim.contacts().copied().collect();
         if self.sim.contacts_enabled() {

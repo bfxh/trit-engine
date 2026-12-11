@@ -233,6 +233,15 @@ Boot ──► Running ──► Paused
 - `trit-world` 一行没改：几何早就在 zone 里（M1.74/75 的 `StaticBox`），M1.76 只是把已有的东西**读出去**，没有为了体检在 world 里加接口。
 - `Runtime` 仍然不认识 `trit-check`：帧后那次调用属于调用方，`Gate` 也还是调用方手里的工具。
 
+## 7.16 M1.77 实际动了什么：历史归世界，判定归体检
+
+滑门穿过玩家，是 M1.75 亲手留下的缺口：`move_static` 是 teleport，没人扫。这一轮把它变成一条检测，分层上的意思是“**只有编辑知道旧盒子，所以历史只能留在世界；单帧检查器的职责只是把事件变成 finding**”。
+
+- `trit-world` 新增 `StaticSweep { zone, geometry, body, travelled_mm }`，在 `move_static` 里用 `sweep_toi(old, delta, body_box)` 记录；`static_sweeps()` 与 `contact_events` 同一节拍（tick 顶部取走，只活一 tick）。
+- `trit-check` 新增第 10 项 `Kind::StaticSweep`，**只能由世界桥接产生**：`check_with` 拿不到旧盒子，所以永远不会报这一类；`check_world` / `Checker` 用 `Report::record` 折进同一份报告。
+- `Gate` 仍然只判重叠与推力：扫过可以以零重叠收尾，硬塞进四态会让 `clean` 变含糊。这是有意的“不覆盖”，不是遗漏——§5.55.4 写明。
+- 几何与 body 的边界没变：body 之间、body 与几何、几何扫 body，三种关系三种来源（求解器接触 / 位置检查 / 编辑历史），没有一类被塞进别人的出口。
+
 ## 8. 新增一个 crate 的清单
 
 1. 在 `crates/trit-runtime/tests/layers.rs` 的 `ALLOWED` 里加一行（写清它允许依赖谁）。

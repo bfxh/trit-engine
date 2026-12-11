@@ -207,15 +207,22 @@ pub enum Kind {
     /// far side of a wall with no overlap at either end. This is the wall-shaped
     /// hole in a scene that otherwise looks clean.
     StaticPassThrough,
+    /// Level geometry was *moved* through a body in one edit: a sliding door
+    /// teleported across a player, which blocked nothing and touched nothing.
+    ///
+    /// Only the world bridge can report this — a checker looking at one frame has
+    /// no old box, so this kind never comes out of a body list alone.
+    StaticSweep,
 }
 
 impl Kind {
     /// Every kind, in report order.
-    pub const ALL: [Kind; 9] = [
+    pub const ALL: [Kind; 10] = [
         Kind::Interpenetration,
         Kind::StaticOverlap,
         Kind::PassThrough,
         Kind::StaticPassThrough,
+        Kind::StaticSweep,
         Kind::Sunk,
         Kind::Tunneling,
         Kind::CameraLow,
@@ -235,6 +242,7 @@ impl Kind {
             Kind::CameraLow => "camera-low",
             Kind::PassThrough => "pass-through",
             Kind::StaticPassThrough => "static-pass-through",
+            Kind::StaticSweep => "static-sweep",
         }
     }
 
@@ -248,7 +256,8 @@ impl Kind {
             | Kind::StaticOverlap
             | Kind::CameraLow
             | Kind::PassThrough
-            | Kind::StaticPassThrough => Severity::Error,
+            | Kind::StaticPassThrough
+            | Kind::StaticSweep => Severity::Error,
         }
     }
 
@@ -263,6 +272,7 @@ impl Kind {
             Kind::Floating => 6,
             Kind::PassThrough => 7,
             Kind::StaticPassThrough => 8,
+            Kind::StaticSweep => 9,
         }
     }
 }
@@ -425,6 +435,19 @@ impl Report {
         self.findings.iter().filter(|f| f.kind == kind).count()
     }
 
+    /// Append a finding produced outside the narrow phase.
+    ///
+    /// Exists for the world bridge: a static sweep is recorded by the edit that
+    /// made it — only the world still has the old box — and is folded in here so
+    /// it lands in the same report, under the same cap, as everything else.
+    pub fn record(&mut self, finding: Finding, config: &CheckConfig) {
+        if self.findings.len() < config.max_findings {
+            self.findings.push(finding);
+        } else {
+            self.suppressed += 1;
+        }
+    }
+
     /// One line, for assertions and logs.
     pub fn summary(&self) -> String {
         if self.findings.is_empty() {
@@ -464,8 +487,8 @@ impl Report {
 #[derive(Clone, Debug, Default)]
 pub struct Health {
     frames: u64,
-    counts: [u64; 9],
-    worst: [i64; 9],
+    counts: [u64; 10],
+    worst: [i64; 10],
     suppressed: u64,
     pairs: u64,
     static_pairs: u64,
