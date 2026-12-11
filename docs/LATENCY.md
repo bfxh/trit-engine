@@ -3090,6 +3090,36 @@ tick 3: End body 1 -> Static(0) depth -1 mm
 - 没有接触点、法线、冲量；`depth_mm` 只是最小重叠轴上的深度。
 - 事件表没有容量上限；一个 body 同时压在很多静态体上时，每 tick 的边沿数等于 pair 数。
 
+### 5.51. 世界查询：盒子里有什么、这条线先打到谁（M1.73）
+
+#### 5.51.1 问题：碰撞之外，游戏还要“问空间”
+
+触发器回答“谁进了这个体积”，接触回答“谁贴着谁”，但爆炸要问“这个球里有哪些 body”，射击/视线要问“这条射线先打到谁”。之前这些只能由调用方自己遍历 `bodies()` 和 `statics()`，既拿不到网格，也没法只查一个 zone。`trit-spatial` 的 `Grid::query` / `Grid::raycast` 已经有了，缺的是世界这一层的入口。
+
+#### 5.51.2 形状：两张网格，各查各的
+
+- `World::overlaps(zone, query) -> ZoneOverlap { zone, bodies, statics }`。body 走 zone 的 body 网格（tick 重建、`spawn` 插入、`despawn` 立即重建），static 走 zone 自己的 static 网格（`add_static` 当场插入，不等 tick）。返回的是 body id 与 static 下标，不复制盒子；未知 zone 返回空且带上 `zone`。
+- `World::raycast(zone, &Ray, max_t) -> Option<RayHit { zone, target: HitTarget::Body/Static, t }>`。两张网格各走一次 3D DDA，取更近的一侧；`t` 相等时算 body——站在墙面上的 body 仍然是先被打到的东西。
+- 修了 `Grid::raycast` 的一个真 bug：射线起点在网格包围盒外面时，DDA 在第一个格就因“越界”退出，返回 `None`。现在先把射线裁到包围盒，从进入点开始走；从天上往下打、从隔壁房间看过来都成立。
+- `despawn` 原来只从 body 表删、不重建 zone 网格，查询会把死 body 的下标继续发出来，直到下一 tick。现在删除后立刻重建。
+
+#### 5.51.3 实测（`--example query_demo`）
+
+```
+overlap body: bodies [1] statics []
+forward: Body(1) at t = 950 mm
+backward: Static(0) at t = 700 mm (body 1 is behind it)
+```
+
+7 条 world 测试：body/static 分开、跨 zone 隔离、最近命中（正反两个方向）、`max_t` 与未知 zone、tick 前就能打静态体、despawn 后查询立刻为空、tick 后射线跟着 body 走；另加 1 条 spatial 单测锁住“从网格外进入”。
+
+#### 5.51.4 缺口
+
+- 静态体没有删除 API，也没有稳定 id；`Static(u32)` 仍然是插入下标。
+- 每次查询分配一个 `Vec`，没有 `query_into` 或迭代器；高频 AI 视线查询需要复用缓冲。
+- 没有 layer / mask 过滤，也不分 solid / sensor；触发器仍然是单独一套。
+- 只支持 AABB，没有三角形网格或高度场；`t` 是 `f32`，毫米级大坐标下精度有限。
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。

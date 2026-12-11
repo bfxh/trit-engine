@@ -37,7 +37,7 @@
 | L1 | `trit-view-adapter` | `SceneFrame` 快照与 `ViewBackend` 契约 | kernel | 谁填充快照、谁画它 |
 | L1 | `trit-input` | `InputFrame`、`InputSource`、队列与折叠 | 无（只用外部 `lssmj-view` 的按键/指针类型） | 帧循环、渲染器、快照 |
 | L2 | `trit-sim` | body 表、扫掠响应、动量交换、步末接触观察 | spatial | 帧循环、像素、检查器 |
-| L2 | `trit-world` | zone（场景）、body、静态体、触发器、接触边沿、每 tick 重建的网格 | sim · spatial | 帧循环、渲染器、快照 |
+| L2 | `trit-world` | zone（场景）、body、静态体、触发器、接触边沿、空间查询、每 tick 重建的网格 | sim · spatial | 帧循环、渲染器、快照 |
 | L3 | `trit-runtime` | 帧循环、状态机、固定步、提交、输入接 tick、拥有世界 | kernel · latency · view-adapter · input · world（生产）/ sim · check（仅测试） | 像素怎么来、按键从哪个设备来 |
 | L3 | `trit-check` | 只看位置的场景体检（可接调用方的体表，也可接循环拥有的世界） | spatial · world | 帧循环、渲染器、怎么 tick |
 | L3 | `trit-store` | Journal / Snapshot / CAS / GC | kernel | 帧内的一切 |
@@ -196,6 +196,13 @@ Boot ──► Running ──► Paused
 - **`trit-sim`**（L2）：只给 `Contact` / `ContactOther` 加了 `Ord`（排序键），求解路径一行没改。
 - **没有新层、没有新依赖**：`Runtime` 仍不知道接触；触发器与接触边沿都归 world，游戏逻辑在 runtime 之上读。
 - **关闭即清历史**：`with_contacts(false)` 清 `prev_contacts` 与事件，再打开从 `Begin` 重新开始；不会出现凭空 `End`。
+
+## 7.12 M1.73 实际动了什么：查询是 world 的读出口
+
+- **`trit-world`**（L2）：`overlaps` 查 body 网格 + zone 自己的 static 网格；`raycast` 让两张网格各走一次 DDA 再取近者；`HitTarget` / `ZoneOverlap` / `RayHit` 都在 world 定义。
+- **`trit-spatial`**（L2）：`Grid::raycast` 现在会把起点在包围盒外的射线裁进来；这是修 bug，不是新层。
+- **`despawn` 立即重建 body 网格**：查询不能读到已经删掉的 body；tick 仍然是全量重建。
+- **没有新依赖**：`Runtime` 不知道查询存在；游戏逻辑在 runtime 之上读 world，渲染器仍然只拿 `Body`。
 
 ## 8. 新增一个 crate 的清单
 

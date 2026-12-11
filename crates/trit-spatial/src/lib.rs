@@ -390,10 +390,43 @@ impl Grid {
             ray.origin[1] as f32,
             ray.origin[2] as f32,
         ];
+        let bounds = self.bounds?;
+        // Clip to the grid: a ray that starts outside it (a shot from a camera
+        // far above the level, a line of sight from another room) must still
+        // enter the DDA at the boundary instead of breaking on the first cell.
+        let mut enter = f32::NEG_INFINITY;
+        let mut exit = f32::INFINITY;
+        for axis in 0..3 {
+            let d = ray.dir[axis];
+            if d == 0.0 {
+                if origin[axis] < bounds.min[axis] as f32 || origin[axis] > bounds.max[axis] as f32
+                {
+                    return None;
+                }
+                continue;
+            }
+            let inverse = 1.0 / d;
+            let mut near = (bounds.min[axis] as f32 - origin[axis]) * inverse;
+            let mut far = (bounds.max[axis] as f32 - origin[axis]) * inverse;
+            if near > far {
+                std::mem::swap(&mut near, &mut far);
+            }
+            enter = enter.max(near);
+            exit = exit.min(far);
+        }
+        if enter > exit || exit < 0.0 || enter > max_t {
+            return None;
+        }
+        let start_t = enter.max(0.0);
+        let entry = [
+            origin[0] + ray.dir[0] * start_t,
+            origin[1] + ray.dir[1] * start_t,
+            origin[2] + ray.dir[2] * start_t,
+        ];
         let mut cell = [
-            (origin[0] / cell_mm).floor() as i64,
-            (origin[1] / cell_mm).floor() as i64,
-            (origin[2] / cell_mm).floor() as i64,
+            (entry[0] / cell_mm).floor() as i64,
+            (entry[1] / cell_mm).floor() as i64,
+            (entry[2] / cell_mm).floor() as i64,
         ];
         let mut step = [0i64; 3];
         let mut t_max = [f32::INFINITY; 3];
@@ -413,7 +446,6 @@ impl Grid {
             t_delta[axis] = cell_mm / d.abs();
         }
 
-        let bounds = self.bounds?;
         let lo_cell = [
             bounds.min[0].div_euclid(self.cell_mm),
             bounds.min[1].div_euclid(self.cell_mm),
@@ -982,6 +1014,23 @@ mod tests {
                 (brute, walked) => panic!("brute {brute:?} vs grid {walked:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_ray_from_outside_the_grid_still_enters_it() {
+        let mut grid = Grid::new(1_000);
+        let id = grid.insert(Aabb::cube([0, 0, 0], 500));
+
+        let from_left = Ray::new([-5_000, 0, 0], [1.0, 0.0, 0.0]);
+        let (hit, t) = grid.raycast(&from_left, 10_000.0).expect("enters the grid");
+        assert_eq!(hit, id);
+        assert!((t - 4_500.0).abs() < 1e-3, "t = {t}");
+
+        // The same ray, but stopping before the box, must not hit.
+        assert!(grid.raycast(&from_left, 4_000.0).is_none());
+        // A ray that misses the grid entirely.
+        let away = Ray::new([-5_000, 0, 0], [0.0, 1.0, 0.0]);
+        assert!(grid.raycast(&away, 10_000.0).is_none());
     }
 
     #[test]

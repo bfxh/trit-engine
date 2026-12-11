@@ -28,7 +28,46 @@ use std::collections::HashMap;
 
 pub use trit_sim::{Contact, ContactOther};
 use trit_sim::{Sim, SpaceStats, StepStats};
-use trit_spatial::{Aabb, Grid};
+use trit_spatial::Grid;
+pub use trit_spatial::{Aabb, Ray};
+
+/// One side of a world query: a body id or a static box's insertion index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HitTarget {
+    /// A body, by its world-wide id.
+    Body(u64),
+    /// A static box, by its order in [`Zone::statics`].
+    Static(u32),
+}
+
+/// Boxes a [`World::overlaps`] query touched in one zone.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ZoneOverlap {
+    /// The zone that was queried.
+    pub zone: u64,
+    /// Body ids, in body-table order.
+    pub bodies: Vec<u64>,
+    /// Static indices, in insertion order.
+    pub statics: Vec<u32>,
+}
+
+impl ZoneOverlap {
+    /// Whether the query touched nothing.
+    pub fn is_empty(&self) -> bool {
+        self.bodies.is_empty() && self.statics.is_empty()
+    }
+}
+
+/// The nearest box a [`World::raycast`] hit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RayHit {
+    /// The zone that was queried.
+    pub zone: u64,
+    /// What was hit.
+    pub target: HitTarget,
+    /// Distance along the ray's direction; millimetres for a unit direction.
+    pub t: f32,
+}
 
 /// The world: zones, their statics, their bodies.
 ///
@@ -65,6 +104,9 @@ pub struct Zone {
     bodies: Vec<Body>,
     statics: Vec<Aabb>,
     grid: Grid,
+    /// Static boxes, for queries that must not wait for a tick. The solver has
+    /// its own copy; this one only serves [`World::overlaps`] / [`World::raycast`].
+    static_grid: Grid,
 }
 
 /// A body the world owns.
@@ -322,6 +364,70 @@ impl World {
         &self.contacts
     }
 
+    /// Every body and static box whose AABB overlaps `query` in `zone`.
+    ///
+    /// Bodies go through the zone's body grid; statics through the zone's own
+    /// static grid, so neither waits for a tick. Empty for an unknown zone.
+    /// Results are indices into the body table / static list, not copies.
+    pub fn overlaps(&self, zone: u64, query: Aabb) -> ZoneOverlap {
+        let Some(zone_ref) = self.zone(zone) else {
+            return ZoneOverlap {
+                zone,
+                ..ZoneOverlap::default()
+            };
+        };
+        let bodies = zone_ref
+            .grid
+            .query(query)
+            .into_iter()
+            .filter_map(|index| zone_ref.bodies.get(index as usize).map(|body| body.id))
+            .collect();
+        let statics = zone_ref
+            .static_grid
+            .query(query)
+            .into_iter()
+            .filter(|&index| (index as usize) < zone_ref.statics.len())
+            .collect();
+        ZoneOverlap {
+            zone,
+            bodies,
+            statics,
+        }
+    }
+
+    /// The nearest body or static box along `ray` in `zone`, within `max_t`.
+    ///
+    /// Both sides are grid marches (3D DDA), so an empty stretch costs cells,
+    /// not boxes. Ties go to the body: a body standing exactly on a wall is
+    /// still the thing the ray hit first. `t` is in the ray direction's units,
+    /// millimetres for a unit direction / [`Ray::through`].
+    pub fn raycast(&self, zone: u64, ray: &Ray, max_t: f32) -> Option<RayHit> {
+        let zone_ref = self.zone(zone)?;
+        let body = zone_ref
+            .grid
+            .raycast(ray, max_t)
+            .and_then(|(index, t)| zone_ref.bodies.get(index as usize).map(|body| (body.id, t)));
+        let wall = zone_ref.static_grid.raycast(ray, max_t);
+        match (body, wall) {
+            (Some((_, t)), Some((index, wall_t))) if wall_t < t => Some(RayHit {
+                zone,
+                target: HitTarget::Static(index),
+                t: wall_t,
+            }),
+            (Some((id, t)), _) => Some(RayHit {
+                zone,
+                target: HitTarget::Body(id),
+                t,
+            }),
+            (None, Some((index, t))) => Some(RayHit {
+                zone,
+                target: HitTarget::Static(index),
+                t,
+            }),
+            (None, None) => None,
+        }
+    }
+
     /// Begin / Stay / End edges produced by the most recent [`World::tick`].
     ///
     /// One event per pair per tick, ordered by `(space, body, other)`. Like
@@ -352,6 +458,7 @@ impl World {
             bodies: Vec::new(),
             statics: Vec::new(),
             grid: Grid::new(self.cell_mm),
+            static_grid: Grid::new(self.cell_mm),
         });
         self.zones.last_mut().expect("just pushed")
     }
@@ -388,7 +495,11 @@ impl World {
 
     /// Add a static box to `zone` (created on demand).
     pub fn add_static(&mut self, zone: u64, aabb: Aabb) {
-        self.zone_mut(zone).statics.push(aabb);
+        {
+            let zone_ref = self.zone_mut(zone);
+            zone_ref.statics.push(aabb);
+            zone_ref.static_grid.insert(aabb);
+        }
         // The zone's list is for gameplay queries; the solver keeps its own copy
         // in the static grid. Forgetting this line is exactly the bug the wall
         // test caught: the body sailed through at 3.4 m.
@@ -487,7 +598,19 @@ impl World {
             return false;
         }
         self.sim.space_mut(zone).remove_body(id);
+        // Queries read the body grid; leaving the dead box there would hand out
+        // an index that no longer exists until the next tick rebuild.
+        self.rebuild_body_grid(zone);
         true
+    }
+
+    fn rebuild_body_grid(&mut self, zone: u64) {
+        if let Some(zone) = self.zones.iter_mut().find(|z| z.id == zone) {
+            zone.grid.clear();
+            for body in &zone.bodies {
+                zone.grid.insert(body.aabb());
+            }
+        }
     }
 
     /// Set a body's velocity by id.
