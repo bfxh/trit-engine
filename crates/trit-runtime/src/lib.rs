@@ -47,7 +47,7 @@ mod state;
 pub use pacing::{PaceReport, Pacer, Pacing};
 pub use state::{GameState, StateMachine, TransitionError};
 pub use trit_input::{InputFrame as FrameInput, InputSource as FrameInputSource};
-pub use trit_world::{Body, SceneError, World, WorldSet};
+pub use trit_world::{Body, LevelPack, PackError, SceneError, World, WorldSet};
 
 use trit_input::{InputFrame, InputSource};
 use trit_view_adapter::{
@@ -702,6 +702,11 @@ impl Runtime {
     /// is built; only the active scene is drawn. That is the "logic runs, rendering
     /// can be switched off" split at scene level: `advance_owned_dt` ticks all of
     /// them and submits nothing.
+    /// Give the loop the scenes of a level package, ticked together.
+    pub fn with_level_pack(self, pack: LevelPack) -> Self {
+        self.with_scenes(pack.into_worlds())
+    }
+
     pub fn with_scenes(mut self, scenes: WorldSet) -> Self {
         self.scenes = scenes;
         self.active_scene = 0;

@@ -26,9 +26,11 @@
 
 use std::collections::HashMap;
 
+mod level_pack;
 mod scene_file;
 
-pub use scene_file::SceneError;
+pub use level_pack::{Asset, LevelPack, PackError};
+pub use scene_file::{SceneError, SCENE_VERSION};
 
 pub use trit_sim::{interacts, Contact, ContactOther, StaticBox, LAYER_DEFAULT};
 use trit_sim::{Sim, SpaceStats, StepStats};

@@ -320,6 +320,19 @@ Boot ──► Running ──► Paused
 - **`Runtime` 只做适配**：`attach_scene_file` 读一个世界再走 `attach_scene`，`save_scenes_file` 把当前场景集交给世界层；运行时不认识文本格式，也没有新增依赖方向。
 - **确定性优先**：全量、排序、纯文本，先让“同一世界同一串字节”成立；压缩、增量和版本迁移都是以后在这层之上加的事。
 
+
+## 7.25 M1.89 实际动了什么：包在世界之上，升级在解析器里
+
+关卡包不是一个更大的世界，而是世界的目录约定：
+
+- **manifest 归包层**：场景顺序、包级 tick、外部资源引用写在 `trit-pack 1`；每个场景仍是独立的世界文件，`World::load_scene` 不需要知道包存在。
+- **升级在解析器**：`trit-world 1` 与 `2` 都由 `World::from_scene_text` 读入，v1 在内存里补成当前形状，下一次保存写 v2。调用方、Runtime、体检都不需要版本分支。
+- **v2 多出来的是空 zone**：`zone` 记录让没有实体的场景也能存；这是格式升级的真实理由，不是为了改版本号而改。
+- **资源只到引用**：包记录 `name -> relative path`，检查存在性由 `missing_assets` 回答；字节的复制、导入和流式加载属于资源层，包层不碰。
+- **不覆盖非空目录**：保存拒绝混合旧包，避免 manifest 与残留场景文件不一致；这是包层的保守规则，不是世界层的。
+- **Runtime 仍是适配器**：`with_level_pack` 只把包里的 `WorldSet` 交出去，帧循环不认识 manifest，也不认识资源。
+
+
 ## 8. 新增一个 crate 的清单
 
 1. 在 `crates/trit-runtime/tests/layers.rs` 的 `ALLOWED` 里加一行（写清它允许依赖谁）。

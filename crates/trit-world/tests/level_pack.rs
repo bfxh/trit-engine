@@ -1,0 +1,133 @@
+//! Level packages: manifest, scene files, asset references, version migration.
+
+use std::path::{Path, PathBuf};
+
+use trit_spatial::Aabb;
+use trit_world::{LevelPack, PackError, World};
+
+const DT: u64 = 16_666_667;
+
+fn cube(center: [i64; 3], half: i64) -> Aabb {
+    Aabb::new(
+        [center[0] - half, center[1] - half, center[2] - half],
+        [center[0] + half, center[1] + half, center[2] + half],
+    )
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("trit-pack-{}-{tag}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    dir
+}
+
+fn write(path: impl AsRef<Path>, text: &str) {
+    std::fs::create_dir_all(path.as_ref().parent().expect("parent")).expect("mkdir");
+    std::fs::write(path, text).expect("write");
+}
+
+#[test]
+fn a_pack_round_trips_scenes_assets_and_ticks() {
+    let mut pack = LevelPack::new("demo-level");
+    pack.add_asset("crate", "assets/crate.glb").expect("asset");
+    for scene in 0..3 {
+        let mut world = World::new(2_000);
+        if scene > 0 {
+            world.spawn(1, cube([scene * 1_000, 100, 0], 100), [10, 0, 0], 1);
+        }
+        pack.add_world(world).expect("scene");
+    }
+    pack.worlds_mut().tick(DT);
+
+    let dir = temp_dir("roundtrip");
+    pack.save(&dir).expect("save");
+    assert_eq!(pack.missing_assets(&dir).len(), 1, "asset is a reference");
+    write(dir.join("assets/crate.glb"), "glb");
+    assert!(pack.missing_assets(&dir).is_empty());
+    assert!(pack.asset_path(&dir, "crate").expect("path").is_file());
+
+    let loaded = LevelPack::load(&dir).expect("load");
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(loaded.name(), "demo-level");
+    assert_eq!(loaded.scene_files(), pack.scene_files());
+    assert_eq!(loaded.assets(), pack.assets());
+    assert_eq!(loaded.worlds().len(), 3);
+    assert_eq!(loaded.worlds().ticks(), 1);
+    assert_eq!(loaded.worlds().body_count(), 2);
+    assert_eq!(
+        loaded.manifest_text().unwrap(),
+        pack.manifest_text().unwrap()
+    );
+}
+
+#[test]
+fn a_package_loads_version_one_scenes_and_upgrades_on_save() {
+    let dir = temp_dir("v1");
+    write(
+        dir.join("level.manifest"),
+        "trit-pack 1\nname legacy\nticks 7\nscene scenes/old.trit\nend\n",
+    );
+    write(
+        dir.join("scenes/old.trit"),
+        "trit-world 1\ncell_mm 2000\nticks 3\nnext 2 1 1\n\
+body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0\nend\n",
+    );
+
+    let pack = LevelPack::load(&dir).expect("load legacy package");
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(pack.worlds().ticks(), 7, "the package owns the game tick");
+    let world = pack.worlds().get(0).expect("scene");
+    assert_eq!(world.ticks(), 3);
+    assert_eq!(world.body_count(), 1);
+    let upgraded = world.to_scene_text();
+    assert!(upgraded.starts_with("trit-world 2\n"), "{upgraded}");
+    assert!(upgraded.contains("zone 1\n"), "{upgraded}");
+}
+
+#[test]
+fn a_manifest_cannot_escape_the_package_or_repeat_names() {
+    let dir = temp_dir("bad");
+    write(
+        dir.join("level.manifest"),
+        "trit-pack 1\nname bad\nticks 0\nscene ../outside.trit\nend\n",
+    );
+    let error = LevelPack::load(&dir).expect_err("escaping path");
+    assert!(format!("{error}").contains("relative"), "{error}");
+
+    write(
+        dir.join("level.manifest"),
+        "trit-pack 1\nname bad\nticks 0\n\
+asset crate assets/a.glb\nasset crate assets/b.glb\nend\n",
+    );
+    let error = LevelPack::load(&dir).expect_err("duplicate asset");
+    assert!(
+        format!("{error}").contains("duplicate asset name"),
+        "{error}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn save_refuses_a_non_empty_directory() {
+    let dir = temp_dir("not-empty");
+    write(dir.join("keep.txt"), "keep");
+    let pack = LevelPack::new("x");
+    let error = pack.save(&dir).expect_err("non-empty");
+    assert!(matches!(error, PackError::NotEmpty(_)), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("keep.txt")).unwrap(),
+        "keep"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn adding_bad_paths_is_rejected_before_they_reach_a_file() {
+    let mut pack = LevelPack::new("x");
+    assert!(pack.add_asset("crate", "../crate.glb").is_err());
+    assert!(pack.add_asset("crate", "assets/crate.glb").is_ok());
+    assert!(pack.add_asset("crate", "assets/other.glb").is_err());
+    assert!(pack.add_world(World::new(2_000)).is_ok());
+    assert!(pack
+        .add_scene_file(World::new(2_000), "scenes/../x.trit")
+        .is_err());
+}

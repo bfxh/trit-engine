@@ -3506,6 +3506,22 @@ M1.85 让循环拥有八个场景，但只给了一个 `active_scene: usize`—�
 
 
 
+#### 5.67 M1.89：关卡包与版本迁移——包是目录，升级在解析器
+
+M1.88 让一个世界能存成文件，但一个关卡通常不止一个场景，外部资源也不该被塞进世界文本；同时“格式 v1”一旦发出去，就必须有读旧文件的路。
+
+- **世界格式 v2**：新增 `zone <id>` 记录，把没有 body、只有触发器或只有边界的空场景也写下来。`trit-world 1` 仍然能读（旧文件没有 `zone` 行，实体出现时隐式建 zone），下一次保存写 `trit-world 2`。迁移发生在解析器里，调用方不需要知道版本。
+- **包是目录**：`level.manifest` 是 `trit-pack 1`，记录 `name`、包级 `ticks`、若干 `asset <name> <relative path>` 和按顺序排列的 `scene <relative path>`。场景文件仍是独立的世界文本，可以单独 `World::load_scene`。
+- **路径只许在包内**：manifest 里的场景和资源路径必须是相对路径、用 `/`、不含 `.` / `..` / 绝对路径，也不能是 manifest 自身；读取时先校验，再碰文件。`save` 拒绝写进非空目录——覆盖旧包会留下 manifest 不再引用的旧场景文件，失败比悄悄留垃圾好。
+- **资源是引用，不是字节**：`LevelPack::missing_assets(dir)` 按包目录检查哪些引用不存在，`asset_path` 给出绝对路径；复制、导入、流式加载属于编辑器/资源层，包层不搬字节。
+- **接进循环**：`Runtime::with_level_pack(pack)` 等价于 `with_scenes(pack.into_worlds())`，包只负责把场景集准备好，帧循环仍按原来的规则 tick 全部、只画 active。
+- **demo**：三场景、12 body、3 个场景文件、manifest **147 字节**；写资源前 `missing_assets` 报 1，补上占位文件后归 0；载入后包 tick 与每个世界自己的 tick 分开保留，再跑 10 tick 逐场景逐 body 相同。
+
+**测试账**：+6 世界（v1 读入后升到 v2 且空 zone 保留、包往返场景/资源/包 tick、旧包里的 v1 场景载入后升级、路径逃逸/重复资源名拒绝、非空目录拒绝保存、坏路径在落盘前拒绝）+ 1 runtime（`with_level_pack` 后场景集照常 tick），默认 **474 → 481**、sqlite **479 → 486**。
+
+**缺口**：资源引用只在包级，body / 静态体还没有逐实体 asset 字段；manifest 只有 v1，场景只有 v1→v2 这一条迁移；保存不是事务，写一半失败会留下半个包；没有二进制 / 压缩 / 资源导入。
+
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。

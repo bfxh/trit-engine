@@ -18,7 +18,15 @@ use trit_spatial::Aabb;
 
 use crate::{Body, Platform, StaticBox, Trigger, World, WorldSet};
 
-const WORLD_HEADER: &str = "trit-world 1";
+const WORLD_HEADER_V1: &str = "trit-world 1";
+const WORLD_HEADER_V2: &str = "trit-world 2";
+
+/// Current world scene-text version written by [`World::to_scene_text`].
+///
+/// Version 2 adds explicit `zone` records, so an empty zone (one with only a
+/// trigger or only a bounds rule) survives a save. Version 1 files still load;
+/// the next save writes version 2.
+pub const SCENE_VERSION: u32 = 2;
 const SET_HEADER: &str = "trit-scenes 1";
 
 /// Why a scene file could not be read or written.
@@ -208,7 +216,7 @@ impl World {
     /// body after a load cannot reuse a live id.
     pub fn to_scene_text(&self) -> String {
         let mut out = String::new();
-        let _ = writeln!(out, "{WORLD_HEADER}");
+        let _ = writeln!(out, "{WORLD_HEADER_V2}");
         write_world_lines(self, &mut out);
         out
     }
@@ -219,8 +227,11 @@ impl World {
         let (line, header) = reader
             .next()
             .ok_or_else(|| parse_error(1, "empty scene file"))?;
-        if header != WORLD_HEADER {
-            return Err(parse_error(line, format!("expected `{WORLD_HEADER}`")));
+        if header != WORLD_HEADER_V1 && header != WORLD_HEADER_V2 {
+            return Err(parse_error(
+                line,
+                format!("expected `{WORLD_HEADER_V1}` or `{WORLD_HEADER_V2}`"),
+            ));
         }
         let world = parse_world(&mut reader, line)?;
         if let Some((line, trailing)) = reader.next() {
@@ -327,6 +338,12 @@ fn write_world_lines(world: &World, out: &mut String) {
         "next {} {} {}",
         world.next_body, world.next_static, world.next_trigger
     );
+
+    let mut zone_ids: Vec<u64> = world.zones().iter().map(|zone| zone.id()).collect();
+    zone_ids.sort_unstable();
+    for zone in zone_ids {
+        let _ = writeln!(out, "zone {zone}");
+    }
 
     let mut bodies: Vec<(u64, &Body)> = world
         .zones()
@@ -475,6 +492,17 @@ fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World, SceneErro
             .ok_or_else(|| parse_error(line, "missing `end`"))?;
         let fields = tokens(text);
         match fields[0] {
+            "zone" => {
+                expect(&fields, 2, line)?;
+                let id = u64_at(&fields, 1, line, "zone id")?;
+                if id == 0 {
+                    return Err(parse_error(line, "zone id starts at 1"));
+                }
+                if world.zone(id).is_some() {
+                    return Err(parse_error(line, format!("duplicate zone {id}")));
+                }
+                world.zone_mut(id);
+            }
             "body" => {
                 expect(&fields, 19, line)?;
                 let zone = u64_at(&fields, 1, line, "zone")?;

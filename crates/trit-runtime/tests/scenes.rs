@@ -5,7 +5,7 @@
 //! scene and draws nothing. Scenes must not steal each other's tick count.
 
 use trit_kernel::prelude::*;
-use trit_runtime::{Runtime, RuntimeError, SceneId};
+use trit_runtime::{LevelPack, Runtime, RuntimeError, SceneId};
 use trit_spatial::Aabb;
 use trit_view_adapter::{
     FrameOutput, HashBackend, InputEvent, PointerSample, SceneFrame, ViewBackend, ViewError,
@@ -273,4 +273,22 @@ fn a_scene_can_come_from_and_go_back_to_a_file() {
     std::fs::remove_file(&path).ok();
     assert_eq!(reloaded.len(), 1);
     assert_eq!(reloaded.get(0).expect("scene").to_scene_text(), text);
+}
+
+#[test]
+fn a_level_pack_can_seed_the_loop() {
+    let mut pack = LevelPack::new("demo");
+    pack.add_world(scene(1)).expect("scene 0");
+    pack.add_world(scene(3)).expect("scene 1");
+    let mut rt = runtime().with_level_pack(pack);
+    assert_eq!(rt.scene_count(), 2);
+    let ids = rt.scene_ids().to_vec();
+    assert_eq!(rt.scene(ids[0]).expect("scene 0").body_count(), 1);
+    assert_eq!(rt.scene(ids[1]).expect("scene 1").body_count(), 3);
+
+    let mut backend = Counting::default();
+    rt.advance_owned_dt(&mut backend, FRAME_NS).expect("logic");
+    assert_eq!(rt.scene(ids[0]).expect("scene 0").ticks(), 1);
+    assert_eq!(rt.scene(ids[1]).expect("scene 1").ticks(), 1);
+    assert_eq!(rt.rendered_frames(), 0, "logic-only draws nothing");
 }
