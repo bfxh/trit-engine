@@ -2,3 +2,6 @@
 /lean/.lake
 *.olean
 /threaded.ppm
+
+# Windows drive-letter target dirs must never be committed (see .cargo/config.toml).
+/D:/

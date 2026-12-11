@@ -47,7 +47,7 @@ mod state;
 pub use pacing::{PaceReport, Pacer, Pacing};
 pub use state::{GameState, StateMachine, TransitionError};
 pub use trit_input::{InputFrame as FrameInput, InputSource as FrameInputSource};
-pub use trit_world::{Body, World};
+pub use trit_world::{Body, World, WorldSet};
 
 use trit_input::{InputFrame, InputSource};
 use trit_view_adapter::{
@@ -172,7 +172,10 @@ impl fmt::Display for RuntimeError {
             Self::Adapter(error) => write!(f, "adapter: {error}"),
             Self::Trace(error) => write!(f, "trace: {error}"),
             Self::State(state) => write!(f, "frame refused: the loop is {}", state.name()),
-            Self::NoWorld => write!(f, "no world: call Runtime::with_world first"),
+            Self::NoWorld => write!(
+                f,
+                "no world: call Runtime::with_world or attach_scene first"
+            ),
         }
     }
 }
@@ -234,9 +237,11 @@ pub struct Runtime {
     /// What the game is doing. Defaults to [`GameState::Running`] so a bare loop
     /// behaves exactly as it did before this existed.
     state: StateMachine,
-    /// The world the loop owns, if any. When present it is ticked once per fixed
-    /// step and its bodies are what the frame draws.
-    world: Option<World>,
+    /// The scenes the loop owns. Every scene is ticked once per fixed step; the
+    /// frame's instances are built from the active one.
+    scenes: WorldSet,
+    /// Scene the render path draws. Logic always ticks every scene.
+    active_scene: usize,
     /// Input pushed by the caller for the next frame (see [`Runtime::frame_with_input`]).
     supplied: Option<InputFrame>,
     /// Pointer sample of that frame, held until the late latch after the tick.
@@ -280,7 +285,8 @@ impl Runtime {
             rendered_frames: 0,
             skipped_frames: 0,
             state: StateMachine::new(),
-            world: None,
+            scenes: WorldSet::new(),
+            active_scene: 0,
             supplied: None,
             supplied_pointer: None,
         }
@@ -643,26 +649,95 @@ impl Runtime {
         self
     }
 
-    /// Give the loop a world to own.
+    /// Give the loop a single world to own (scene 0).
     ///
     /// With a world the loop ticks it once per fixed step and builds the frame's
     /// instances from its bodies, so the caller no longer passes a body list. The
     /// instance pair handed to the renderer is `(prev_center, center)` from before
     /// this frame's steps: one frame of latency, which is exactly the pair the
     /// interpolating renderer wants.
-    pub fn with_world(mut self, world: World) -> Self {
-        self.world = Some(world);
+    pub fn with_world(self, world: World) -> Self {
+        let mut scenes = WorldSet::new();
+        scenes.add(world);
+        self.with_scenes(scenes)
+    }
+
+    /// Give the loop several scenes, ticked together.
+    ///
+    /// Every scene is ticked once per fixed step, in load order, before the frame
+    /// is built; only [`Runtime::active_scene`] is drawn. That is the "logic runs,
+    /// rendering can be switched off" split at scene level: `advance_owned_dt`
+    /// ticks all of them and submits nothing.
+    pub fn with_scenes(mut self, scenes: WorldSet) -> Self {
+        self.scenes = scenes;
+        self.active_scene = 0;
         self
     }
 
-    /// The owned world, if there is one.
-    pub fn world(&self) -> Option<&World> {
-        self.world.as_ref()
+    /// Adopt one more scene, returning its index. It is not made active.
+    pub fn attach_scene(&mut self, world: World) -> usize {
+        let index = self.scenes.add(world);
+        if self.scenes.len() == 1 {
+            self.active_scene = 0;
+        }
+        index
     }
 
-    /// The owned world, mutably (spawning, statics, velocities).
+    /// The scene set the loop owns.
+    pub fn scenes(&self) -> &WorldSet {
+        &self.scenes
+    }
+
+    /// The scene set, mutably. Changing the set must not leave
+    /// [`Runtime::active_scene`] pointing past the end; it is clamped on the next
+    /// render.
+    pub fn scenes_mut(&mut self) -> &mut WorldSet {
+        &mut self.scenes
+    }
+
+    /// One scene by index.
+    pub fn scene(&self, index: usize) -> Option<&World> {
+        self.scenes.get(index)
+    }
+
+    /// One scene by index, mutably (spawning, statics, velocities).
+    pub fn scene_mut(&mut self, index: usize) -> Option<&mut World> {
+        self.scenes.get_mut(index)
+    }
+
+    /// Scenes the loop owns.
+    pub fn scene_count(&self) -> usize {
+        self.scenes.len()
+    }
+
+    /// Scene the render path draws.
+    pub fn active_scene(&self) -> usize {
+        self.active_scene
+    }
+
+    /// Choose the scene the render path draws. `false` means the index is out of
+    /// range; the previous choice stays.
+    pub fn set_active_scene(&mut self, index: usize) -> bool {
+        if index < self.scenes.len() {
+            self.active_scene = index;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The active scene, if there is one.
+    ///
+    /// Kept as the single-world name: a loop built with [`Runtime::with_world`] has
+    /// exactly one scene, so this is that world.
+    pub fn world(&self) -> Option<&World> {
+        self.scenes.get(self.active_scene)
+    }
+
+    /// The active scene, mutably.
     pub fn world_mut(&mut self) -> Option<&mut World> {
-        self.world.as_mut()
+        let index = self.active_scene;
+        self.scenes.get_mut(index)
     }
 
     /// One frame driven by the owned world: tick it, draw its bodies.
@@ -689,16 +764,16 @@ impl Runtime {
         dt_ns: u64,
         mut simulate: S,
     ) -> Result<Option<FrameOutcome>, RuntimeError> {
-        if self.world.is_none() {
+        if self.scenes.is_empty() {
             return Err(RuntimeError::NoWorld);
         }
         let instances = self.owned_instances(asset);
-        let mut world = self.world.take().ok_or(RuntimeError::NoWorld)?;
+        let mut scenes = std::mem::take(&mut self.scenes);
         let result = self.frame_with_dt(backend, &instances, clear_rgba, dt_ns, |camera, step| {
-            world.tick(step.dt_ns);
+            scenes.tick(step.dt_ns);
             simulate(camera, step);
         });
-        self.world = Some(world);
+        self.scenes = scenes;
         result
     }
 
@@ -708,17 +783,24 @@ impl Runtime {
         backend: &mut B,
         dt_ns: u64,
     ) -> Result<LogicOutcome, RuntimeError> {
-        let mut world = self.world.take().ok_or(RuntimeError::NoWorld)?;
+        if self.scenes.is_empty() {
+            return Err(RuntimeError::NoWorld);
+        }
+        let mut scenes = std::mem::take(&mut self.scenes);
         let outcome = self.advance_with_dt(backend, dt_ns, |_, step| {
-            world.tick(step.dt_ns);
+            scenes.tick(step.dt_ns);
         });
-        self.world = Some(world);
+        self.scenes = scenes;
         Ok(outcome)
     }
 
     /// One instance per body, in zone order, in the world's frame.
     fn owned_instances(&self, asset: u64) -> Vec<InstanceSpec> {
-        let Some(world) = self.world.as_ref() else {
+        let Some(world) = self
+            .scenes
+            .get(self.active_scene)
+            .or_else(|| self.scenes.get(0))
+        else {
             return Vec::new();
         };
         let frame = self.camera.frame;

@@ -3445,6 +3445,21 @@ checker: 8 reports in one pass, dirty scenes [5]
 
 **缺口**：`WorldSet` 还没有和 `Runtime` 接上（帧循环仍只拥有一个 `World`）；`Checker` 的轮转入口 `observe_next` 仍只覆盖单世界，多场景轮转要做 `(scene, zone)` 游标；`SceneGate` 的“每场景预算”（时间/内存）没有，只有计数；场景装卸（`remove_scene`）会打乱索引，现在没有。
 
+#### 5.63 M1.85：帧循环拥有场景集——逻辑全 tick，渲染只画一个
+
+M1.84 让世界能拥有多场景，但 `Runtime` 仍只有一个 `World`：八个场景要由调用方轮流喂，帧循环没有“同一帧”的概念。这一节把所有权换掉，而不是加一个并行入口。
+
+- `Runtime` 的 `world: Option<World>` 换成 `scenes: WorldSet` + `active_scene: usize`。`with_world(world)` 仍然可用（等于只有一个场景，scene 0）；新增 `with_scenes(set)` / `attach_scene(world) -> usize` / `scenes()` / `scenes_mut()` / `scene(i)` / `scene_mut(i)` / `scene_count()` / `active_scene()` / `set_active_scene(i) -> bool`。`world()` / `world_mut()` 保留为“当前 active 场景”的名字，单场景代码逐字不变。
+- **一次 step，所有场景各 tick 一次**：`frame_owned_dt` 与 `advance_owned_dt` 都把 `WorldSet` 取出来，step 闭包里调 `set.tick(step.dt_ns)`，再放回。`set.ticks()` 与每个场景的 `ticks()` 相等（测试钉住 30 帧后 8 个场景都是 30）。
+- **渲染只画 active 场景**：`owned_instances` 从 active 场景建实例；`set_active_scene` 越界返回 `false`、不改选择，下一条渲染走 `get(active).or(get(0))` 兜底。逻辑从不跳过任何场景——关渲染走 `advance_owned_dt`，120 帧后 8 个场景各 120 tick、`rendered_frames == 0`、backend 一次 submit 都没有。
+- 空集仍是 `RuntimeError::NoWorld`（文案改成 `with_world or attach_scene`）。
+- 这不是合成八个场景：渲染器一次只看到一个场景的实例。真正的多场景合成（分屏、画中画、过场预览）需要视图层，属于下一层的事。
+
+**测试账**：+3 runtime（每帧所有场景各 tick 一次且只画 active、logic-only 全 tick 零提交、逐个 attach 与越界切换），默认 **460 → 463**、sqlite **468**。
+
+**缺口**：没有 `remove_scene`（删场景会打乱索引，active 与外部持有的 index 都会失效）；`Gate`/`Checker` 已能一次判完 set，但 `Runtime` 仍不依赖 `trit-check`，帧后那次调用还是调用方的；一个场景一套相机，`Runtime` 只有一个 `camera`，渲染非 active 场景时相机语义未定义。
+
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。
