@@ -11,9 +11,10 @@
 //! Deliberate limits, because this is a reference and not a renderer worth
 //! optimizing:
 //!
-//! - No GPU, no swapchain, no threads: one `submit` writes one framebuffer on the
-//!   calling thread and measures how long it took, which is exactly what the
-//!   `submit` stage of the latency budget needs to know.
+//! - No GPU, no swapchain: one `submit` writes one framebuffer and measures how
+//!   long it took, which is exactly what the `submit` stage of the latency budget
+//!   needs to know. The rasterizer itself stays single-threaded; running it off
+//!   the loop thread is [`RenderThread`]'s job, not its own.
 //! - Instances are positions only (the view contract carries no orientation or
 //!   mesh): each one draws as an axis-aligned cube sized and tinted by its asset
 //!   id. Enough to see motion, occlusion and interpolation.
@@ -29,6 +30,10 @@
 //! [`Swrast::set_world_anchor`].
 
 #![forbid(unsafe_code)]
+
+mod thread;
+
+pub use thread::{now_ns, FrameSink, Handoff, RenderThread, RenderedFrame, ThreadStats};
 
 use std::f32::consts::PI;
 use std::io::{self, Write};
@@ -332,6 +337,23 @@ impl Swrast {
             }
         }
         written
+    }
+}
+
+impl FrameSink for Swrast {
+    fn size(&self) -> (u32, u32) {
+        Swrast::size(self)
+    }
+
+    /// Every pixel, so the render thread can hand a frame over without the loop
+    /// having to race the next `submit`. A 960×540 frame is 2.0 MB; the copy
+    /// happens on the worker, not on the game loop.
+    fn copy_pixels(&self) -> Option<Vec<u8>> {
+        Some(Swrast::pixels(self).to_vec())
+    }
+
+    fn set_anchor(&mut self, anchor_m: [f32; 3]) {
+        Swrast::set_world_anchor(self, anchor_m);
     }
 }
 
