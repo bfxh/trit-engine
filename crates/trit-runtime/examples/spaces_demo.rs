@@ -187,12 +187,11 @@ fn main() {
             let scene = check_world
                 .scene_mut(sim_space.space())
                 .expect("scene was added");
-            scene.bodies = bodies;
+            scene.set_bodies(bodies);
             scene.camera = Some(Camera {
                 space: sim_space.space(),
                 eye_mm: Point::new(0, 1_700, 0),
             });
-            scene.mark_dirty();
         }
 
         let mut control = Vec::with_capacity(naive.len());
@@ -213,8 +212,7 @@ fn main() {
                 .map(|(i, (now, prev))| body_of(body_id(spaces as u64, i as u64), now, prev)),
         );
         let scene = check_world.scene_mut(spaces as u64).expect("control scene");
-        scene.bodies = control;
-        scene.mark_dirty();
+        scene.set_bodies(control);
         naive_prev.clone_from(&naive);
 
         // A per-frame report only describes the last tick; the crossing that

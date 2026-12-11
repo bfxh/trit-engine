@@ -83,6 +83,17 @@ impl Scene {
         self
     }
 
+    /// Replace the body list and mark the scene dirty in one step.
+    ///
+    /// Two calls that must not be forgotten separately: assigning `bodies` and
+    /// forgetting `mark_dirty` leaves a stale report that still says "clean".
+    /// Use this from a frame loop; `mark_dirty` stays public for camera-only
+    /// changes.
+    pub fn set_bodies(&mut self, bodies: Vec<Body>) {
+        self.bodies = bodies;
+        self.mark_dirty();
+    }
+
     /// Mark the cached per-scene report stale. Call it whenever bodies or the
     /// camera moved.
     pub fn mark_dirty(&mut self) {

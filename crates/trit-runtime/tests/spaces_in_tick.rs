@@ -145,8 +145,7 @@ fn run(spaces: usize, movers: usize, ticks: u64) -> Run {
                 )
             }));
             let scene = check_world.scene_mut(space.space()).expect("scene");
-            scene.bodies = bodies;
-            scene.mark_dirty();
+            scene.set_bodies(bodies);
         }
 
         let control = spaces as u64;
@@ -171,8 +170,7 @@ fn run(spaces: usize, movers: usize, ticks: u64) -> Run {
                 .map(|(i, (now, prev))| body_of(control * 1_000_000 + i as u64, now, prev)),
         );
         let scene = check_world.scene_mut(control).expect("control scene");
-        scene.bodies = bodies;
-        scene.mark_dirty();
+        scene.set_bodies(bodies);
         naive_prev.clone_from(&naive);
 
         let report = check_world.check();

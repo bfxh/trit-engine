@@ -78,6 +78,8 @@ pub struct SpaceSim {
     rebuilds: u64,
     movers: Vec<Mover>,
     slider: Slider,
+    /// Rebuilt every step: movers move every step, so there is nothing to cache.
+    mover_grid: Grid,
 }
 
 impl SpaceSim {
@@ -90,6 +92,7 @@ impl SpaceSim {
             rebuilds: 0,
             movers: Vec::new(),
             slider: Slider::new(),
+            mover_grid: Grid::new(cell_mm),
         }
     }
 
@@ -188,7 +191,7 @@ impl SpaceSim {
     }
 
     /// Advance every mover in this space by `dt_ns`.
-    fn step(&mut self, dt_ns: u64) -> SpaceStats {
+    fn step(&mut self, dt_ns: u64, max_slides: u8, push_passes: u8) -> SpaceStats {
         self.ensure_grid();
         let mut stats = SpaceStats::default();
         let Self {
@@ -201,7 +204,7 @@ impl SpaceSim {
             let delta = scale(mover.velocity_mm_s, dt_ns);
             mover.prev = mover.body;
             mover.asked = delta;
-            mover.last = slider.slide(grid, mover.body, delta, 4);
+            mover.last = slider.slide(grid, mover.body, delta, max_slides);
             mover.body = mover.last.to;
             stats.bodies += 1;
             stats.slides += u64::from(mover.last.slides);
@@ -210,7 +213,74 @@ impl SpaceSim {
                 stats.blocked += 1;
             }
         }
+        stats.pushed = self.resolve_pushes(max_slides, push_passes);
         stats
+    }
+
+    /// Separate movers that ended the step overlapping, then push them back out
+    /// of any wall they were shoved into.
+    ///
+    /// This is **end-of-step depenetration**, not swept body-vs-body: two movers
+    /// that cross completely inside one step end the step apart and are not
+    /// pushed back. It fixes crowding (a queue bunching up, spawn-on-top) and it
+    /// is why `StepStats::pushed` is a count, not a proof of contact.
+    fn resolve_pushes(&mut self, max_slides: u8, push_passes: u8) -> u64 {
+        if self.movers.len() < 2 || push_passes == 0 {
+            return 0;
+        }
+        let mut pushed = vec![false; self.movers.len()];
+        for _ in 0..push_passes {
+            self.mover_grid.clear();
+            for mover in &self.movers {
+                self.mover_grid.insert(mover.body);
+            }
+            let pairs = self.mover_grid.pairs();
+            if pairs.is_empty() {
+                break;
+            }
+            let mut any = false;
+            for (ia, ib) in pairs {
+                let (ia, ib) = (ia as usize, ib as usize);
+                let (a, b) = (self.movers[ia].body, self.movers[ib].body);
+                let Some((depth, axis, sign)) = b.separation(&a) else {
+                    continue;
+                };
+                if depth <= 0 {
+                    continue;
+                }
+                // Half each, remainder to the later body so both always move.
+                let half = depth / 2;
+                let rest = depth - half;
+                self.movers[ib].body = shift(b, axis, sign * rest);
+                self.movers[ia].body = shift(a, axis, -sign * half);
+                pushed[ia] = true;
+                pushed[ib] = true;
+                any = true;
+            }
+            if !any {
+                break;
+            }
+        }
+        let Self {
+            grid,
+            movers,
+            slider,
+            ..
+        } = self;
+        let mut count = 0;
+        for (index, mover) in movers.iter_mut().enumerate() {
+            if !pushed[index] {
+                continue;
+            }
+            count += 1;
+            // A push can put a mover inside a wall; zero-delta slide is the
+            // depenetration pass, and it must not pretend the mover moved.
+            let clamp = slider.slide(grid, mover.body, [0; 3], max_slides);
+            mover.body = clamp.to;
+            mover.last.to = clamp.to;
+            mover.last.pushed_mm += clamp.pushed_mm;
+        }
+        count
     }
 }
 
@@ -225,6 +295,8 @@ pub struct SpaceStats {
     pub pushed_mm: i64,
     /// Movers that lost part of their requested step.
     pub blocked: u64,
+    /// Movers separated from another mover this step.
+    pub pushed: u64,
 }
 
 /// What the whole world did in one step.
@@ -240,6 +312,8 @@ pub struct StepStats {
     pub pushed_mm: i64,
     /// Movers that lost part of their requested step.
     pub blocked: u64,
+    /// Movers separated from another mover.
+    pub pushed: u64,
 }
 
 impl StepStats {
@@ -249,6 +323,7 @@ impl StepStats {
         self.slides += space.slides;
         self.pushed_mm += space.pushed_mm;
         self.blocked += space.blocked;
+        self.pushed += space.pushed;
     }
 }
 
@@ -256,6 +331,8 @@ impl StepStats {
 #[derive(Debug)]
 pub struct Sim {
     cell_mm: i64,
+    max_slides: u8,
+    push_passes: u8,
     spaces: Vec<SpaceSim>,
 }
 
@@ -264,8 +341,32 @@ impl Sim {
     pub fn new(cell_mm: i64) -> Self {
         Self {
             cell_mm: cell_mm.max(SKIN_MM * 2),
+            max_slides: 4,
+            push_passes: 2,
             spaces: Vec::new(),
         }
+    }
+
+    /// Contacts resolved per mover per step (default 4: a corner needs 2).
+    pub fn with_max_slides(mut self, max_slides: u8) -> Self {
+        self.max_slides = max_slides.max(1);
+        self
+    }
+
+    /// Overlap-resolution passes between movers per step (default 2, 0 disables).
+    pub fn with_push_passes(mut self, passes: u8) -> Self {
+        self.push_passes = passes;
+        self
+    }
+
+    /// Contacts resolved per mover per step.
+    pub fn max_slides(&self) -> u8 {
+        self.max_slides
+    }
+
+    /// Overlap-resolution passes between movers per step.
+    pub fn push_passes(&self) -> u8 {
+        self.push_passes
     }
 
     /// The space for `space`, created empty on first use.
@@ -306,10 +407,17 @@ impl Sim {
     pub fn step(&mut self, dt_ns: u64) -> StepStats {
         let mut stats = StepStats::default();
         for space in &mut self.spaces {
-            stats.add(space.step(dt_ns));
+            stats.add(space.step(dt_ns, self.max_slides, self.push_passes));
         }
         stats
     }
+}
+
+/// Move one box along one axis.
+fn shift(boxed: Aabb, axis: usize, by: i64) -> Aabb {
+    let mut delta = [0i64; 3];
+    delta[axis] = by;
+    boxed.translated(delta)
 }
 
 /// `velocity * dt` in millimetres, rounded to nearest, through i128 so a fast
@@ -435,6 +543,55 @@ mod tests {
             a.center()[0],
             b.center()[0]
         );
+    }
+
+    #[test]
+    fn movers_that_end_the_step_overlapping_are_separated() {
+        let mut sim = Sim::new(2_000);
+        // Closing at 1 200 mm per step with a 1 100 mm gap: they end ~100 mm
+        // inside each other, which depenetration has to fix.
+        sim.space_mut(1)
+            .add_body(1, Aabb::cube([0, 500, 0], 150), [72_000, 0, 0])
+            .add_body(2, Aabb::cube([1_100, 500, 0], 150), [-72_000, 0, 0]);
+        let stats = sim.step(STEP_120);
+        assert_eq!(stats.pushed, 2);
+        let a = sim.space(1).expect("space").mover(1).expect("a").body();
+        let b = sim.space(1).expect("space").mover(2).expect("b").body();
+        assert!(!a.overlaps(&b), "{:?} vs {:?}", a, b);
+        // They were already crossing when the step ended, so which one is on the
+        // left is whatever the movement did; depenetration only separates them.
+        assert_eq!(
+            (a.max[0] - b.min[0]).abs().min((b.max[0] - a.min[0]).abs()),
+            0
+        );
+    }
+
+    #[test]
+    fn without_passes_the_overlap_stays() {
+        let mut sim = Sim::new(2_000).with_push_passes(0);
+        sim.space_mut(1)
+            .add_body(1, Aabb::cube([0, 500, 0], 150), [72_000, 0, 0])
+            .add_body(2, Aabb::cube([1_100, 500, 0], 150), [-72_000, 0, 0]);
+        let stats = sim.step(STEP_120);
+        assert_eq!(stats.pushed, 0);
+        let a = sim.space(1).expect("space").mover(1).expect("a").body();
+        let b = sim.space(1).expect("space").mover(2).expect("b").body();
+        assert!(a.overlaps(&b), "no passes, still overlapping");
+    }
+
+    #[test]
+    fn a_full_crossing_inside_one_step_is_not_pushed_back() {
+        // The documented limit: depenetration sees the end of the step, not the
+        // path. Two movers that swap sides in one step end apart.
+        let mut sim = Sim::new(2_000);
+        sim.space_mut(1)
+            .add_body(1, Aabb::cube([0, 500, 0], 150), fast())
+            .add_body(2, Aabb::cube([1_000, 500, 0], 150), [-216_000, 0, 0]);
+        let stats = sim.step(STEP_120);
+        assert_eq!(stats.pushed, 0, "nothing to separate: they already passed");
+        let a = sim.space(1).expect("space").mover(1).expect("a").body();
+        let b = sim.space(1).expect("space").mover(2).expect("b").body();
+        assert!(a.center()[0] > b.center()[0], "they swapped sides");
     }
 
     #[test]

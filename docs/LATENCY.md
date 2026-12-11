@@ -2303,6 +2303,63 @@ check 用同一批盒子”之后才对上。同一段代码里还有第二个�
 - 复跑：`cargo run --release -p trit-runtime --example spaces_demo`
   （`TRIT_SPACES`、`TRIT_SPACE_MOVERS`、`TRIT_SPACE_TICKS`）。
 
+## 5.36 把上一轮的五件欠账一次收掉（M1.58）
+
+这一节不讲新算法，讲四件“知道有问题、一直留着”的事，以及一次复测。
+
+### 1. mover 互压：步末重叠消解，不是 swept 碰撞
+
+`Sim` 原来只处理 body vs 静态墙。两个 mover 挤到一起会叠着走，`check` 报 interpenetration
+也没人管。M1.58 加了 `resolve_pushes`：每步走完，用 mover 网格取重叠对（`Grid::pairs`），沿
+`Aabb::separation` 给的最省轴各退一半（余数给后者，保证两边都动），最多 `push_passes`（默认 2）
+轮；被推过的 mover 再做一次零位移 `slide`，防止被推进墙里。
+
+**它是步末消解，不是互穿检测。** 一步之内完全交叉的两条（`fast()` 对撞）结束时分居两侧、
+根本不重叠，`pushed` 是 0——测试把这个边界写死成一条用例，免得以后有人把它当碰撞用。
+代价：`StepStats::pushed` 数的是“被分开的 mover 数”，不是接触证明。
+`with_push_passes(0)` 可以关掉（关掉后重叠就留着，也有用例）。
+
+### 2. `max_slides` 不再写死 4
+
+`Sim::with_max_slides(n)`，默认 4（一个角落要 2 次），`max_slides()` 读回。角落/楔形里不够
+时，mover 会停在原地而不是穿过去——这是原有语义，现在至少可配。
+
+### 3. `Scene::set_bodies`：把“赋值但忘了 mark_dirty”消灭掉
+
+M1.53 留的坑：帧循环里 `scene.bodies = ...` 之后必须记得 `mark_dirty()`，忘一次报告就一直是
+旧的“干净”。新增 `Scene::set_bodies(Vec<Body>)` 一次做完两件事；`spaces_demo` 与
+`spaces_in_tick` 全改用它，`mark_dirty` 只留给“只动相机”的场景。
+
+### 4. `RenderThread` + 关渲染：验证了，不是“应该没问题”
+
+M1.54 写着这条路径未验证。新增 `tests/render_off_thread.rs`：真实 `RenderThread` 作 backend、
+关渲染跑 20 帧——`stats().rendered == 0`、`pending() == 0`、`try_take()` 空、tick 照常 20、
+`skipped_frames == 20`；随后打开渲染投两帧，`rendered + dropped == 2`（worker 可能用后一帧替换
+pending 的前一帧，所以账要这样记）。
+
+### 5. 复测：旧数字没坏，但有一次离群
+
+同一台 2 vCPU 上重跑 `scene_demo` 三次：稳态 **1.15 / 1.30 / 1.32 ms**、8 场景全 dirty
+**8.11 / 10.36 / 27.27 ms**。前两次与 §5.31 记录的 1.16–1.32、8.1–10.7 完全重合，第三次 27 ms
+是离群（同一次里单场景 1.35 ms 正常，只有全 dirty 那一档变慢，判断是机器争用），**不记成回归**，
+也不改 §5.31 的数字。`spatial_demo` 同理：1k 盒子建网格 + `pairs()` 今天 0.70 + 0.73 ms、
+全配对 1.52 ms，比 §5.29 记录的（1.25–1.33 / 1.29–1.36 / 1.33–1.43）整体快一档，结论“1k 盒子
+网格不赚”不变（1.43 对 1.52）。
+
+这类绝对值只在“同一台机器、同一时段”内可比，跨会话比较没有意义；比值才是结论。
+
+### Windows 复跑
+
+桌面 `scene_demo`：稳态 **0.974 ms**、8 个场景全 dirty **8.02 ms**、合并单场景 6.18 ms（§5.31 记录 1.02 / 8.39 / 6.77），复测结论一致。
+
+### 验证
+
+- `cargo test --workspace` **286**（`trit-spatial` 30 = 27 + 3 条 push 测试；`trit-swrast`
+  16 + **3** 集成 = 原 1 条 + 2 条 `render_off_thread`）、`--features trit-store/sqlite` **291**；
+  `fmt`、`clippy --all-targets` 干净。
+- 复跑：`cargo test -p trit-spatial sim::`、`cargo test -p trit-swrast --test render_off_thread`、
+  `cargo run --release -p trit-check --example scene_demo`。
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。
