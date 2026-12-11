@@ -1963,6 +1963,99 @@ scene-hop      id 100001 left scene 1, old position dropped; scene 2 teleports 0
 - 新增测试：静态场景不重查、一个 dirty 只重查一个、跨场景 100 mm 嵌入、拉远 100 mm 变干净、
   同 space 重复加载是覆盖不是叠加、卸载后重进是 hop 不是 teleport、hop 后不误报 teleport。
 
+## 5.32 M1.54 落地情况（关掉渲染，逻辑继续跑）
+
+§5.19 之后，渲染一直在循环里：`submit` + `present` 是每帧最贵的一段，光栅 9 ms 就把 120 Hz
+的 8.33 ms 预算吃掉。这一节给循环一个开关：**不画帧，但照常 tick、照常收输入、照常对时**。
+用途是加载屏、后台/服务器档、排查"慢渲染是不是把逻辑拖垮了"，以及一个正在被光栅拖到掉帧的
+场景里先把帧率救回来。
+
+### API：一个开关，两个入口
+
+- `set_render_enabled(bool) -> bool`：翻一个 bool，返回"是否真的变了"（按键切换时只在按下那帧
+  打日志）。不等待在飞的帧，每帧调也不花钱。
+- `frame_with(...) -> Result<Option<FrameOutcome>>`：游戏循环该调的那个。渲染开着就渲染，
+  关着就跑逻辑并返回 `None`。`frame_with_dt` 是同一件事的显式帧长版。
+- `advance_with` / `advance_with_dt(...) -> LogicOutcome`：只有逻辑，连接口参数里的
+  `instances` / `clear_rgba` 都没有——给服务器档或不需要渲染器的测试用。
+- `run_frame_with` 仍然是"永远渲染"的那条路（关着渲染也能拍一帧截图），`render_enabled()`
+  只影响 `frame_with`。
+- 计数：`rendered_frames()` / `skipped_frames()`。
+
+两条路共用同一段 tick 代码（`advance_world`），不是两份拷贝，所以不会漂移。
+
+### 关掉的是什么
+
+| 关掉 | 还在 |
+| --- | --- |
+| `build_snapshot`（快照构建，原本算在 `sim` 阶段里） | `drain_input`，事件排队 |
+| `build_frame` + `paste_pose`（submit） | 固定步长累加器与 `simulate` |
+| `backend.submit`（present，光栅全在这里） | 晚锁存 `poll_camera`：鼠标照常转视角 |
+| `clock` 的帧标记与 `TraceRing` 入队 | 帧 id 照样消耗（跳号 = 没画，不是没发生） |
+
+最后一条是故意的：`report()` 的分位数只统计画出来的帧，跳过帧不会用一堆 0 把 p50 稀释掉。
+
+### 数字：同一段脚本走，只差画不画
+
+`render_toggle_demo`：180 帧、960×540、120 Hz 帧 / 60 Hz 步、每步前进 50 mm；gap 臂在第
+60–119 帧关渲染。
+
+| 臂 | 画出 | 跳过 | tick | 走过 | ring 里的帧 | 循环 ns/帧 | 末帧哈希 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 一直画 | 180 | 0 | 89 | 4450 mm | 180 | 9.466 ms | `0x94db4037d53b3a40` |
+| 关 60 帧再开 | 120 | 60 | 89 | 4450 mm | 120 | 6.239 ms（均值） | 同上 |
+| 从不画 | 0 | 180 | 89 | 4450 mm | 0 | **57–84 ns** | — |
+
+- gap 臂恢复后的那一帧与"一直画"**逐像素相同**（0 px 差、哈希相同），走过的距离与 tick 数
+  也一致：跳过渲染没有动世界状态、没有多吃/少吃一步。
+- 这个 ns 级数字是"循环本身"的账（多次跑 57–84 ns）（这个 demo 的 tick 只是一次相机加法）；真实 sim 的 2 ms 要另加。
+- gap 臂的 6.24 ms 是均值：120 帧里 60 帧付 9.4 ms、60 帧付 0.06 µs。
+
+### 节拍：把光栅从预算里拿掉
+
+同一份 demo 的 paced 臂，按 120 Hz 自旋对时、模拟 2 ms 的 tick：
+
+| 臂 | 持帧 | tick | 丢步 |
+| --- | --- | --- | --- |
+| 渲染开 | 93.6–94.0 Hz（10.6–10.7 ms/帧，超预算） | 115 | 0 |
+| 渲染关 | **120.7 Hz**（8.29 ms/帧） | 90 | 0 |
+
+把 sim 调到 14 ms（已接近 16.7 ms 的步长）就露出死亡螺旋：渲染开时 9.4 + 14 ms 的帧让 dt 变长、
+dt 又要更多步、每步 14 ms——自锁到 **17.5 Hz**、180 帧里跑了 615 个 tick（sim 时间没丢，但画面
+只剩 17.5 fps）；关掉渲染回到 **119.5 Hz / 90 tick**。这不是新问题（§5.15 的螺旋守卫），
+只是说明渲染器就在这个环里，关掉它是最直接的解法。
+
+### Windows 复跑
+
+桌面上同一份 demo：一直画 **7.26 ms/帧**（Linux 2 vCPU 9.46）、关 60 帧那臂均值 4.89 ms、
+纯逻辑 **30 ns/帧**；gap 臂恢复后同样 **0 px 差**、哈希与一直画相同（`0xe553d8b5e8ab4c67`，
+跨平台不可比，见 §5.25）。
+
+paced 臂在 Windows 上**看不出收益**：光栅 7.26 ms 本来就塞得进 8.33 ms 预算，渲染开也是
+**120.0 Hz**，关掉只有 120.5 Hz。这条要在“渲染比预算慢”的机器上才有意义（Linux 那台 96 →
+120.7），或者等 §5.15 的螺旋真的出现（sim 14 ms 那档）。
+
+### 边界
+
+- 只有"全关/全开"，没有"降分辨率""隔帧渲染""只跳 present 保留快照"。后两者是不同的问题：
+  降分辨率仍然出帧，隔帧渲染要处理双缓冲的呈现节奏。
+- 关渲染时**不建快照**，所以那一帧的 `sim` 阶段也少了快照成本；两种模式的 `sim` 数字不可直接
+  对比（`report()` 里本来也只有画出来的帧）。
+- `RenderThread` 作为 backend 时，关渲染 = 不投帧，渲染线程没有活干（阻塞等下一帧）。这条路径
+  没在 thread demo 里接，属未验证；同步臂与 `HashBackend` 已验证。
+- 没有"暂停渲染但仍推进像素年龄"的语义：不画就是没有帧，像素年龄自然停在最后一帧。
+- `run_frame_with` 无视开关。这是有意的（关着也能截一张图），但调用者要清楚自己用的是哪个入口。
+
+### 验证
+
+- `cargo test --workspace` **259**（`trit-runtime` 29、`trit-swrast` 16 + 1 集成）、
+  `--features trit-store/sqlite` **264**；`fmt`、`clippy --all-targets` 干净。
+- 新增测试：`rendering_off_keeps_the_ticks_and_never_submits`（tick 继续、后端提交数不变、
+  `report().frames` 只数画出来的）、`a_logic_only_frame_still_latches_the_pointer`（关渲染时
+  鼠标仍改视角）、`tests/render_toggle.rs`（gap 臂与一直画臂的 tick / 距离 / 逐像素相同）。
+- 复跑：`cargo run --release -p trit-swrast --example render_toggle_demo`
+  （`TRIT_TOGGLE_{FRAMES,W,H,OFF_FROM,OFF_TO,SIM_MS}`）。
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。

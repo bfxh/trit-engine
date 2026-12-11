@@ -116,6 +116,36 @@ pub struct FrameOutcome {
     pub render_camera: WorldPos,
 }
 
+/// What one logic-only frame produced: no snapshot, no frame, no trace.
+///
+/// [`Runtime::frame_with`] returns `None` instead of this when rendering is off;
+/// use it when writing a server or a dedicated test loop that never wants a
+/// renderer at all.
+#[derive(Clone, Copy, Debug)]
+pub struct LogicOutcome {
+    /// Frame id this tick consumed. Ids are not reused, so a gap in the trace
+    /// ring means "frames were not drawn", not "frames did not happen".
+    pub frame_id: u64,
+    /// Tick the world is sitting on after this frame.
+    pub tick: Tick,
+    /// Simulation steps this frame ran.
+    pub steps: u32,
+    /// Leftover fraction of a step, the same alpha a renderer would get.
+    pub alpha: f32,
+    /// Pose latched from the pointer, as if it were going to be drawn.
+    pub pose: CameraPose,
+    /// Camera position a renderer would have used.
+    pub render_camera: WorldPos,
+}
+
+/// What one tick produced, shared by the render and the logic-only path.
+struct TickState {
+    steps: u32,
+    alpha: f32,
+    render_camera: WorldPos,
+    snapshot_tick: Tick,
+}
+
 /// Runtime failure: the adapter or the trace rejected the frame.
 #[derive(Debug)]
 pub enum RuntimeError {
@@ -182,6 +212,11 @@ pub struct Runtime {
     prev_camera: WorldPos,
     position_interpolation: bool,
     camera_extrapolation: bool,
+    /// Whether [`Runtime::frame_with`] renders. [`Runtime::run_frame_with`] is the
+    /// render path and ignores this on purpose.
+    render_enabled: bool,
+    rendered_frames: u64,
+    skipped_frames: u64,
 }
 
 impl Runtime {
@@ -217,6 +252,9 @@ impl Runtime {
             prev_camera: camera,
             position_interpolation: true,
             camera_extrapolation: false,
+            render_enabled: true,
+            rendered_frames: 0,
+            skipped_frames: 0,
         }
     }
 
@@ -377,8 +415,195 @@ impl Runtime {
         self.clock.frame(frame_id);
 
         self.clock.mark(Marker::SimStart);
-        // Discrete input is drained once per frame and handed to the first step:
-        // it is part of the tick, so its cost belongs to `sim`, and a key press
+        let tick = self.advance_world(backend, dt_ns, &mut simulate);
+        let snapshot = self.adapter.build_snapshot(
+            tick.snapshot_tick,
+            tick.render_camera,
+            self.last_pose,
+            instances,
+        )?;
+        self.clock.mark(Marker::SimEnd);
+
+        // Late latch: the freshest sample is read after the tick and only then
+        // latched into the frame. Mark the sample with its own timestamp.
+        let poll = self.adapter.poll_camera(backend, &mut self.drive);
+        if let Some(sample) = poll.sample {
+            // The sample keeps its own timestamp, but a sub-100 us overshoot from
+            // clock skew between the device axis and the loop axis is clamped to
+            // "now" (see `MAX_SAMPLE_SKEW_NS`).
+            let now = self.clock.host_ns_now();
+            let stamp = if sample.sample_ns > now && sample.sample_ns - now <= MAX_SAMPLE_SKEW_NS {
+                now
+            } else {
+                sample.sample_ns
+            };
+            self.clock.mark_sample(Marker::Input, stamp);
+        }
+
+        self.clock.mark(Marker::SubmitStart);
+        // In fixed-step mode the accumulator fraction is the interpolation alpha;
+        // anything else would render a state the world never had.
+        let interpolation = if self.step_ns.is_some() {
+            tick.alpha
+        } else {
+            self.interpolation_alpha
+        };
+        let mut frame =
+            self.adapter
+                .build_frame(snapshot, interpolation, clear_rgba, Vec::new())?;
+        paste_pose(&mut frame, poll.pose)?;
+        self.clock.mark(Marker::SubmitEnd);
+
+        self.clock.mark(Marker::PresentStart);
+        let output = self.adapter.submit(backend, &frame)?;
+        self.clock.mark(Marker::PresentEnd);
+
+        let trace = self.clock.finish()?;
+        self.ring.push(trace);
+        self.last_pose = poll.pose;
+        self.rendered_frames = self.rendered_frames.saturating_add(1);
+
+        Ok(FrameOutcome {
+            output,
+            pose: poll.pose,
+            sample: poll.sample,
+            trace,
+            steps: tick.steps,
+            alpha: tick.alpha,
+            render_camera: tick.render_camera,
+        })
+    }
+
+    /// One frame of logic only: same ticks, same input, same camera — no
+    /// snapshot, no frame, no trace, and the backend is never asked to draw.
+    ///
+    /// This is what [`Runtime::frame_with`] runs when rendering is off. Written
+    /// out separately for a server or a test loop that has no renderer at all:
+    /// `instances` and `clear_rgba` are not even arguments here.
+    pub fn advance_with<B: ViewBackend, S: FnMut(&mut WorldPos, Step<'_>)>(
+        &mut self,
+        backend: &mut B,
+        simulate: S,
+    ) -> LogicOutcome {
+        let dt_ns = self.take_frame_dt();
+        self.advance_with_dt(backend, dt_ns, simulate)
+    }
+
+    /// [`Runtime::advance_with`] with an explicit frame delta, for replays and
+    /// deterministic tests.
+    pub fn advance_with_dt<B: ViewBackend, S: FnMut(&mut WorldPos, Step<'_>)>(
+        &mut self,
+        backend: &mut B,
+        dt_ns: u64,
+        mut simulate: S,
+    ) -> LogicOutcome {
+        let frame_id = self.next_frame;
+        self.next_frame += 1;
+        let tick = self.advance_world(backend, dt_ns, &mut simulate);
+        // Still late-latch: with rendering off the camera must keep following the
+        // mouse, or the first frame after re-enabling would jump by every pixel
+        // the player moved in between.
+        let poll = self.adapter.poll_camera(backend, &mut self.drive);
+        self.last_pose = poll.pose;
+        self.skipped_frames = self.skipped_frames.saturating_add(1);
+
+        LogicOutcome {
+            frame_id,
+            tick: tick.snapshot_tick,
+            steps: tick.steps,
+            alpha: tick.alpha,
+            pose: poll.pose,
+            render_camera: tick.render_camera,
+        }
+    }
+
+    /// The frame entry a game loop should call: renders when rendering is on and
+    /// runs logic only when it is off, without changing anything else about the
+    /// frame (same tick rate, same input, same pacing).
+    ///
+    /// `None` means the frame was not drawn; `Some` is the frame as usual.
+    pub fn frame_with<B: ViewBackend, S: FnMut(&mut WorldPos, Step<'_>)>(
+        &mut self,
+        backend: &mut B,
+        instances: &[InstanceSpec],
+        clear_rgba: [f32; 4],
+        simulate: S,
+    ) -> Result<Option<FrameOutcome>, RuntimeError> {
+        if self.render_enabled {
+            Ok(Some(self.run_frame_with(
+                backend, instances, clear_rgba, simulate,
+            )?))
+        } else {
+            self.advance_with(backend, simulate);
+            Ok(None)
+        }
+    }
+
+    /// [`Runtime::frame_with`] with an explicit frame delta.
+    pub fn frame_with_dt<B: ViewBackend, S: FnMut(&mut WorldPos, Step<'_>)>(
+        &mut self,
+        backend: &mut B,
+        instances: &[InstanceSpec],
+        clear_rgba: [f32; 4],
+        dt_ns: u64,
+        simulate: S,
+    ) -> Result<Option<FrameOutcome>, RuntimeError> {
+        if self.render_enabled {
+            Ok(Some(self.run_frame_with_dt(
+                backend, instances, clear_rgba, dt_ns, simulate,
+            )?))
+        } else {
+            self.advance_with_dt(backend, dt_ns, simulate);
+            Ok(None)
+        }
+    }
+
+    /// Turn rendering on or off for [`Runtime::frame_with`]. Returns whether the
+    /// state changed, so a key toggle can decide to log only on a press.
+    ///
+    /// Cheap enough to call every frame: it flips one bool and nothing waits for
+    /// the frame in flight. Ticks, input, pacing and the pointer latch keep
+    /// running; only the snapshot/frame/submit path is skipped, so `report()` and
+    /// `traces()` see no frame at all for the skipped ones.
+    pub fn set_render_enabled(&mut self, enabled: bool) -> bool {
+        let changed = self.render_enabled != enabled;
+        self.render_enabled = enabled;
+        changed
+    }
+
+    /// Whether [`Runtime::frame_with`] is currently drawing.
+    pub fn render_enabled(&self) -> bool {
+        self.render_enabled
+    }
+
+    /// Start with rendering off, for headless or benchmark runs.
+    pub fn with_rendering(mut self, enabled: bool) -> Self {
+        self.render_enabled = enabled;
+        self
+    }
+
+    /// Frames drawn so far.
+    pub fn rendered_frames(&self) -> u64 {
+        self.rendered_frames
+    }
+
+    /// Frames that ran logic only since construction.
+    pub fn skipped_frames(&self) -> u64 {
+        self.skipped_frames
+    }
+
+    /// One tick: drain input, run the fixed-step accumulator, move the render
+    /// camera. Everything a frame does before it would touch a renderer.
+    ///
+    /// Returns the state the render path needs, so both paths run exactly the
+    /// same tick code and cannot drift apart.
+    fn advance_world<B: ViewBackend, S: FnMut(&mut WorldPos, Step<'_>)>(
+        &mut self,
+        backend: &mut B,
+        dt_ns: u64,
+        simulate: &mut S,
+    ) -> TickState {
+        // Discrete input is drained once per frame and handed to the first step:        // it is part of the tick, so its cost belongs to `sim`, and a key press
         // must not be replayed by every step of a multi-step frame.
         // Input can only be *applied* by a step, and above the step rate many
         // frames run none. Queue instead of dropping: a key press pulled off the
@@ -440,65 +665,18 @@ impl Runtime {
                 }
             }
         }
-        let alpha = self.alpha();
         if steps > 0 {
             self.prev_camera = prev_camera;
             self.pending_events.clear();
         }
-        // In fixed-step mode the accumulator fraction is the interpolation alpha;
-        // anything else would render a state the world never had.
-        let interpolation = if self.step_ns.is_some() {
-            alpha
-        } else {
-            self.interpolation_alpha
-        };
-        let snapshot_tick = Tick(self.next_tick.saturating_sub(1));
-        let render_camera = self.render_camera(alpha);
-        let snapshot =
-            self.adapter
-                .build_snapshot(snapshot_tick, render_camera, self.last_pose, instances)?;
-        self.clock.mark(Marker::SimEnd);
 
-        // Late latch: the freshest sample is read after the tick and only then
-        // latched into the frame. Mark the sample with its own timestamp.
-        let poll = self.adapter.poll_camera(backend, &mut self.drive);
-        if let Some(sample) = poll.sample {
-            // The sample keeps its own timestamp, but a sub-100 us overshoot from
-            // clock skew between the device axis and the loop axis is clamped to
-            // "now" (see `MAX_SAMPLE_SKEW_NS`).
-            let now = self.clock.host_ns_now();
-            let stamp = if sample.sample_ns > now && sample.sample_ns - now <= MAX_SAMPLE_SKEW_NS {
-                now
-            } else {
-                sample.sample_ns
-            };
-            self.clock.mark_sample(Marker::Input, stamp);
-        }
-
-        self.clock.mark(Marker::SubmitStart);
-        let mut frame =
-            self.adapter
-                .build_frame(snapshot, interpolation, clear_rgba, Vec::new())?;
-        paste_pose(&mut frame, poll.pose)?;
-        self.clock.mark(Marker::SubmitEnd);
-
-        self.clock.mark(Marker::PresentStart);
-        let output = self.adapter.submit(backend, &frame)?;
-        self.clock.mark(Marker::PresentEnd);
-
-        let trace = self.clock.finish()?;
-        self.ring.push(trace);
-        self.last_pose = poll.pose;
-
-        Ok(FrameOutcome {
-            output,
-            pose: poll.pose,
-            sample: poll.sample,
-            trace,
+        let alpha = self.alpha();
+        TickState {
             steps,
             alpha,
-            render_camera,
-        })
+            render_camera: self.render_camera(alpha),
+            snapshot_tick: Tick(self.next_tick.saturating_sub(1)),
+        }
     }
 
     /// Report over the frames kept in the ring.
@@ -735,6 +913,69 @@ mod tests {
             hit: None,
             text: Some(text.to_string()),
         }
+    }
+
+    #[test]
+    fn rendering_off_keeps_the_ticks_and_never_submits() {
+        let frames = graph();
+        let camera = camera_pos(&frames);
+        let mut runtime = Runtime::new(frames, camera, 0.022, 89.0).with_fixed_step_ns(10_000_000);
+        let mut backend = HashBackend::default();
+        let clear = [0.0, 0.0, 0.0, 1.0];
+
+        for _ in 0..10 {
+            let out = runtime
+                .frame_with_dt(&mut backend, &[], clear, 10_000_000, |_, _| {})
+                .expect("frame")
+                .expect("rendered");
+            assert_eq!(out.steps, 1);
+        }
+        assert_eq!(backend.submits(), 10);
+        assert_eq!(runtime.tick_count(), 10);
+
+        // Rendering off: ticks keep coming, nothing reaches the backend.
+        assert!(runtime.set_render_enabled(false));
+        assert!(!runtime.set_render_enabled(false), "already off");
+        for _ in 0..10 {
+            let out = runtime
+                .frame_with_dt(&mut backend, &[], clear, 10_000_000, |_, _| {})
+                .expect("frame");
+            assert!(out.is_none(), "a skipped frame has no output");
+        }
+        assert_eq!(backend.submits(), 10);
+        assert_eq!(runtime.tick_count(), 20, "logic kept running");
+        assert_eq!(runtime.skipped_frames(), 10);
+        assert_eq!(runtime.rendered_frames(), 10);
+        assert_eq!(runtime.dropped_steps(), 0);
+
+        // Back on: the next frame draws again, and skipped frames are not in the
+        // latency report.
+        assert!(runtime.set_render_enabled(true));
+        runtime
+            .frame_with_dt(&mut backend, &[], clear, 10_000_000, |_, _| {})
+            .expect("frame")
+            .expect("rendered");
+        assert_eq!(backend.submits(), 11);
+        assert_eq!(runtime.tick_count(), 21);
+        assert_eq!(runtime.report().frames, 11);
+    }
+
+    #[test]
+    fn a_logic_only_frame_still_latches_the_pointer() {
+        let frames = graph();
+        let camera = camera_pos(&frames);
+        let mut runtime = Runtime::new(frames, camera, 0.2, 89.0).with_rendering(false);
+        let mut backend = HashBackend::default().with_pointer(PointerSample::new(1, 50.0, 0.0));
+
+        let outcome = runtime.advance_with_dt(&mut backend, 10_000_000, |_, _| {});
+        assert!(
+            (outcome.pose.yaw_deg - 10.0).abs() < 1e-4,
+            "{:?}",
+            outcome.pose
+        );
+        assert_eq!(outcome.frame_id, 0);
+        assert_eq!(outcome.tick, Tick(0));
+        assert_eq!(runtime.drive().pose().yaw_deg, outcome.pose.yaw_deg);
     }
 
     #[test]

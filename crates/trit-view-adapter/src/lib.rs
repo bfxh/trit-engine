@@ -464,6 +464,7 @@ pub struct CameraPoll {
 pub struct HashBackend {
     inputs: Vec<InputEvent>,
     pointer: Option<PointerSample>,
+    submits: u64,
 }
 
 impl HashBackend {
@@ -471,6 +472,7 @@ impl HashBackend {
         Self {
             inputs,
             pointer: None,
+            submits: 0,
         }
     }
 
@@ -478,11 +480,18 @@ impl HashBackend {
         self.pointer = Some(pointer);
         self
     }
+
+    /// Frames this backend was asked to draw. A loop that skips rendering must
+    /// leave it unchanged.
+    pub fn submits(&self) -> u64 {
+        self.submits
+    }
 }
 
 impl ViewBackend for HashBackend {
     fn submit(&mut self, frame: &SceneFrame) -> Result<FrameOutput, ViewError> {
         frame.validate()?;
+        self.submits += 1;
         let mut hash = 0xcbf2_9ce4_8422_2325_u64;
         mix_u64(&mut hash, frame.frame_id);
         mix_u32(&mut hash, frame.snapshot.tick as u32);
