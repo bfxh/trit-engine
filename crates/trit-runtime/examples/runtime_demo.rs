@@ -315,6 +315,19 @@ fn tween_compare(tween: bool) -> (i64, i64, i64, i64) {
     (stepped_jump, shown_min, shown_max, stepped_prev - start_mm)
 }
 
+/// Did the loop actually hold the rate it was paced at?
+///
+/// When it does not, the fixed-step accumulator starts running more than one step
+/// per frame: `sim` grows, `end to end` grows by whole steps, and the table stops
+/// describing the rate printed in its own header. The only trace of that used to
+/// be the `wall` line *below* the table, which is easy to read past. So ask the
+/// question explicitly and answer it above the table.
+fn rate_miss(frames: u64, hz: u64, wall: Duration) -> Option<(f64, f64, f64)> {
+    let budget = 1e9 / hz as f64;
+    let actual = wall.as_secs_f64() * 1e9 / frames as f64;
+    (actual > budget * 1.02).then(|| (1e9 / actual, actual, budget))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run(
     label: &str,
@@ -436,6 +449,14 @@ fn run(
     let wall = start.elapsed();
     let report = runtime.report();
 
+    if let Some((fps, per_frame, budget)) = rate_miss(frames, hz, wall) {
+        println!(
+            "WARNING: held {fps:.1} Hz, not {hz} Hz ({:.2} ms/frame vs {:.2} ms budget): the loop \
+             was already late, so steps/frame and every stage below describe a slower loop",
+            per_frame / 1e6,
+            budget / 1e6
+        );
+    }
     print!("{}", report.render_text_with_policy(Some(runtime.policy())));
     let latch: Vec<u64> = runtime
         .traces()

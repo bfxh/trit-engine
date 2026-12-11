@@ -114,6 +114,22 @@ fn main() {
     );
     println!("walked {} mm / {} mm", sync.walked_mm, threaded.walked_mm);
 
+    // "The loop holds 120 Hz" is a premise of this demo, not a result. When an arm
+    // cannot hold it, its pixel age describes a loop that was already late — do
+    // not read that column as the lower-latency path.
+    let hz = 1e9 / FRAME_NS as f64;
+    for (arm, label) in [(&sync, "sync"), (&threaded, "threaded")] {
+        if fps(arm) < hz * 0.98 {
+            println!(
+                "note: the {label} arm ran at {:.1} fps ({:.2} ms/frame vs {:.2} ms budget) — it \
+                 did not hold the frame rate, so its pixel age is a late loop's age",
+                fps(arm),
+                1e3 / fps(arm),
+                1e3 / hz
+            );
+        }
+    }
+
     // Every frame the threaded arm actually got must be byte-identical to the
     // synchronous render of the same frame id.
     let mut compared = 0usize;
