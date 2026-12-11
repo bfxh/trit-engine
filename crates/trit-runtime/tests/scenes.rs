@@ -255,3 +255,22 @@ fn each_scene_remembers_its_camera_position() {
         "switching back restores scene a's camera"
     );
 }
+
+#[test]
+fn a_scene_can_come_from_and_go_back_to_a_file() {
+    let world = scene(2);
+    let text = world.to_scene_text();
+    let path = std::env::temp_dir().join(format!("trit-runtime-scene-{}.txt", std::process::id()));
+    std::fs::write(&path, &text).expect("write scene");
+
+    let mut rt = runtime();
+    let id = rt.attach_scene_file(&path).expect("load scene");
+    assert_eq!(rt.scene(id).expect("scene").body_count(), 2);
+    assert_eq!(rt.active_scene(), Some(id));
+
+    rt.save_scenes_file(&path).expect("save set");
+    let reloaded = WorldSet::load_scenes(&path).expect("reload set");
+    std::fs::remove_file(&path).ok();
+    assert_eq!(reloaded.len(), 1);
+    assert_eq!(reloaded.get(0).expect("scene").to_scene_text(), text);
+}

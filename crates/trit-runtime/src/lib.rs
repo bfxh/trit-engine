@@ -47,7 +47,7 @@ mod state;
 pub use pacing::{PaceReport, Pacer, Pacing};
 pub use state::{GameState, StateMachine, TransitionError};
 pub use trit_input::{InputFrame as FrameInput, InputSource as FrameInputSource};
-pub use trit_world::{Body, World, WorldSet};
+pub use trit_world::{Body, SceneError, World, WorldSet};
 
 use trit_input::{InputFrame, InputSource};
 use trit_view_adapter::{
@@ -757,6 +757,24 @@ impl Runtime {
             self.active_scene = 0;
         }
         id
+    }
+
+    /// Load one scene file and attach it, returning its stable handle.
+    ///
+    /// The file is the world layer's text format; the loop keeps ownership and
+    /// hands back a [`SceneId`] exactly like [`Runtime::attach_scene`]. A parse
+    /// error leaves the loop unchanged.
+    pub fn attach_scene_file(
+        &mut self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<SceneId, SceneError> {
+        let world = World::load_scene(path)?;
+        Ok(self.attach_scene(world))
+    }
+
+    /// Write the loop's current scene set to one text file.
+    pub fn save_scenes_file(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+        self.scenes.save_scenes(path)
     }
 
     /// Take a scene out by handle, returning its world.

@@ -3489,10 +3489,26 @@ M1.85 让循环拥有八个场景，但只给了一个 `active_scene: usize`—�
 **缺口**：轮转只按当前 set 的形状走，场景增删后游标可能落在一个已经被移走的槽位（下一次会 clamp，但这一轮覆盖不完整）；没有“每场景预算”（时间/内存）；`Runtime` 仍不依赖 `trit-check`，看门狗仍由调用方每帧调。
 
 
+#### 5.66 M1.88：场景存档与装卸——id 写下来，不重新猜
+
+到 M1.87，八个场景已经能一起 tick、能删、能轮转体检，但它们只活在内存里：关掉进程，关卡就得靠调用方重新搭一遍。这一节补的是世界的出入口，不是又一个内存结构。
+
+- **`trit-world 1` 文本**：`cell_mm` / `ticks` / `next` 三行头，之后每行一条记录——`body`（zone、id、三轴半长、中心、上一位置、速度、质量、层、mask、stuck）、`static`（zone、id、min/max、层、mask）、`platform`（zone、id、速度）、`trigger`（zone、id、min/max）、`bounds`（zone、min/max），最后 `end`。记录按 `(zone, id)` 排序，同一世界永远产生同一串字节。
+- **id 是身份，必须写下来**：加载不重新分配 id，触发器、平台、调用方手里的引用都还对得上。`next` 三个计数器也写进文件；如果文件里 `next` 不大于最大的活 id，解析直接失败——否则下一次 `spawn` 会复用一个还活着的 id。
+- **`trit-scenes 1`**：顶层 `ticks` 加若干个 `scene` 块，每块就是一个完整的世界文本。场景顺序就是加载顺序，空场景也保留（一个 `scene` 块、零 body）。
+- **触发器加载不伪造边沿**：`trigger_inside` 在加载结束时按当前几何重算，已经站在触发器里的 body 算“本来就在”，下一 tick 不会凭空报 `Enter`。
+- **文件接口**：`World::save_scene` / `load_scene`，`WorldSet::save_scenes` / `load_scenes`；`Runtime::attach_scene_file` 把单场景文件接成带句柄的场景，`save_scenes_file` 把循环当前拥有的场景集写回去。文本层在 `trit-world`，`Runtime` 只做适配，没有多出新依赖。
+- **实测**：八场景、48 body、8 面墙、8 个触发器，先跑 30 tick 再落盘，4 135 字节；读回后文本逐字节相同，再各跑 10 tick，逐场景逐 body 位置/速度/上一位置全部相同；scene 0 的触发器加载后仍看到 2 个 body，`trigger_events` 为空。
+
+**测试账**：+5 世界（完整状态往返并在 5 tick 后逐 body 相同、三场景含空场景的 set 往返、真实文件读写、缺 `end` / 重复 id / 平台找不到静态体、`next` 会复用 id 时拒绝）+ 1 runtime（场景文件接进循环再写回），默认 **468 → 474**、sqlite **473 → 479**。
+
+**缺口**：纯文本全量快照，没有压缩、增量或版本迁移；只存世界层，相机 / 输入 / 帧历史按分层不进来；加载不校验 body 是否互叠（存档保真优先，体检负责判）；触发器只存 inside 集合，不存上一 tick 的事件流，所以读档不会重放 `Enter` / `Exit`。
+
+
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。
 - NVIDIA Reflex 2 / Frame Warp：低延迟模式 + 提交前重投影，实测 56ms → 27ms → 14ms。
 - UE *Low-Latency Frame Syncing*：队列与线程同步不当，30Hz 下最坏可到 130ms。
 - VR late latching：72Hz 下省 2–5ms，做法就是提交前最后一次写 view UBO。
-

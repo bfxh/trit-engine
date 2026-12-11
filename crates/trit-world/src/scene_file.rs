@@ -1,0 +1,666 @@
+//! Scene files: a world, or a set of worlds, as deterministic text.
+//!
+//! The format is deliberately boring: one record per line, integers in
+//! millimetres, ids written down instead of re-derived. That is what makes a
+//! round trip useful — a body keeps its id, a trigger keeps pointing at the same
+//! body, and the solver sees the same boxes after a load.
+//!
+//! A file is not a save game of the whole engine: it holds the world layer
+//! (`trit-world`) and nothing above it. The camera, input and frame history live
+//! in the loop and are deliberately absent.
+
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::io;
+use std::path::Path;
+
+use trit_spatial::Aabb;
+
+use crate::{Body, Platform, StaticBox, Trigger, World, WorldSet};
+
+const WORLD_HEADER: &str = "trit-world 1";
+const SET_HEADER: &str = "trit-scenes 1";
+
+/// Why a scene file could not be read or written.
+#[derive(Debug)]
+pub enum SceneError {
+    /// The text did not match the format.
+    Parse {
+        /// 1-based line number in the input.
+        line: usize,
+        /// What was wrong.
+        message: String,
+    },
+    /// The file could not be read or written.
+    Io(String),
+}
+
+impl std::fmt::Display for SceneError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parse { line, message } => write!(f, "scene line {line}: {message}"),
+            Self::Io(message) => write!(f, "scene io: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for SceneError {}
+
+impl From<io::Error> for SceneError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error.to_string())
+    }
+}
+
+fn parse_error(line: usize, message: impl Into<String>) -> SceneError {
+    SceneError::Parse {
+        line,
+        message: message.into(),
+    }
+}
+
+/// A line reader that skips blank lines and `#` comments but keeps real line
+/// numbers, so an error points at the file, not at "the third record".
+struct Reader<'a> {
+    lines: std::iter::Enumerate<std::str::Lines<'a>>,
+}
+
+impl<'a> Reader<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            lines: text.lines().enumerate(),
+        }
+    }
+
+    fn next(&mut self) -> Option<(usize, &'a str)> {
+        for (index, raw) in self.lines.by_ref() {
+            let line = raw.trim();
+            if !line.is_empty() && !line.starts_with('#') {
+                return Some((index + 1, line));
+            }
+        }
+        None
+    }
+}
+
+fn tokens(line: &str) -> Vec<&str> {
+    line.split_whitespace().collect()
+}
+
+fn expect(tokens: &[&str], count: usize, line: usize) -> Result<(), SceneError> {
+    if tokens.len() == count {
+        Ok(())
+    } else {
+        Err(parse_error(
+            line,
+            format!(
+                "expected {count} fields on `{}`, found {}",
+                tokens[0],
+                tokens.len()
+            ),
+        ))
+    }
+}
+
+fn number<T: std::str::FromStr>(
+    tokens: &[&str],
+    index: usize,
+    line: usize,
+    what: &str,
+) -> Result<T, SceneError> {
+    tokens[index]
+        .parse()
+        .map_err(|_| parse_error(line, format!("{what} `{}` is not a number", tokens[index])))
+}
+
+fn i64_at(tokens: &[&str], index: usize, line: usize, what: &str) -> Result<i64, SceneError> {
+    number(tokens, index, line, what)
+}
+
+fn u64_at(tokens: &[&str], index: usize, line: usize, what: &str) -> Result<u64, SceneError> {
+    number(tokens, index, line, what)
+}
+
+fn u32_at(tokens: &[&str], index: usize, line: usize, what: &str) -> Result<u32, SceneError> {
+    number(tokens, index, line, what)
+}
+
+fn u16_at(tokens: &[&str], index: usize, line: usize, what: &str) -> Result<u16, SceneError> {
+    number(tokens, index, line, what)
+}
+
+fn corners(tokens: &[&str], start: usize, line: usize) -> Result<([i64; 3], [i64; 3]), SceneError> {
+    let min = [
+        i64_at(tokens, start, line, "min x")?,
+        i64_at(tokens, start + 1, line, "min y")?,
+        i64_at(tokens, start + 2, line, "min z")?,
+    ];
+    let max = [
+        i64_at(tokens, start + 3, line, "max x")?,
+        i64_at(tokens, start + 4, line, "max y")?,
+        i64_at(tokens, start + 5, line, "max z")?,
+    ];
+    if (0..3).any(|axis| min[axis] > max[axis]) {
+        return Err(parse_error(line, "min corner is greater than max corner"));
+    }
+    Ok((min, max))
+}
+
+fn box_from_center(center: [i64; 3], half: [i64; 3], line: usize) -> Result<Aabb, SceneError> {
+    if half.iter().any(|extent| *extent < 0) {
+        return Err(parse_error(line, "half extent is negative"));
+    }
+    let min = [
+        center[0]
+            .checked_sub(half[0])
+            .ok_or_else(|| parse_error(line, "centre - half overflows"))?,
+        center[1]
+            .checked_sub(half[1])
+            .ok_or_else(|| parse_error(line, "centre - half overflows"))?,
+        center[2]
+            .checked_sub(half[2])
+            .ok_or_else(|| parse_error(line, "centre - half overflows"))?,
+    ];
+    let max = [
+        center[0]
+            .checked_add(half[0])
+            .ok_or_else(|| parse_error(line, "centre + half overflows"))?,
+        center[1]
+            .checked_add(half[1])
+            .ok_or_else(|| parse_error(line, "centre + half overflows"))?,
+        center[2]
+            .checked_add(half[2])
+            .ok_or_else(|| parse_error(line, "centre + half overflows"))?,
+    ];
+    Ok(Aabb { min, max })
+}
+
+fn push_body(world: &mut World, zone: u64, body: Body) {
+    let aabb = body.aabb();
+    let zone_ref = world.zone_mut(zone);
+    zone_ref.grid.insert(aabb);
+    zone_ref.bodies.push(body);
+    world
+        .sim
+        .space_mut(zone)
+        .add_body_mass(body.id, aabb, body.velocity_mm_s, body.mass);
+    world
+        .sim
+        .space_mut(zone)
+        .set_body_filter(body.id, body.layer, body.mask);
+}
+
+fn push_static(world: &mut World, zone: u64, id: u64, aabb: Aabb, layer: u16, mask: u16) {
+    let zone_ref = world.zone_mut(zone);
+    zone_ref
+        .statics
+        .push(StaticBox::new_filtered(id, aabb, layer, mask));
+    zone_ref.static_grid.insert(aabb);
+    world.sim.space_mut(zone).add_static_id(id, aabb);
+    world.sim.space_mut(zone).set_static_filter(id, layer, mask);
+}
+
+impl World {
+    /// This world as deterministic scene text.
+    ///
+    /// Records are sorted (zone, id) so the same world always produces the same
+    /// bytes; ids and `next_*` counters are written, not re-derived, so adding a
+    /// body after a load cannot reuse a live id.
+    pub fn to_scene_text(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "{WORLD_HEADER}");
+        write_world_lines(self, &mut out);
+        out
+    }
+
+    /// Read one world from scene text.
+    pub fn from_scene_text(text: &str) -> Result<Self, SceneError> {
+        let mut reader = Reader::new(text);
+        let (line, header) = reader
+            .next()
+            .ok_or_else(|| parse_error(1, "empty scene file"))?;
+        if header != WORLD_HEADER {
+            return Err(parse_error(line, format!("expected `{WORLD_HEADER}`")));
+        }
+        let world = parse_world(&mut reader, line)?;
+        if let Some((line, trailing)) = reader.next() {
+            return Err(parse_error(
+                line,
+                format!("trailing line `{trailing}` after `end`"),
+            ));
+        }
+        Ok(world)
+    }
+
+    /// Write this world to `path`.
+    pub fn save_scene(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        std::fs::write(path, self.to_scene_text())
+    }
+
+    /// Read a world from `path`.
+    pub fn load_scene(path: impl AsRef<Path>) -> Result<Self, SceneError> {
+        let text = std::fs::read_to_string(path)?;
+        Self::from_scene_text(&text)
+    }
+}
+
+impl WorldSet {
+    /// This set as deterministic scene text, one `scene` block per world.
+    pub fn to_scenes_text(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "{SET_HEADER}");
+        let _ = writeln!(out, "ticks {}", self.ticks());
+        for world in self.worlds() {
+            let _ = writeln!(out, "scene");
+            write_world_lines(world, &mut out);
+        }
+        let _ = writeln!(out, "end");
+        out
+    }
+
+    /// Read a set from scene text.
+    pub fn from_scenes_text(text: &str) -> Result<Self, SceneError> {
+        let mut reader = Reader::new(text);
+        let (line, header) = reader
+            .next()
+            .ok_or_else(|| parse_error(1, "empty scene set file"))?;
+        if header != SET_HEADER {
+            return Err(parse_error(line, format!("expected `{SET_HEADER}`")));
+        }
+
+        let (line, ticks_line) = reader
+            .next()
+            .ok_or_else(|| parse_error(line, "missing `ticks`"))?;
+        let tokens = tokens(ticks_line);
+        expect(&tokens, 2, line)?;
+        if tokens[0] != "ticks" {
+            return Err(parse_error(line, "expected `ticks`"));
+        }
+        let ticks = u64_at(&tokens, 1, line, "ticks")?;
+
+        let mut set = Self::new();
+        loop {
+            let (line, record) = reader
+                .next()
+                .ok_or_else(|| parse_error(line, "missing final `end`"))?;
+            match record {
+                "scene" => {
+                    let world = parse_world(&mut reader, line)?;
+                    set.add(world);
+                }
+                "end" => break,
+                other => {
+                    return Err(parse_error(
+                        line,
+                        format!("expected `scene` or `end`, got `{other}`"),
+                    ))
+                }
+            }
+        }
+        if let Some((line, trailing)) = reader.next() {
+            return Err(parse_error(
+                line,
+                format!("trailing line `{trailing}` after `end`"),
+            ));
+        }
+        set.ticks = ticks;
+        Ok(set)
+    }
+
+    /// Write this set to `path`.
+    pub fn save_scenes(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        std::fs::write(path, self.to_scenes_text())
+    }
+
+    /// Read a set from `path`.
+    pub fn load_scenes(path: impl AsRef<Path>) -> Result<Self, SceneError> {
+        let text = std::fs::read_to_string(path)?;
+        Self::from_scenes_text(&text)
+    }
+}
+
+fn write_world_lines(world: &World, out: &mut String) {
+    let _ = writeln!(out, "cell_mm {}", world.cell_mm);
+    let _ = writeln!(out, "ticks {}", world.ticks);
+    let _ = writeln!(
+        out,
+        "next {} {} {}",
+        world.next_body, world.next_static, world.next_trigger
+    );
+
+    let mut bodies: Vec<(u64, &Body)> = world
+        .zones()
+        .iter()
+        .flat_map(|zone| zone.bodies().iter().map(|body| (zone.id(), body)))
+        .collect();
+    bodies.sort_unstable_by_key(|(zone, body)| (*zone, body.id));
+    for (zone, body) in bodies {
+        let _ = writeln!(
+            out,
+            "body {zone} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+            body.id,
+            body.half_mm[0],
+            body.half_mm[1],
+            body.half_mm[2],
+            body.center_mm[0],
+            body.center_mm[1],
+            body.center_mm[2],
+            body.prev_center_mm[0],
+            body.prev_center_mm[1],
+            body.prev_center_mm[2],
+            body.velocity_mm_s[0],
+            body.velocity_mm_s[1],
+            body.velocity_mm_s[2],
+            body.mass,
+            body.layer,
+            body.mask,
+            body.stuck_ticks
+        );
+    }
+
+    let mut statics: Vec<(u64, &StaticBox)> = world
+        .zones()
+        .iter()
+        .flat_map(|zone| zone.statics().iter().map(|wall| (zone.id(), wall)))
+        .collect();
+    statics.sort_unstable_by_key(|(zone, wall)| (*zone, wall.id()));
+    for (zone, wall) in statics {
+        let aabb = wall.aabb();
+        let _ = writeln!(
+            out,
+            "static {zone} {} {} {} {} {} {} {} {} {}",
+            wall.id(),
+            aabb.min[0],
+            aabb.min[1],
+            aabb.min[2],
+            aabb.max[0],
+            aabb.max[1],
+            aabb.max[2],
+            wall.layer(),
+            wall.mask()
+        );
+    }
+
+    let mut platforms: Vec<&Platform> = world.platforms.values().collect();
+    platforms.sort_unstable_by_key(|platform| platform.id);
+    for platform in platforms {
+        let _ = writeln!(
+            out,
+            "platform {} {} {} {} {}",
+            platform.zone,
+            platform.id,
+            platform.velocity_mm_s[0],
+            platform.velocity_mm_s[1],
+            platform.velocity_mm_s[2]
+        );
+    }
+
+    let mut triggers: Vec<&Trigger> = world.triggers().iter().collect();
+    triggers.sort_unstable_by_key(|trigger| trigger.id);
+    for trigger in triggers {
+        let _ = writeln!(
+            out,
+            "trigger {} {} {} {} {} {} {} {}",
+            trigger.zone,
+            trigger.id,
+            trigger.aabb.min[0],
+            trigger.aabb.min[1],
+            trigger.aabb.min[2],
+            trigger.aabb.max[0],
+            trigger.aabb.max[1],
+            trigger.aabb.max[2]
+        );
+    }
+
+    for (zone, aabb) in world.bounds_all() {
+        let _ = writeln!(
+            out,
+            "bounds {zone} {} {} {} {} {} {}",
+            aabb.min[0], aabb.min[1], aabb.min[2], aabb.max[0], aabb.max[1], aabb.max[2]
+        );
+    }
+    let _ = writeln!(out, "end");
+}
+
+fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World, SceneError> {
+    let (line, text) = reader
+        .next()
+        .ok_or_else(|| parse_error(start, "missing `cell_mm`"))?;
+    let mut fields = tokens(text);
+    expect(&fields, 2, line)?;
+    if fields[0] != "cell_mm" {
+        return Err(parse_error(line, "expected `cell_mm`"));
+    }
+    let cell_mm = i64_at(&fields, 1, line, "cell_mm")?;
+    if cell_mm < trit_sim::SKIN_MM * 2 {
+        return Err(parse_error(
+            line,
+            format!("cell_mm must be at least {}", trit_sim::SKIN_MM * 2),
+        ));
+    }
+
+    let (line, text) = reader
+        .next()
+        .ok_or_else(|| parse_error(line, "missing `ticks`"))?;
+    fields = tokens(text);
+    expect(&fields, 2, line)?;
+    if fields[0] != "ticks" {
+        return Err(parse_error(line, "expected `ticks`"));
+    }
+    let ticks = u64_at(&fields, 1, line, "ticks")?;
+
+    let (line, text) = reader
+        .next()
+        .ok_or_else(|| parse_error(line, "missing `next`"))?;
+    fields = tokens(text);
+    expect(&fields, 4, line)?;
+    if fields[0] != "next" {
+        return Err(parse_error(line, "expected `next`"));
+    }
+    let next_body = u64_at(&fields, 1, line, "next body")?;
+    let next_static = u64_at(&fields, 2, line, "next static")?;
+    let next_trigger = u64_at(&fields, 3, line, "next trigger")?;
+
+    let mut world = World::new(cell_mm);
+    world.ticks = ticks;
+    let mut body_ids = HashSet::new();
+    let mut static_ids = HashSet::new();
+    let mut trigger_ids = HashSet::new();
+    let mut platform_ids = HashSet::new();
+    let mut platforms: Vec<(usize, Platform)> = Vec::new();
+
+    loop {
+        let (line, text) = reader
+            .next()
+            .ok_or_else(|| parse_error(line, "missing `end`"))?;
+        let fields = tokens(text);
+        match fields[0] {
+            "body" => {
+                expect(&fields, 19, line)?;
+                let zone = u64_at(&fields, 1, line, "zone")?;
+                let id = u64_at(&fields, 2, line, "body id")?;
+                if zone == 0 || id == 0 {
+                    return Err(parse_error(line, "zone and body id start at 1"));
+                }
+                if !body_ids.insert(id) {
+                    return Err(parse_error(line, format!("duplicate body id {id}")));
+                }
+                let half = [
+                    i64_at(&fields, 3, line, "half x")?,
+                    i64_at(&fields, 4, line, "half y")?,
+                    i64_at(&fields, 5, line, "half z")?,
+                ];
+                let center = [
+                    i64_at(&fields, 6, line, "centre x")?,
+                    i64_at(&fields, 7, line, "centre y")?,
+                    i64_at(&fields, 8, line, "centre z")?,
+                ];
+                let prev = [
+                    i64_at(&fields, 9, line, "previous x")?,
+                    i64_at(&fields, 10, line, "previous y")?,
+                    i64_at(&fields, 11, line, "previous z")?,
+                ];
+                let velocity = [
+                    i64_at(&fields, 12, line, "velocity x")?,
+                    i64_at(&fields, 13, line, "velocity y")?,
+                    i64_at(&fields, 14, line, "velocity z")?,
+                ];
+                let body = Body {
+                    id,
+                    half_mm: half,
+                    center_mm: center,
+                    prev_center_mm: prev,
+                    velocity_mm_s: velocity,
+                    mass: u32_at(&fields, 15, line, "mass")?,
+                    layer: u16_at(&fields, 16, line, "layer")?,
+                    mask: u16_at(&fields, 17, line, "mask")?,
+                    stuck_ticks: u32_at(&fields, 18, line, "stuck ticks")?,
+                };
+                // Validate the box before mutating the world.
+                box_from_center(center, half, line)?;
+                push_body(&mut world, zone, body);
+            }
+            "static" => {
+                expect(&fields, 11, line)?;
+                let zone = u64_at(&fields, 1, line, "zone")?;
+                let id = u64_at(&fields, 2, line, "static id")?;
+                if zone == 0 || id == 0 {
+                    return Err(parse_error(line, "zone and static id start at 1"));
+                }
+                if !static_ids.insert(id) {
+                    return Err(parse_error(line, format!("duplicate static id {id}")));
+                }
+                let (min, max) = corners(&fields, 3, line)?;
+                let layer = u16_at(&fields, 9, line, "layer")?;
+                let mask = u16_at(&fields, 10, line, "mask")?;
+                push_static(&mut world, zone, id, Aabb { min, max }, layer, mask);
+            }
+            "platform" => {
+                expect(&fields, 6, line)?;
+                let zone = u64_at(&fields, 1, line, "zone")?;
+                let id = u64_at(&fields, 2, line, "platform id")?;
+                if zone == 0 || id == 0 {
+                    return Err(parse_error(line, "zone and platform id start at 1"));
+                }
+                if !platform_ids.insert(id) {
+                    return Err(parse_error(line, format!("duplicate platform id {id}")));
+                }
+                let velocity_mm_s = [
+                    i64_at(&fields, 3, line, "velocity x")?,
+                    i64_at(&fields, 4, line, "velocity y")?,
+                    i64_at(&fields, 5, line, "velocity z")?,
+                ];
+                platforms.push((
+                    line,
+                    Platform {
+                        zone,
+                        id,
+                        velocity_mm_s,
+                    },
+                ));
+            }
+            "trigger" => {
+                expect(&fields, 9, line)?;
+                let zone = u64_at(&fields, 1, line, "zone")?;
+                let id = u64_at(&fields, 2, line, "trigger id")?;
+                if zone == 0 || id == 0 {
+                    return Err(parse_error(line, "zone and trigger id start at 1"));
+                }
+                if !trigger_ids.insert(id) {
+                    return Err(parse_error(line, format!("duplicate trigger id {id}")));
+                }
+                let (min, max) = corners(&fields, 3, line)?;
+                world.zone_mut(zone);
+                world.triggers.push(Trigger {
+                    id,
+                    zone,
+                    aabb: Aabb { min, max },
+                });
+                world.trigger_inside.insert(id, Vec::new());
+            }
+            "bounds" => {
+                expect(&fields, 8, line)?;
+                let zone = u64_at(&fields, 1, line, "zone")?;
+                if zone == 0 {
+                    return Err(parse_error(line, "zone starts at 1"));
+                }
+                let (min, max) = corners(&fields, 2, line)?;
+                world.bounds.insert(zone, Aabb { min, max });
+            }
+            "end" => {
+                expect(&fields, 1, line)?;
+                break;
+            }
+            other => {
+                return Err(parse_error(line, format!("unknown record `{other}`")));
+            }
+        }
+    }
+
+    if next_body <= body_ids.iter().copied().max().unwrap_or(0) {
+        return Err(parse_error(
+            start,
+            "`next body` does not exceed the largest body id",
+        ));
+    }
+    if next_static <= static_ids.iter().copied().max().unwrap_or(0) {
+        return Err(parse_error(
+            start,
+            "`next static` does not exceed the largest static id",
+        ));
+    }
+    if next_trigger <= trigger_ids.iter().copied().max().unwrap_or(0) {
+        return Err(parse_error(
+            start,
+            "`next trigger` does not exceed the largest trigger id",
+        ));
+    }
+    world.next_body = next_body;
+    world.next_static = next_static;
+    world.next_trigger = next_trigger;
+
+    for (line, platform) in platforms {
+        let Some(zone) = world.zone(platform.zone) else {
+            return Err(parse_error(
+                line,
+                format!(
+                    "platform {} is in missing zone {}",
+                    platform.id, platform.zone
+                ),
+            ));
+        };
+        if !zone.statics().iter().any(|wall| wall.id() == platform.id) {
+            return Err(parse_error(
+                line,
+                format!("platform {} has no matching static box", platform.id),
+            ));
+        }
+        world.platforms.insert(platform.id, platform);
+    }
+
+    // A body that overlaps a trigger at load time is already inside: the first
+    // tick must not report a spurious `Enter`.
+    let now: Vec<(u64, Vec<u64>)> = world
+        .triggers
+        .iter()
+        .filter_map(|trigger| {
+            let zone = world.zone(trigger.zone)?;
+            let mut inside: Vec<u64> = zone
+                .grid()
+                .query(trigger.aabb)
+                .into_iter()
+                .filter_map(|index| zone.bodies().get(index as usize))
+                .filter(|body| body.aabb().overlaps(&trigger.aabb))
+                .map(|body| body.id)
+                .collect();
+            inside.sort_unstable();
+            inside.dedup();
+            Some((trigger.id, inside))
+        })
+        .collect();
+    for (id, inside) in now {
+        world.trigger_inside.insert(id, inside);
+    }
+
+    Ok(world)
+}

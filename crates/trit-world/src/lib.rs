@@ -26,6 +26,10 @@
 
 use std::collections::HashMap;
 
+mod scene_file;
+
+pub use scene_file::SceneError;
+
 pub use trit_sim::{interacts, Contact, ContactOther, StaticBox, LAYER_DEFAULT};
 use trit_sim::{Sim, SpaceStats, StepStats};
 use trit_spatial::{sweep_toi, Grid};
