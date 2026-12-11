@@ -1356,6 +1356,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "trit-check"
+version = "0.1.0"
+dependencies = [
+ "trit-kernel",
+ "trit-latency",
+ "trit-runtime",
+ "trit-view-adapter",
+]
+
+[[package]]
 name = "trit-headless"
 version = "0.1.0"
 dependencies = [

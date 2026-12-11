@@ -9,6 +9,7 @@ members = [
     "crates/trit-runtime",
     "crates/trit-swrast",
     "crates/trit-sched",
+    "crates/trit-check",
 ]
 
 [workspace.package]

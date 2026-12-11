@@ -1630,6 +1630,80 @@ Linux 上钉核 0 同样可复现地差 50–80 倍（p99 354–533 µs vs 6–1
   `thread_priority_demo.exe` 与 `priority_demo.exe` 的输出即上表。
 - 复跑：`TRIT_TP_FRAMES=240 TRIT_TP_LOOP=… TRIT_TP_RENDER=…`，一个组合一个进程；
   `TRIT_SCHED_SPIN_US` 扫窗口时同样一档一个进程。
+## 5.28 M1.50 落地情况（场景检查：一帧画出来了，不等于这一帧是对的）
+
+到 §5.27 为止，这套引擎能说清楚的事情是"这一帧花了多久""像素对不对""延迟链路每一段多少"。
+它一句话也说不出来的是"这一帧本身是不是错的"。哈希会通过、帧时间会通过、像素比对会通过——
+只要渲染器照着错的场景画，三者全都通过。一个方块陷进地面 5 cm、两个道具重合在一处、一个快
+物体一帧飞过整面墙、镜头掉到近裁剪面以下，这四种情况在这套指标体系里是完全隐形的。
+
+所以新增 `crates/trit-check`：不看像素，只看位置；零依赖；整数毫米；调试构建里对着生成这一帧
+的实例表调一次。
+
+```text
+let report = trit_check::check(&bodies, Some(&camera), &CheckConfig::default());
+debug_assert!(report.is_clean(), "{}", report.summary());
+```
+
+### 六项检查，各自的理由
+
+| 检查 | 级别 | 判据 | 为什么存在 |
+| --- | --- | --- | --- |
+| `interpenetration` | error | 两个 AABB 在三个轴上重叠都超过 `overlap_eps_mm`（默认 1 mm），深度取**最小**重叠轴 | 视觉上最严重：接缝处 z-fighting，而且其中一个在玩家看不见的几何里，通常意味着刷新点或合并逻辑错了 |
+| `sunk` | error | 底面低于地面超过 `sunk_eps_mm`（5 mm） | 最廉价的回归：它能在每次回放、每次哈希里活下来，直到有人走到那个角落 |
+| `floating` | info | 底面高出地面超过 `float_mm`（50 mm） | 引擎没有"支撑"概念，悬空的东西可能本来就该悬空，所以只报 info |
+| `tunneling` | warning | 一步位移超过自身宽度的 `tunnel_widths` 倍（默认 2） | 本引擎没有任何 sweep，一帧走一整个身位就可能穿过薄墙；正因为没实现才要报 |
+| `teleport` | warning | 一步位移超过 `teleport_mm`（5000 mm） | 帧号算错、reset 没重置、插值吃到旧位置，都会长这样 |
+| `camera-low` | error | 眼高低于地面 `min_eye_mm`（300 mm ≈ 近裁面 0.15 m + 余量） | 低于近裁面时渲染器会照画，画出来的世界看着像翻过来了 |
+
+明确不做的：**NaN 检查**——位置是 `i64` 毫米，非有限值在这个类型里表示不出来，这一类 bug 是靠
+类型排掉的，不是靠检查。**旋转/OBB**——盒子按轴对齐、三轴对称（`half_mm`）处理，和参考光栅器
+画的一致；带旋转的网格要 OBB/SAT，那属于知道自身朝向的资产。**跨空间比较**——两个 `space` 不同
+的实体只计数、不比较：帧局部的坐标跨帧没有意义，而帧图不归这个 crate 管。
+
+### 第一次运行就抓到场景里一个真错
+
+用 240 帧、11 个方块的行走场景跑干净档，报出来每帧 5 条 `interpenetration`、最深 2400 mm。
+原因是这批 demo 从 M1.40 起就把 11 个方块放在**6 个不同坐标**上（`i % 6` 的六个分支），后 5 个
+和第 1 圈完全重合——五对同位置的方块，画出来只是 z-fighting，而此前所有指标都在测帧时间，没人
+注意。`health_demo` 把第二圈沿 z 挪开 12 m 之后干净通过；M1.40–M1.47 的 demo 保持原样不动
+（那里的数字是历史记录，改了几何就等于改了那些证据），这个缺陷只在这里记一笔。
+
+### 干净档与注入档的数字
+
+Linux 云主机（2 vCPU，release）：240 帧、11 个实体、**13 200** 次配对测试、0 次跨空间跳过；
+单帧检查开销 **p50 1.4 µs、p90 1.5 µs**——相对 8.33 ms 的帧预算约万分之一点七；Windows 桌面同一份代码是 **p50 0.2 µs**，两平台差 7 倍，说明这个数只跟机器有关，不能当常数。
+
+注入档每个缺陷一帧，全部被检出且深度对得上：
+
+| 注入 | 检出 | 数值 |
+| --- | --- | --- |
+| 第 3 个方块下沉 250 mm | `sunk` | 250 mm（底面 −250） |
+| 两个 1 m 方块错开 120 mm 叠放 | `interpenetration` | 880 mm（x 轴是最省分离轴，不是共享的 1 m） |
+| 一步走 3 m（自身半宽 500 mm） | `tunneling` | 3000 mm |
+| 一步走 8 m | `tunneling` + `teleport` | 8000 mm |
+| 眼高 150 mm | `camera-low` | 150 mm（需要 300） |
+
+demo 里每个用例都 `assert`，检查器退化成恒真会当场失败——"从没触发过的检查"和"没有检查"在
+输出上是一回事。
+
+### 代价、边界、下一步
+
+- 配对是 O(n²) 且带 x 轴早退。11 个实体 55 对，1.4 µs；一千个道具就会到毫秒级，那时必须先上
+  宽相位（网格/BVH），这条现在就写清楚，免得以后把 1.4 µs 当成能线性放大。
+- 只检查"当前帧的静态几何"。没有速度、没有 sweep、没有连续碰撞：`tunneling` 报的是"这一步
+  太大了"，不是"它真的穿过去了"。
+- 还没接进 `Runtime`：现在由调用方把 `InstanceSpec` 转成 `Body`（尺寸规则在调用方，因为
+  `trit-swrast` 的 `0.5 + (asset%3)*0.35` 是参考光栅器的约定，不该被检查器复制一份）。
+- 与延迟链路的关系：`Health` 只吃 `Report`，不知道 marker；如果以后要在"掉帧的那一帧"额外
+  跑一次全量检查，是 `Runtime` 的策略问题，不是这个 crate 的。
+
+### 验证
+
+- Linux：`cargo test --workspace` **233**（新增 `trit-check` 10）；`--features trit-store/sqlite`
+  **238**；`fmt`、`clippy --all-targets` 干净。
+- Windows：`cargo build --release -p trit-check --example health_demo` 通过；输出见上两表。
+- 复跑：`cargo run --release -p trit-check --example health_demo`。
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。
