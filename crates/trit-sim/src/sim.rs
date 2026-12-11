@@ -278,7 +278,12 @@ impl SpaceSim {
                 stats.blocked += 1;
             }
         }
-        stats.pushed = self.resolve_pushes(max_slides, push_passes);
+        let (pushed, separated_mm) = self.resolve_pushes(max_slides, push_passes);
+        stats.pushed = pushed;
+        // `pushed_mm` is the depenetration this step actually applied: pair
+        // separation plus anything a wall clamp had to undo. It used to count
+        // only the clamp, so a heap of bodies reported `pushed = 10, pushed_mm = 0`.
+        stats.pushed_mm += separated_mm;
         stats
     }
 
@@ -442,11 +447,19 @@ impl SpaceSim {
     /// see — bodies that were created overlapping, or pushed into each other by a
     /// clamp. It separates them and never claims they stopped each other, which is
     /// why `StepStats::pushed` is a count, not a proof of contact.
-    fn resolve_pushes(&mut self, max_slides: u8, push_passes: u8) -> u64 {
+    fn resolve_pushes(&mut self, max_slides: u8, push_passes: u8) -> (u64, i64) {
         if self.movers.len() < 2 || push_passes == 0 {
-            return 0;
+            return (0, 0);
         }
         let mut pushed = vec![false; self.movers.len()];
+        // Corrections are accumulated for the whole pass and applied at once
+        // (Jacobi, not Gauss-Seidel). Applying each pair as it is found lets the
+        // later pairs undo the earlier ones: a row of overlapping bodies then
+        // oscillates between "separated" and "overlapping by the same amount"
+        // forever, no matter how many passes are bought. M1.66's gate caught
+        // exactly that — 10 bodies born 10 mm apart settled at a permanent 4 mm.
+        let mut delta = vec![[0i64; 3]; self.movers.len()];
+        let mut applied_mm = 0i64;
         for _ in 0..push_passes {
             self.mover_grid.clear();
             for mover in &self.movers {
@@ -456,6 +469,7 @@ impl SpaceSim {
             if pairs.is_empty() {
                 break;
             }
+            delta.fill([0; 3]);
             let mut any = false;
             for (ia, ib) in pairs {
                 let (ia, ib) = (ia as usize, ib as usize);
@@ -469,14 +483,22 @@ impl SpaceSim {
                 // Half each, remainder to the later body so both always move.
                 let half = depth / 2;
                 let rest = depth - half;
-                self.movers[ib].body = shift(b, axis, sign * rest);
-                self.movers[ia].body = shift(a, axis, -sign * half);
+                delta[ib][axis] += sign * rest;
+                delta[ia][axis] -= sign * half;
                 pushed[ia] = true;
                 pushed[ib] = true;
                 any = true;
             }
             if !any {
                 break;
+            }
+            for (mover, correction) in self.movers.iter_mut().zip(delta.iter()) {
+                for (axis, by) in correction.iter().enumerate() {
+                    if *by != 0 {
+                        mover.body = shift(mover.body, axis, *by);
+                        applied_mm += by.abs();
+                    }
+                }
             }
         }
         let Self {
@@ -497,8 +519,9 @@ impl SpaceSim {
             mover.body = clamp.to;
             mover.last.to = clamp.to;
             mover.last.pushed_mm += clamp.pushed_mm;
+            applied_mm += clamp.pushed_mm;
         }
-        count
+        (count, applied_mm)
     }
 }
 
@@ -573,7 +596,7 @@ impl Sim {
         Self {
             cell_mm: cell_mm.max(SKIN_MM * 2),
             max_slides: 4,
-            push_passes: 2,
+            push_passes: 16,
             swept: true,
             sweep_passes: 3,
             impulses: true,
@@ -632,6 +655,11 @@ impl Sim {
     }
 
     /// Overlap-resolution passes between movers per step (default 2, 0 disables).
+    /// Depenetration rounds per step. The default is 16: each round is a Jacobi
+    /// sweep, which converges without the oscillation a sequential sweep shows on
+    /// a row of bodies, but needs more rounds to reach zero (a queue that a
+    /// 2-round sequential sweep cleared needs ~16). Rounds stop as soon as no
+    /// pair overlaps, so a world that never overlaps pays one broad phase.
     pub fn with_push_passes(mut self, passes: u8) -> Self {
         self.push_passes = passes;
         self
@@ -1042,6 +1070,77 @@ mod tests {
             (a.center()[0] - a.center()[1]).abs() <= SKIN_MM,
             "kept the 45° angle"
         );
+    }
+
+    #[test]
+    fn a_row_born_overlapping_separates_and_stays_separated() {
+        // Ten bodies of half-extent 100 born 10 mm apart: every pair overlaps, and
+        // a sequential sweep settled at a permanent 4 mm. Jacobi rounds converge.
+        let mut sim = Sim::new(2_000);
+        for i in 0..10u64 {
+            sim.space_mut(1)
+                .add_body(i, Aabb::cube([i as i64 * 10, 100, 0], 100), [0, 0, 0]);
+        }
+        let first = sim.step(STEP_120);
+        assert_eq!(first.pushed, 10, "every body took part");
+        assert!(first.pushed_mm > 0, "the separation is counted");
+        let mut last = first;
+        for _ in 0..8 {
+            last = sim.step(STEP_120);
+        }
+        assert_eq!(last.pushed, 0, "nothing left to separate");
+        assert_eq!(last.pushed_mm, 0, "and nothing to report");
+        let mut xs: Vec<i64> = sim
+            .space(1)
+            .expect("space")
+            .movers()
+            .iter()
+            .map(|mover| mover.body().center()[0])
+            .collect();
+        xs.sort_unstable();
+        for pair in xs.windows(2) {
+            assert_eq!(pair[1] - pair[0], 200, "touching, not overlapping: {xs:?}");
+        }
+    }
+
+    #[test]
+    fn a_short_row_converges_even_with_two_passes() {
+        // Fewer rounds per step is slower, not stuck: four bodies need four steps
+        // with two Jacobi rounds where sixteen rounds take one.
+        let mut sim = Sim::new(2_000).with_push_passes(2);
+        for i in 0..4u64 {
+            sim.space_mut(1)
+                .add_body(i, Aabb::cube([i as i64 * 10, 100, 0], 100), [0, 0, 0]);
+        }
+        for _ in 0..8 {
+            sim.step(STEP_120);
+        }
+        let mut xs: Vec<i64> = sim
+            .space(1)
+            .expect("space")
+            .movers()
+            .iter()
+            .map(|mover| mover.body().center()[0])
+            .collect();
+        xs.sort_unstable();
+        for pair in xs.windows(2) {
+            assert_eq!(pair[1] - pair[0], 200, "{xs:?}");
+        }
+    }
+
+    #[test]
+    fn pushed_mm_reports_pair_separation_not_only_wall_clamps() {
+        // Two bodies overlapping by 50 mm and nothing else: the only millimetres
+        // this step applies are the separation, and they must be reported.
+        let mut sim = Sim::new(2_000);
+        sim.space_mut(1)
+            .add_body(1, Aabb::cube([0, 100, 0], 100), [0, 0, 0]);
+        sim.space_mut(1)
+            .add_body(2, Aabb::cube([150, 100, 0], 100), [0, 0, 0]);
+        let stats = sim.step(STEP_120);
+        assert_eq!(stats.pushed, 2);
+        assert_eq!(stats.pushed_mm, 50, "25 mm each, 50 mm in total");
+        assert_eq!(stats.clamped, 0, "no walls involved");
     }
 
     #[test]

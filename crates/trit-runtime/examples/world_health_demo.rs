@@ -10,11 +10,12 @@
 
 use std::time::Instant;
 
-use trit_check::{check_world, CheckConfig, Checker, Health, Kind};
+use trit_check::{check_world, CheckConfig, Checker, Gate, GateVerdict, Health, Kind};
 use trit_kernel::prelude::*;
 use trit_runtime::{Runtime, World};
 use trit_spatial::Aabb;
 use trit_view_adapter::HashBackend;
+use trit_world::World as OwnedWorld;
 
 const FRAME_NS: u64 = 1_000_000_000 / 120;
 const CLEAR: [f32; 4] = [0.02, 0.02, 0.03, 1.0];
@@ -204,4 +205,64 @@ fn main() {
     let caught = caught.expect("watchdog missed the defect");
     println!("planted overlap in zone {last}: caught on zone turn {caught} (of {zones})");
     assert!(caught <= zones);
+
+    // 6. The gate: geometry plus the solver's own counters.
+    //
+    // Ten bodies born 10 mm apart all overlap each other. A plain audit says
+    // "overlap" and stops there; the gate says whether the solver is closing it.
+    let mut heap = OwnedWorld::new(2_000);
+    for i in 0..10 {
+        heap.spawn(1, cube([i * 10, 100, 0], 100), [0, 0, 0], 1);
+    }
+    let mut gate = Gate::new(config);
+    let mut sequence = String::new();
+    for _ in 0..12 {
+        let stats = heap.tick(FRAME_NS);
+        let verdict = gate.observe(&heap, &stats);
+        sequence.push(' ');
+        match verdict {
+            GateVerdict::Residual { depth_mm, .. } => sequence.push_str(&format!("r{depth_mm}")),
+            other => sequence.push_str(other.name()),
+        }
+    }
+    println!("gate over a 10-body heap born 10 mm apart:{sequence}");
+    println!("gate: {}", gate.summary());
+    let clean = gate.ticks() - gate.resolved() - gate.residual() - gate.unexplained();
+    assert_eq!(clean, 6, "every tick is classified: {sequence}");
+    assert!(gate.resolved() > 0, "the solver did separate the heap");
+    assert_eq!(gate.unexplained(), 0, "nothing happened without a push");
+    assert!(
+        !gate.is_ok(),
+        "an early residual stays on the record: {}",
+        gate.summary()
+    );
+
+    // The same overlap with separation switched off. Now nothing pushed, yet the
+    // geometry overlaps: `Unexplained`, the state that must never pass a gate.
+    let mut stuck = OwnedWorld::new(2_000).with_push_passes(0);
+    stuck.spawn(1, cube([0, 100, 0], 100), [0, 0, 0], 1);
+    stuck.spawn(1, cube([150, 100, 0], 100), [0, 0, 0], 1);
+    let mut gate = Gate::new(config);
+    let stats = stuck.tick(FRAME_NS);
+    let verdict = gate.observe(&stuck, &stats);
+    let GateVerdict::Unexplained { pairs, depth_mm } = verdict else {
+        panic!("expected unexplained, got {verdict:?}");
+    };
+    println!("gate with separation off: unexplained {pairs} pair, {depth_mm} mm deep");
+    assert!(!gate.is_ok());
+
+    // What the gate costs, when it is used as a CI/debug gate.
+    let world = rt.world().expect("world");
+    let mut gate = Gate::new(config);
+    let stats = world.last_stats().expect("stats");
+    let start = Instant::now();
+    for _ in 0..checks {
+        std::hint::black_box(gate.observe(world, &stats));
+    }
+    let gate_us = start.elapsed().as_nanos() as f64 / checks as f64 / 1_000.0;
+    println!(
+        "gate over {} bodies: {gate_us:.2} us/tick ({:.1}x the check alone)",
+        world.body_count(),
+        gate_us / check_us
+    );
 }

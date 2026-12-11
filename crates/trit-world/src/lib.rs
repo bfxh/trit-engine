@@ -41,6 +41,7 @@ pub struct World {
     ticks: u64,
     grid_rebuilds: u64,
     next_body: u64,
+    last_stats: Option<WorldStats>,
 }
 
 /// One scene: statics, bodies, broad phase.
@@ -119,12 +120,31 @@ impl World {
             ticks: 0,
             grid_rebuilds: 0,
             next_body: 1,
+            last_stats: None,
         }
     }
 
     /// The solver, for settings (`swept`, `push_passes`, …) that are not per zone.
     pub fn sim(&self) -> &Sim {
         &self.sim
+    }
+
+    /// Rebuild with a solver that resolves overlaps in at most `passes` rounds.
+    ///
+    /// `0` turns depenetration off: overlapping bodies stay overlapping, and
+    /// [`WorldStats::solver`] reports `pushed == 0` while the geometry says
+    /// otherwise — which is exactly what a check gate has to be able to see.
+    pub fn with_push_passes(mut self, passes: u8) -> Self {
+        self.sim = self.sim.with_push_passes(passes);
+        self
+    }
+
+    /// The statistics of the most recent [`World::tick`], if any.
+    ///
+    /// One tick per call: a frame that runs two fixed steps keeps only the last
+    /// step's counters. A gate that needs every step has to tick the world itself.
+    pub fn last_stats(&self) -> Option<WorldStats> {
+        self.last_stats
     }
 
     /// The zone for `id`, created empty on first use — the same on-demand rule the
@@ -268,12 +288,14 @@ impl World {
             rebuilds += 1;
         }
         self.grid_rebuilds += rebuilds;
-        WorldStats {
+        let stats = WorldStats {
             ticks: self.ticks,
             bodies,
             grid_rebuilds: rebuilds,
             solver,
-        }
+        };
+        self.last_stats = Some(stats);
+        stats
     }
 }
 

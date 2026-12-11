@@ -15,6 +15,12 @@
 //!   coverage is complete after one cycle. This is the "watchdog" shape: every
 //!   frame pays a slice, no frame pays the audit.
 //!
+//! The third mode is a **gate** on one tick: [`Gate::observe`] reads the solver's
+//! own counters ([`WorldStats::solver`]) next to the geometry the tick left
+//! behind. That is the difference between "clean because nothing happened" and
+//! "clean because the solver quietly fixed it" — the checker alone cannot tell
+//! those apart.
+//!
 //! Two things the bridge has to be honest about:
 //!
 //! - **Zone ids become spaces.** A body's `space` is its zone, so two zones at the
@@ -24,9 +30,9 @@
 //!   fits inside it. That under-reports an overlap rather than inventing one, and
 //!   it is a real limitation, not a rounding detail.
 
-use trit_world::{World, Zone};
+use trit_world::{World, WorldStats, Zone};
 
-use crate::{check, Body, Camera, CheckConfig, Health, Point, Report};
+use crate::{check, Body, Camera, CheckConfig, Health, Kind, Point, Report};
 
 /// The check bodies behind a world, in zone order.
 ///
@@ -187,4 +193,178 @@ fn push_zone(zone: &Zone, out: &mut Vec<Body>) {
 
 fn smallest_half(half_mm: [i64; 3]) -> i64 {
     half_mm[0].min(half_mm[1]).min(half_mm[2])
+}
+
+/// What one tick left behind, judged against what the solver says it did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateVerdict {
+    /// Nothing overlapped and the solver reports no depenetration.
+    Clean,
+    /// Nothing overlaps, and the solver reports it pushed bodies apart.
+    Resolved,
+    /// The solver pushed, but overlap survived the push.
+    Residual { pairs: u64, depth_mm: i64 },
+    /// Geometry overlaps while the solver reports no push at all.
+    Unexplained { pairs: u64, depth_mm: i64 },
+}
+
+impl GateVerdict {
+    /// A name for tables and logs.
+    pub fn name(&self) -> &'static str {
+        match self {
+            GateVerdict::Clean => "clean",
+            GateVerdict::Resolved => "resolved",
+            GateVerdict::Residual { .. } => "residual",
+            GateVerdict::Unexplained { .. } => "unexplained",
+        }
+    }
+
+    /// The tick is acceptable: either nothing overlapped, or the solver says it
+    /// fixed exactly that.
+    pub fn is_ok(&self) -> bool {
+        matches!(self, GateVerdict::Clean | GateVerdict::Resolved)
+    }
+}
+
+/// A per-tick gate over an owned world: geometry plus the solver's own counters.
+///
+/// The point is to stop a "clean" verdict from hiding work: a world that ends
+/// every tick with zero overlap can be clean because nothing happened, or because
+/// the solver pushed bodies apart. [`Gate`] separates the two, and calls out the
+/// two cases that should never happen — overlap that survived a push, and overlap
+/// that no push accounts for.
+///
+/// Costs one full check per tick, with a reused body list. That is a debug/CI
+/// tool, not a production per-frame gate; [`Checker::observe_next`] is the cheap
+/// sampler for production.
+#[derive(Debug)]
+pub struct Gate {
+    config: CheckConfig,
+    scratch: Vec<Body>,
+    ticks: u64,
+    resolved: u64,
+    residual: u64,
+    unexplained: u64,
+    worst_residual_mm: i64,
+    worst_unexplained_mm: i64,
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        Self::new(CheckConfig::default())
+    }
+}
+
+impl Gate {
+    /// A gate with the given thresholds.
+    pub fn new(config: CheckConfig) -> Self {
+        Self {
+            config,
+            scratch: Vec::new(),
+            ticks: 0,
+            resolved: 0,
+            residual: 0,
+            unexplained: 0,
+            worst_residual_mm: 0,
+            worst_unexplained_mm: 0,
+        }
+    }
+
+    /// Judge the tick that just happened. Call it right after `world.tick(..)`
+    /// with that call's stats — the gate cannot check that they belong together.
+    pub fn observe(&mut self, world: &World, stats: &WorldStats) -> GateVerdict {
+        self.scratch.clear();
+        for zone in world.zones() {
+            push_zone(zone, &mut self.scratch);
+        }
+        let report = check(&self.scratch, None, &self.config);
+        let mut pairs = 0u64;
+        let mut depth_mm = 0i64;
+        for finding in report.findings() {
+            if finding.kind == Kind::Interpenetration {
+                pairs += 1;
+                depth_mm = depth_mm.max(finding.amount_mm);
+            }
+        }
+
+        self.ticks += 1;
+        let pushed = stats.solver.pushed > 0;
+        match (pairs > 0, pushed) {
+            (false, false) => GateVerdict::Clean,
+            (false, true) => {
+                self.resolved += 1;
+                GateVerdict::Resolved
+            }
+            (true, true) => {
+                self.residual += 1;
+                self.worst_residual_mm = self.worst_residual_mm.max(depth_mm);
+                GateVerdict::Residual { pairs, depth_mm }
+            }
+            (true, false) => {
+                self.unexplained += 1;
+                self.worst_unexplained_mm = self.worst_unexplained_mm.max(depth_mm);
+                GateVerdict::Unexplained { pairs, depth_mm }
+            }
+        }
+    }
+
+    /// Bodies the internal body list can hold without reallocating.
+    pub fn scratch_capacity(&self) -> usize {
+        self.scratch.capacity()
+    }
+
+    /// Ticks judged.
+    pub fn ticks(&self) -> u64 {
+        self.ticks
+    }
+
+    /// Ticks whose overlap the solver resolved.
+    pub fn resolved(&self) -> u64 {
+        self.resolved
+    }
+
+    /// Ticks with overlap that survived a push.
+    pub fn residual(&self) -> u64 {
+        self.residual
+    }
+
+    /// Ticks with overlap and no push at all.
+    pub fn unexplained(&self) -> u64 {
+        self.unexplained
+    }
+
+    /// Deepest surviving overlap, millimetres.
+    pub fn worst_residual_mm(&self) -> i64 {
+        self.worst_residual_mm
+    }
+
+    /// Deepest unaccounted overlap, millimetres.
+    pub fn worst_unexplained_mm(&self) -> i64 {
+        self.worst_unexplained_mm
+    }
+
+    /// No tick ever ended in a state the solver cannot account for.
+    pub fn is_ok(&self) -> bool {
+        self.residual == 0 && self.unexplained == 0
+    }
+
+    /// One line for a log.
+    pub fn summary(&self) -> String {
+        if self.is_ok() {
+            format!(
+                "{} ticks: {} resolved by the solver, no residual overlap",
+                self.ticks, self.resolved
+            )
+        } else {
+            format!(
+                "{} ticks: {} resolved, {} residual (worst {} mm), {} unexplained (worst {} mm)",
+                self.ticks,
+                self.resolved,
+                self.residual,
+                self.worst_residual_mm,
+                self.unexplained,
+                self.worst_unexplained_mm
+            )
+        }
+    }
 }

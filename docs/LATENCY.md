@@ -2779,6 +2779,73 @@ M1.64 的全量体检是 35 体 41–74 µs、131 体 **395 µs**。继续往下
 - **`pair tests` 的数会变**：门槛改回双循环后，同一 demo 的干净跑从 20 对/帧变成 **112 对/帧**（一个 zone 里 8 个体两两都测），`cross-space skipped` 仍是 384/帧——数变了，语义没变；§5.42 里的 2 400 是网格路径下的旧值。
 
 
+## 5.44 M1.66：让"干净"有歧义可查——Gate，以及它抓出的解算器振荡
+
+### 5.44.1 问题：零重叠可以是两件完全不同的事
+
+M1.65 的体检只会说"有没有重叠"。可一个世界每帧都以零重叠结束，可能因为**什么都没发生**，也可能因为**求解器在 tick 内把错误悄悄推开了**——后者在账上更危险：位置看起来合法，代价（谁被推了、推了多远）没人记。`StepStats` 里其实一直有 `pushed` / `pushed_mm`，但从没和几何对上过。
+
+M1.66 加的 `trit_check::Gate` 就是这张对账单：`observe(&World, &WorldStats)`，每 tick 一次，四态。
+
+| 判定 | 几何 | 求解器 | 含义 |
+| --- | --- | --- | --- |
+| `clean` | 无重叠 | 没推 | 什么都没发生 |
+| `resolved` | 无重叠 | 推了 | 干净，但是求解器挣来的 |
+| `residual` | 有重叠 | 推了 | 推了还没推开——**失败** |
+| `unexplained` | 有重叠 | 没推 | 叠着却没人认账——**失败** |
+
+`Gate` 自己累计 `ticks` / `resolved` / `residual` / `unexplained` / `worst_residual_mm` / `worst_unexplained_mm`，`is_ok()` 要求后两类**一次都没出现过**——它是 CI 闸门，不是快照。体表 `Vec` 复用，`scratch_capacity()` 可以断言不增长。
+
+### 5.44.2 这一步撞出的两个真问题
+
+拿 10 个半长 100、初生即互叠（间距 10 mm）的体做探针，一次 tick 一步：
+
+1. **`pushed_mm` 一直是 0**：`resolve_pushes` 只把墙夹持的毫米计入 `pushed_mm`，体对之间的分离从不记账。于是 10 体堆报 `pushed = 10, pushed_mm = 0`——计数说推了，毫米说没推。
+2. **逐对施力会振荡，堆永不收敛**：原实现（Gauss-Seidel）每找到一对就立刻改两个体的位置，后面的对会把前面的成果推翻。10 个初生重叠的体，6 tick 后仍残留 99 mm；`passes=16` 也卡在 **4 mm**，永远 `resolved` 却永远不干净；n=3/4 甚至每 tick 都报"推了"（推完又叠回去）。
+
+修复两件：`resolve_pushes` 改成 **Jacobi**——整轮把位移累积到 `delta`，一轮结束才一次性施加；`step` 把累积位移加进 `stats.pushed_mm`，语义从"墙夹持毫米"变成"本步实际施加的去穿透毫米"。
+
+### 5.44.3 收敛：Jacobi + 默认 16 轮
+
+同一条 10 体堆（间距 10 mm，半长 100，`passes = 16`），每 tick 后的 Gate 序列：
+
+```
+r23 r11 r5 r3 R R C C C C C C ...
+```
+
+第 4 tick 残差归零，第 7 tick 起完全 `clean` 且不再推。n=8 是 `r12 r4 R R`，n=2/3/4 一轮就 `R C C C`。
+
+代价是每步需要更多轮才清零：同一段"队列撞停"场景（4 体，步末不允许任何重叠），默认轮数 vs 步末最大残差：
+
+| `push_passes` | 2 | 4 | 8 | 16 | 32 |
+| --- | --- | --- | --- | --- | --- |
+| 逐对施力（旧） | 0（但堆会振荡） | — | — | 堆仍 4 mm | — |
+| Jacobi，关闭 swept | 25 mm | 6 mm | 1 mm | **0** | 0 |
+| Jacobi，开启 swept | 0 | 0 | 0 | 0 | 0 |
+
+所以默认 `push_passes` 从 2 提到 **16**：不是"更贵"，而是 2 轮的 Jacobi 只完成一半的扩散。没有重叠时第一轮就 `break`，只付一次宽相位——128 体（8 zone × 16）实测 **122.4 µs（passes 2） vs 119.2 µs（passes 16）**，差别在噪声里。
+
+### 5.44.4 实测（`--example world_health_demo`，Linux 2 vCPU）
+
+| 形状 | Gate 每 tick | 同一份 check | 备注 |
+| --- | --- | --- | --- |
+| 4 zone × 8 体（37 体） | **1.68 µs** | 1.51 µs | 1.2×，全量体检 |
+| 8 zone × 16 体（133 体） | **12.97 µs** | 11–14 µs | 1.1× |
+
+demo 里断言的东西：12 tick 的序列逐 tick 分类（2 resolved / 4 residual / 6 clean，`unexplained = 0`）；把 `with_push_passes(0)` 打开关掉分离，同一个 50 mm 重叠立刻变 `Unexplained { pairs: 1, depth_mm: 50 }`；Gate 的 scratch 容量在重复调用后不变。
+
+Windows 复跑（同一 demo）：37 体 Gate **1.11 µs/tick**、同一份 check 1.01 µs（1.1×），10 体堆的序列逐 tick 相同（`r23 r11 r5 r3 R R C …`）——整数毫米算术，跨平台应逐位一致，这里也确实一致。
+
+### 5.44.5 更正与缺口
+
+- **更正 §5.43.4 的最后一条**："让求解器把 `StepStats::pushed` 当第一证人（已在 sim 里计数，还没接到体检的报告里）"——M1.66 接上了，就是 `Gate`；而且接上第一件事就发现那个计数本身是错的（见 §5.44.2）。
+- **更正 M1.56 / §5.33 以来的解算器行为**：逐对立刻施加位移（Gauss-Seidel）在链式/堆叠重叠上会振荡，`passes` 再多也不收敛；M1.66 起改为 Jacobi。旧节里"mover 步末重叠消解"的结论仍然成立（队列场景两种算法都不重叠），但"多给几轮就能推开"是错的。
+- **`pushed_mm` 语义变更**：以前只算墙夹持，现在算本步施加的总去穿透毫米（体对分离 + 墙夹持）。`Mover::last().pushed_mm` 只保留墙夹持那部分，`StepStats::pushed_mm` 才是总数——两个字段不再同义，读的时候看清是哪一个。
+- **Gate 是历史，不是快照**：一个出生即重叠的堆会在头几 tick 记下 `residual`，之后即使全 `clean`，`is_ok()` 仍为 false。这是闸门该有的行为（一次失败就是失败），但别拿它当"当前世界健康"的读数——那是 `Checker`。
+- **Gate 每 tick 全量体检**：1.1–1.2× 单次 check 的开销，只适合 CI/调试；线上仍用 `Checker::observe_next` 轮转。
+- **n=10 的堆仍要 4 tick 才收敛**：Jacobi 的扩散速度与链长成正比。再压下去要么提高默认轮数（16 已经够），要么加松弛因子——没有证据需要，先记着。
+- **仍是立方体近似**：Gate 的深度上限受 `Body` 单一半长限制，与 §5.42.2 同一个缺口。
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。

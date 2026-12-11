@@ -147,6 +147,14 @@ Boot ──► Running ──► Paused
 - **门槛校准**：`CheckConfig::grid_min_bodies` 24 → 768（实测交叉点 ~700，见 §5.43）。这是纯配置修正，不改变任何判定的语义；测试里比较两条宽相位的用例改成显式强制 `0` / `usize::MAX`，不再依赖默认值。
 - **相机**：轮转时只在循环的第一区查（相机不属于任何 zone）。
 
+
+## 7.5 M1.66 实际动了什么：求解器的账本进了体检
+
+- **`trit_check::Gate`**（L3，`trit-check`）：`observe(&World, &WorldStats) -> GateVerdict`，四态 `clean` / `resolved` / `residual` / `unexplained`。它只读 `WorldStats`（`solver.pushed` / `solver.pushed_mm`），**不依赖 `trit-sim`**——层表没变，`check` 仍只认识 `spatial · world`；`Runtime` 仍不依赖它。
+- **`trit-world` 的出口**：`World::last_stats() -> Option<WorldStats>`（只保留最后一 tick）与 `World::with_push_passes(u8)`（`0` 用来制造 `unexplained`）。世界是唯一知道"这一 tick 的求解器做了什么"的一层，所以账本从这里出，而不是让 Gate 去猜。
+- **L2 内部算法变更，不改分层**：`trit-sim::resolve_pushes` 从逐对施力改为 Jacobi（整轮累积再一次施加），默认轮数 2 → 16。这是 `trit-sim` 自己的事，`trit-world` 只透传一个设置项。
+- **计数字段语义**：`StepStats::pushed_mm` 从"墙夹持毫米"扩成"本步施加的总去穿透毫米"；`Mover::last().pushed_mm` 仍是墙夹持。两个字段不再同义，写进 §5.44.5。
+- **为什么 Gate 不放进 `trit-world`**：它要跑完整七项体检（sunk/floating/tunneling…），那是 `trit-check` 的知识；世界只该提供账本，不该长出判定。
 ## 8. 新增一个 crate 的清单
 
 1. 在 `crates/trit-runtime/tests/layers.rs` 的 `ALLOWED` 里加一行（写清它允许依赖谁）。
