@@ -177,6 +177,7 @@ pub struct Runtime {
     /// other end of the render interpolation.
     prev_camera: WorldPos,
     position_interpolation: bool,
+    camera_extrapolation: bool,
 }
 
 impl Runtime {
@@ -211,6 +212,7 @@ impl Runtime {
             dropped_events: 0,
             prev_camera: camera,
             position_interpolation: true,
+            camera_extrapolation: false,
         }
     }
 
@@ -251,6 +253,26 @@ impl Runtime {
     /// this off reproduces the pre-M1.39 stepped camera, for measurement only.
     pub fn with_position_interpolation(mut self, enabled: bool) -> Self {
         self.position_interpolation = enabled;
+        self
+    }
+
+    /// Put the rendered camera *ahead* of the last step instead of behind it.
+    ///
+    /// Interpolation is honest but late: `lerp(prev, cur, alpha)` shows the camera
+    /// where it was one whole step ago, so a 60 Hz step under 120 Hz frames costs a
+    /// fixed 16.7 ms of camera lag. Extrapolation spends the same `alpha` forward
+    /// instead — `cur + alpha * (cur - prev)` — which is exact while the camera
+    /// moves at a constant velocity and wrong the moment the velocity changes.
+    ///
+    /// Off by default, and it needs [`Runtime::with_position_interpolation`] on:
+    /// without a previous step position there is nothing to extrapolate along.
+    /// A frame change between the two steps falls back to `cur` — extrapolating
+    /// across an origin rebase would invent a delta that never existed.
+    ///
+    /// The cost is one step of overshoot per direction change, in the direction the
+    /// camera just left (`docs/LATENCY.md` §5.20 measures both sides).
+    pub fn with_camera_extrapolation(mut self, enabled: bool) -> Self {
+        self.camera_extrapolation = enabled;
         self
     }
 
@@ -519,6 +541,9 @@ impl Runtime {
         if !self.position_interpolation || self.step_ns.is_none() {
             return self.camera;
         }
+        if self.camera_extrapolation {
+            return extrapolate_world_pos(self.prev_camera, self.camera, alpha);
+        }
         lerp_world_pos(self.prev_camera, self.camera, alpha)
     }
 
@@ -600,6 +625,31 @@ fn lerp_world_pos(prev: WorldPos, now: WorldPos, alpha: f32) -> WorldPos {
         let delta = b as i128 - a as i128;
         let moved = (delta as f64 * alpha as f64).round() as i128;
         (a as i128 + moved).clamp(i64::MIN as i128, i64::MAX as i128) as i64
+    };
+    WorldPos::new(
+        now.frame,
+        Vec3Mm::new(
+            mix(prev.local_mm.x, now.local_mm.x),
+            mix(prev.local_mm.y, now.local_mm.y),
+            mix(prev.local_mm.z, now.local_mm.z),
+        ),
+    )
+}
+
+/// Moves `now` on by `alpha` of the last step's displacement.
+///
+/// The mirror image of [`lerp_world_pos`]: same guards, same integer arithmetic,
+/// but the delta is added instead of retraced. Exact for constant velocity, and
+/// early by up to one step when the velocity changes direction — which is the
+/// whole trade.
+fn extrapolate_world_pos(prev: WorldPos, now: WorldPos, alpha: f32) -> WorldPos {
+    if prev.frame != now.frame || !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
+        return now;
+    }
+    let mix = |a: i64, b: i64| -> i64 {
+        let delta = b as i128 - a as i128;
+        let ahead = (delta as f64 * alpha as f64).round() as i128;
+        (b as i128 + ahead).clamp(i64::MIN as i128, i64::MAX as i128) as i64
     };
     WorldPos::new(
         now.frame,
@@ -1054,6 +1104,17 @@ mod tests {
         walk_mm: i64,
         tween: bool,
     ) -> (FrameOutcome, Option<SceneFrame>) {
+        walk_with(step_ns, dt_ns, frames, walk_mm, tween, false)
+    }
+
+    fn walk_with(
+        step_ns: u64,
+        dt_ns: u64,
+        frames: usize,
+        walk_mm: i64,
+        tween: bool,
+        extrapolate: bool,
+    ) -> (FrameOutcome, Option<SceneFrame>) {
         let graph = graph();
         let camera = camera_pos(&graph); // Terra.Landing, x = 10_000 mm
                                          // Static instance standing where the camera starts: its camera-relative
@@ -1061,7 +1122,8 @@ mod tests {
         let instance = spec_at(camera);
         let mut runtime = Runtime::new(graph, camera, 0.022, 89.0)
             .with_fixed_step_ns(step_ns)
-            .with_position_interpolation(tween);
+            .with_position_interpolation(tween)
+            .with_camera_extrapolation(extrapolate);
         let mut backend = Recording::default();
         let mut outcome = None;
         for _ in 0..frames {
@@ -1094,6 +1156,49 @@ mod tests {
         let frame = frame.expect("frame");
         let relative = frame.snapshot.instances[0].transform_m[0];
         assert!((relative + 6.0).abs() < 1e-6, "relative {relative}");
+    }
+
+    #[test]
+    fn extrapolated_camera_runs_ahead_of_the_last_step() {
+        // Same three frames as above: alpha 0.5 between 10 m and 22 m.
+        // Interpolation shows 16 m (one step behind); extrapolation shows
+        // 22 m + 0.5 * 12 m = 28 m, which is where the camera will be when the
+        // display actually reaches this frame.
+        let (outcome, frame) = walk_with(100_000_000, 50_000_000, 3, 12_000, true, true);
+        assert!((outcome.alpha - 0.5).abs() < 1e-6);
+        assert_eq!(outcome.render_camera.local_mm.x, 28_000);
+        // Instances stay camera-relative: the same static cube now sits 12 mm
+        // further away than it does with interpolation (18 m vs 6 m? no: 16 -> 6,
+        // 28 -> -6), because the origin moved forward.
+        let relative = frame.expect("frame").snapshot.instances[0].transform_m[0];
+        assert!((relative + 18.0).abs() < 1e-6, "relative {relative}");
+    }
+
+    #[test]
+    fn extrapolation_is_ignored_without_interpolation() {
+        // No previous step, nothing to extrapolate along: the stepped camera wins.
+        let (outcome, _) = walk_with(100_000_000, 50_000_000, 3, 12_000, false, true);
+        assert_eq!(outcome.render_camera.local_mm.x, 22_000);
+    }
+
+    #[test]
+    fn extrapolation_refuses_to_cross_a_frame_change() {
+        let frame_a = FrameId::new(1);
+        let frame_b = FrameId::new(2);
+        let prev = WorldPos::new(frame_a, Vec3Mm::new(1_000, 0, 0));
+        let now = WorldPos::new(frame_b, Vec3Mm::new(2_000, 0, 0));
+        assert_eq!(extrapolate_world_pos(prev, now, 0.5), now);
+        // And the ordinary guards.
+        let prev = WorldPos::new(frame_a, Vec3Mm::new(1_000, 0, 0));
+        let now = WorldPos::new(frame_a, Vec3Mm::new(2_000, 0, 0));
+        assert_eq!(extrapolate_world_pos(prev, now, 0.0), now);
+        assert_eq!(extrapolate_world_pos(prev, now, 1.0), now);
+        assert_eq!(extrapolate_world_pos(prev, now, f32::NAN), now);
+        assert_eq!(
+            extrapolate_world_pos(prev, now, 0.25).local_mm.x,
+            2_250,
+            "one quarter of the last step ahead"
+        );
     }
 
     #[test]
