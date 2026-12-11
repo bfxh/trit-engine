@@ -23,6 +23,13 @@
 //! - **interpenetration** — two boxes share volume. Visually the worst of the set:
 //!   z-fighting where they meet, and one of them is inside geometry the player
 //!   cannot see, which usually means the spawn or the merge is wrong.
+//! - **static-overlap** — a body shares volume with level geometry instead of
+//!   another body. Separate kind because the answer is different: the wall will
+//!   not move, so a body found inside it is either a spawn point nobody checked or
+//!   a level that loaded around a player. This is the "穿模" a checker that only
+//!   knows bodies cannot see at all — the scene looks empty next to the wall.
+//! - **static-pass-through** — the body ended the tick on the far side of a wall
+//!   with no overlap at either end. Same idea as `pass-through`, against geometry.
 //! - **sunk** — the box bottom is under the ground plane. Cheapest possible
 //!   regression: it survives every replay and every hash, and it is invisible until
 //!   someone walks to that corner.
@@ -58,7 +65,7 @@ mod inspector;
 mod owned;
 mod scene;
 pub use inspector::{FrameInspection, InspectionMode, Inspector};
-pub use owned::{bodies_of, check_world, Checker, Gate, GateVerdict, ZoneGate};
+pub use owned::{bodies_of, check_world, statics_of, Checker, Gate, GateVerdict, ZoneGate};
 pub use scene::{Scene, World, WorldFinding, WorldKind, WorldReport};
 
 /// A point or offset in millimetres, integer like the rest of the engine.
@@ -123,6 +130,44 @@ impl Body {
         self.prev_center_mm = Some(prev_center_mm);
         self
     }
+
+    /// The box this body occupies now.
+    pub fn aabb(&self) -> Aabb {
+        Aabb::cube(
+            [self.center_mm.x, self.center_mm.y, self.center_mm.z],
+            self.half_mm.max(0),
+        )
+    }
+
+    /// The box it occupied at the previous step, if it moved.
+    pub fn prev_aabb(&self) -> Option<Aabb> {
+        let prev = self.prev_center_mm?;
+        Some(Aabb::cube([prev.x, prev.y, prev.z], self.half_mm.max(0)))
+    }
+}
+
+/// A piece of level geometry, as the checker sees it: a box that never moves.
+///
+/// Before M1.76 a check only knew bodies, so a prop standing *inside* a wall was
+/// invisible — the scene was "clean" because nothing else was near it. Level
+/// geometry is not a body: it has no mass, no velocity and no tick, and it is
+/// three-axis (a 100 mm-thick door is not a cube), which is why it does not go
+/// through [`Body`] and its cube-only narrow phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaticBody {
+    /// Stable id for reporting, from the owner of the geometry.
+    pub id: u64,
+    /// Reference space the box is measured in; compared only inside it.
+    pub space: u64,
+    /// The box, millimetres.
+    pub aabb: Aabb,
+}
+
+impl StaticBody {
+    /// Geometry occupying `aabb` in `space`.
+    pub fn new(id: u64, space: u64, aabb: Aabb) -> Self {
+        Self { id, space, aabb }
+    }
 }
 
 /// Where the eye is, and in which space.
@@ -143,6 +188,11 @@ pub enum Kind {
     Floating,
     /// Two bodies share volume.
     Interpenetration,
+    /// A body shares volume with level geometry: it is inside a wall, a floor or
+    /// a door. Separate from [`Kind::Interpenetration`] because the fix is
+    /// different — level geometry does not move out of the way, and a body that
+    /// starts inside it is usually a spawn point that was never checked.
+    StaticOverlap,
     /// One tick moved further than the body's own width.
     Tunneling,
     /// One tick moved further than any gameplay should.
@@ -153,13 +203,19 @@ pub enum Kind {
     /// neither end of the tick overlaps. The overlap test cannot see this; the
     /// sweep can, and it is the difference between "moved far" and "went through".
     PassThrough,
+    /// The same crossing, against level geometry: the body ended the tick on the
+    /// far side of a wall with no overlap at either end. This is the wall-shaped
+    /// hole in a scene that otherwise looks clean.
+    StaticPassThrough,
 }
 
 impl Kind {
     /// Every kind, in report order.
-    pub const ALL: [Kind; 7] = [
+    pub const ALL: [Kind; 9] = [
         Kind::Interpenetration,
+        Kind::StaticOverlap,
         Kind::PassThrough,
+        Kind::StaticPassThrough,
         Kind::Sunk,
         Kind::Tunneling,
         Kind::CameraLow,
@@ -173,10 +229,12 @@ impl Kind {
             Kind::Sunk => "sunk",
             Kind::Floating => "floating",
             Kind::Interpenetration => "interpenetration",
+            Kind::StaticOverlap => "static-overlap",
             Kind::Tunneling => "tunneling",
             Kind::Teleport => "teleport",
             Kind::CameraLow => "camera-low",
             Kind::PassThrough => "pass-through",
+            Kind::StaticPassThrough => "static-pass-through",
         }
     }
 
@@ -185,21 +243,26 @@ impl Kind {
         match self {
             Kind::Floating => Severity::Info,
             Kind::Tunneling | Kind::Teleport => Severity::Warning,
-            Kind::Sunk | Kind::Interpenetration | Kind::CameraLow | Kind::PassThrough => {
-                Severity::Error
-            }
+            Kind::Sunk
+            | Kind::Interpenetration
+            | Kind::StaticOverlap
+            | Kind::CameraLow
+            | Kind::PassThrough
+            | Kind::StaticPassThrough => Severity::Error,
         }
     }
 
     fn slot(self) -> usize {
         match self {
             Kind::Interpenetration => 0,
-            Kind::Sunk => 1,
-            Kind::Tunneling => 2,
-            Kind::CameraLow => 3,
-            Kind::Teleport => 4,
-            Kind::Floating => 5,
-            Kind::PassThrough => 6,
+            Kind::StaticOverlap => 1,
+            Kind::Sunk => 2,
+            Kind::Tunneling => 3,
+            Kind::CameraLow => 4,
+            Kind::Teleport => 5,
+            Kind::Floating => 6,
+            Kind::PassThrough => 7,
+            Kind::StaticPassThrough => 8,
         }
     }
 }
@@ -295,8 +358,10 @@ impl Default for CheckConfig {
 #[derive(Clone, Debug, Default)]
 pub struct Report {
     bodies: u64,
+    statics: u64,
     possible_pairs: u64,
     tested_pairs: u64,
+    static_pairs: u64,
     cross_space_pairs: u64,
     suppressed: u64,
     findings: Vec<Finding>,
@@ -308,6 +373,11 @@ impl Report {
         self.bodies
     }
 
+    /// Pieces of level geometry examined.
+    pub fn statics(&self) -> u64 {
+        self.statics
+    }
+
     /// Pairs the scene has in total, `n * (n - 1) / 2` before any broad phase.
     pub fn possible_pairs(&self) -> u64 {
         self.possible_pairs
@@ -316,6 +386,11 @@ impl Report {
     /// Pairs the broad phase actually handed to the narrow phase.
     pub fn tested_pairs(&self) -> u64 {
         self.tested_pairs
+    }
+
+    /// Body-versus-geometry tests performed, after the per-space filter.
+    pub fn static_pairs(&self) -> u64 {
+        self.static_pairs
     }
 
     /// Pairs skipped because the two bodies live in different spaces.
@@ -353,9 +428,20 @@ impl Report {
     /// One line, for assertions and logs.
     pub fn summary(&self) -> String {
         if self.findings.is_empty() {
+            // Geometry only appears in the line when it was examined: a body-only
+            // scene keeps the exact wording it had before M1.76, so existing
+            // logs and assertions do not silently change meaning.
+            let statics = if self.statics > 0 {
+                format!(
+                    ", {} statics, {} static pairs",
+                    self.statics, self.static_pairs
+                )
+            } else {
+                String::new()
+            };
             return format!(
-                "clean: {} bodies, {} pairs, {} cross-space pairs skipped",
-                self.bodies, self.tested_pairs, self.cross_space_pairs
+                "clean: {} bodies, {} pairs{}, {} cross-space pairs skipped",
+                self.bodies, self.tested_pairs, statics, self.cross_space_pairs
             );
         }
         let mut parts = Vec::new();
@@ -378,10 +464,11 @@ impl Report {
 #[derive(Clone, Debug, Default)]
 pub struct Health {
     frames: u64,
-    counts: [u64; 7],
-    worst: [i64; 7],
+    counts: [u64; 9],
+    worst: [i64; 9],
     suppressed: u64,
     pairs: u64,
+    static_pairs: u64,
     cross_space: u64,
 }
 
@@ -390,6 +477,7 @@ impl Health {
     pub fn observe(&mut self, report: &Report) {
         self.frames += 1;
         self.pairs += report.tested_pairs();
+        self.static_pairs += report.static_pairs();
         self.cross_space += report.cross_space_pairs();
         self.suppressed += report.suppressed();
         for finding in report.findings() {
@@ -417,6 +505,11 @@ impl Health {
     /// Total overlap tests performed across all frames.
     pub fn pairs(&self) -> u64 {
         self.pairs
+    }
+
+    /// Total body-versus-geometry tests across all frames.
+    pub fn static_pairs(&self) -> u64 {
+        self.static_pairs
     }
 
     /// Pairs skipped across all frames.
@@ -455,10 +548,32 @@ impl Health {
     }
 }
 
-/// Run every check over one frame.
+/// Run every check over one frame, without level geometry.
+///
+/// Kept as the body-only entry so the dozens of callers that never had geometry
+/// keep compiling and keep meaning the same thing. A scene that owns level
+/// geometry should call [`check_with`] instead — otherwise a prop inside a wall
+/// is simply not looked at.
 pub fn check(bodies: &[Body], camera: Option<&Camera>, config: &CheckConfig) -> Report {
+    check_with(bodies, &[], camera, config)
+}
+
+/// Run every check over one frame, bodies and level geometry.
+///
+/// Geometry gets its own two kinds ([`Kind::StaticOverlap`],
+/// [`Kind::StaticPassThrough`]) rather than being mixed into the body pair checks:
+/// the narrow phase is different (a static keeps its three half extents, a body
+/// is a cube), the failure means something different, and a caller reading
+/// `interpenetration x0` should not have to wonder whether walls were included.
+pub fn check_with(
+    bodies: &[Body],
+    statics: &[StaticBody],
+    camera: Option<&Camera>,
+    config: &CheckConfig,
+) -> Report {
     let mut report = Report {
         bodies: bodies.len() as u64,
+        statics: statics.len() as u64,
         possible_pairs: (bodies.len() as u64) * (bodies.len() as u64).saturating_sub(1) / 2,
         ..Report::default()
     };
@@ -634,6 +749,72 @@ pub fn check(bodies: &[Body], camera: Option<&Camera>, config: &CheckConfig) -> 
                         amount_mm: travelled as i64,
                     },
                 );
+            }
+        }
+    }
+
+    // Level geometry, last: it needs no broad phase. A zone holds tens of boxes,
+    // and the per-space filter has already thrown away every other zone — a grid
+    // here would cost more than the loop it replaces (the crossover measured for
+    // bodies was ~700, §5.43, and geometry is an order of magnitude smaller).
+    for body in bodies {
+        let now = body.aabb();
+        for geometry in statics {
+            if geometry.space != body.space {
+                continue;
+            }
+            report.static_pairs += 1;
+            let depth = now.penetration(&geometry.aabb);
+            if depth > config.overlap_eps_mm {
+                push(
+                    &mut report,
+                    Finding {
+                        kind: Kind::StaticOverlap,
+                        severity: Kind::StaticOverlap.severity(),
+                        id: body.id,
+                        other: Some(geometry.id),
+                        amount_mm: depth,
+                    },
+                );
+                // Inside a wall is not also a crossing; one defect, one finding.
+                continue;
+            }
+            let Some(prev_center) = body.prev_center_mm else {
+                continue;
+            };
+            let Some(prev) = body.prev_aabb() else {
+                continue;
+            };
+            // Starting inside the geometry is the overlap case, not a crossing —
+            // and if it was reported last tick, this tick would only repeat it.
+            if prev.overlaps(&geometry.aabb) {
+                continue;
+            }
+            let delta = [
+                body.center_mm.x - prev_center.x,
+                body.center_mm.y - prev_center.y,
+                body.center_mm.z - prev_center.z,
+            ];
+            if delta == [0, 0, 0] {
+                continue;
+            }
+            if let Some(toi) = sweep_toi(&prev, delta, &geometry.aabb) {
+                if toi > 0.0 {
+                    let travelled =
+                        ((delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]) as f64)
+                            .sqrt()
+                            * toi as f64;
+                    push(
+                        &mut report,
+                        Finding {
+                            kind: Kind::StaticPassThrough,
+                            severity: Kind::StaticPassThrough.severity(),
+                            id: body.id,
+                            other: Some(geometry.id),
+                            amount_mm: travelled as i64,
+                        },
+                    );
+                }
             }
         }
     }

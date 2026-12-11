@@ -3185,6 +3185,52 @@ ray hits Static(1) at t = 1800 mm (far wall is 2)
 - 每次移动重建整个 zone 的静态查询网格，O(静态体数)；频繁移动的门需要增量更新或独立网格。
 - 没有移动路径/插值，`move_static` 只接受目标盒子；动画曲线是上层的事。
 
+### 5.54. 体检终于看得见关卡几何（M1.76）
+
+#### 5.54.1 问题：最典型的穿模，体检根本没看
+
+M1.50–M1.75 的七项判定全部只认识 **body**。可是“穿模”在真游戏里最常见的样子不是两个道具互插，而是一个道具长在墙里、一个高速体落到墙的另一侧。这两种情况里，另一侧没有 body，旧体检给出的结论是 `clean`：2 000 平米的关卡里一个箱子插进承重墙，报告只有“1 bodies, 0 pairs”。
+
+这不是阈值问题，是**视野问题**：检查器的输入里从来没有关卡几何。
+
+#### 5.54.2 形状：几何是另一种东西，不是慢速的 body
+
+- 新类型 `StaticBody { id, space, aabb }`：不带质量、不带速度、不参与 tick；盒子保留三轴半长，**不折成立方体**。`Body` 那条把三轴折成最小轴的规则对道具是可以接受的“低报”，对 100 mm 厚的门是灾难：折成 50 mm 立方体后，门里站着的箱子会被判干净。
+- 两个新判定，不并进 `interpenetration`：
+  - `static-overlap`（error）——body 与几何共享体积，深度取最省分离轴；
+  - `static-pass-through`（error）——两 tick 之间穿过几何，两端都不重叠，只有 sweep 能看见。
+  - 理由有三条：窄相位不同（三轴 vs 立方体）、修法不同（墙不会让开，这通常是出生点或关卡加载的问题）、读 `interpenetration x0` 的人不该误以为墙也被查过了。
+- 入口：`check_with(&bodies, &statics, camera, &config)`；`check()` 保留为“无几何”入口并委托给它，所以几十个老调用方的语义一个字节没变——它们仍然看不见墙，这一点写在文档里而不是悄悄改掉。
+- 接到世界上：`trit-check::statics_of(&World)` 把 zone 的 `StaticBox` 原样翻成 `StaticBody`；`check_world`、`Checker::{observe, observe_zone, observe_next}`、`Gate::judge` 都逐 zone 带上几何。`Gate` 把 `static-overlap` 与 `interpenetration` 一起算作“重叠”，所以“body 在墙里且一次没推”会被判 `unexplained`，而不是因为旧判定为 0 就通过。
+- 多场景：`Scene` 新增 `statics` 字段与 `with_statics` / `set_statics`（后者顺手 `mark_dirty`），每个场景用自己那份几何查；几何卸载后缓存不会继续说“有 body 在墙里”。
+
+#### 5.54.3 实测（`--example wall_demo`，Windows release）
+
+```
+spawned inside wall 1: static-overlap x1
+  static-overlap body 1 vs geometry Some(1) by 200 mm
+gate: unexplained — 1 overlap(s), 200 mm, no push to account for it
+tick 1: 1 geoms, pushed 200 mm, clean: 1 bodies, 0 pairs, 1 statics, 1 static pairs, 0 cross-space pairs skipped
+crossed: static-pass-through body 2 through geometry Some(1), first contact at 300 mm
+128 bodies: 6.4 us without geometry, 7.6 us with 32 boxes (+1.29 us)
+```
+
+- 一个 200 mm 的箱子以墙心为心生成：`check_with` 报 `static-overlap`，深度 200 mm——箱子整个在墙里；同一个体表喂给旧入口 `check(&bodies, …)` 仍然判干净（`the_body_only_entry_stays_blind` 把这条语义差异钉在测试里）。
+- 同一帧 `Gate::judge` 判 `unexplained`：几何叠着，求解器一次没推。tick 一次后 `pushed = 200 mm`，报告变干净——干净的原因是推力，不是“本来就没叠”。
+- 一个 200 mm 的体从 x = −500 一步走到 +500：两端都不与墙重叠，`static-pass-through` 报“首次接触在 300 mm 处”（墙被体的半长撑大后的面在 −200）。
+- 几何这一遍的成本：128 body × 32 盒子（8 zone × 4 面墙）**+1.2–1.3 µs**，best-of-5 × 2 000 次，三跑同值；单跑不取最好值时是 ±3 µs 的噪声，量不出这 1 µs。约 0.3 ns / body-box 测试，没有宽相位，也不值得有（见缺口）。
+
+同一个里程碑的测试账：默认 **411**、`--features trit-store/sqlite` **416**（+7 条 `crates/trit-check/tests/statics.rs`）。
+
+#### 5.54.4 缺口
+
+- **没有几何宽相位**：一遍是 body 数 × 盒子数。128 × 32 只值 1.3 µs，但 2 000 个静态盒子的关卡会变成 128 × 2 000；那时要么给 zone 的 `static_grid` 开一个“查正确盒子”的入口，要么在体检里自建一层。
+- **跨场景只比 body**：几何已经属于场景，但跨场景那一遍（`ghost-overlap`）仍然只看 body 包围盒；两个关卡之间的几何互插检测不到。场景包围盒也只由 body 决定，几何伸到包围盒外时那一圈不算进跨场景粗筛。
+- **几何与几何不互相查**：两面墙插在一起是关卡美术的事，这里不判。
+- **不判“薄壁穿透余量”**：`static-pass-through` 只看这一 tick 的起点与终点连成的直线，不是真实轨迹；一帧内拐弯的体会被当成直线穿过。
+- **没有旋转几何、没有三角网格**：盒子，轴对齐，和引擎其它部分一致。
+- **`Checker` 的几何表每帧重建**：`Vec<StaticBody>` 复用了容量，但内容是逐 zone 逐盒子拷贝；静态几何不变时这是纯浪费，等有增量脏标记再说。
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。

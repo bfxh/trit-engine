@@ -28,11 +28,14 @@
 //! - **`trit-check` is cube-only.** A world body carries three half-extents; the
 //!   adapter keeps the smallest one, so a thin slab is checked as the cube that
 //!   fits inside it. That under-reports an overlap rather than inventing one, and
-//!   it is a real limitation, not a rounding detail.
+//!   it is a real limitation, not a rounding detail. Level geometry does **not**
+//!   go through that folding (M1.76): a static keeps its own box, because a
+//!   100 mm door would otherwise be checked as a 50 mm cube and every body inside
+//!   it would be missed.
 
 use trit_world::{World, Zone};
 
-use crate::{check, Body, Camera, CheckConfig, Health, Kind, Point, Report};
+use crate::{check_with, Body, Camera, CheckConfig, Health, Kind, Point, Report, StaticBody};
 
 /// The check bodies behind a world, in zone order.
 ///
@@ -47,9 +50,23 @@ pub fn bodies_of(world: &World) -> Vec<Body> {
     bodies
 }
 
-/// Run the whole check set over an owned world.
+/// The level geometry behind a world, in zone order.
+///
+/// A world's statics carry three half extents and a stable id; the checker gets
+/// them unchanged instead of folding them into a cube, because a door is
+/// 100 mm thick and rounding it up to a cube would report overlaps that are not
+/// there.
+pub fn statics_of(world: &World) -> Vec<StaticBody> {
+    let mut statics = Vec::new();
+    for zone in world.zones() {
+        push_zone_statics(zone, &mut statics);
+    }
+    statics
+}
+
+/// Run the whole check set over an owned world, geometry included.
 pub fn check_world(world: &World, camera: Option<&Camera>, config: &CheckConfig) -> Report {
-    check(&bodies_of(world), camera, config)
+    check_with(&bodies_of(world), &statics_of(world), camera, config)
 }
 
 /// A checker that keeps its scratch and its history.
@@ -62,6 +79,7 @@ pub fn check_world(world: &World, camera: Option<&Camera>, config: &CheckConfig)
 #[derive(Debug, Default)]
 pub struct Checker {
     scratch: Vec<Body>,
+    geometry: Vec<StaticBody>,
     report: Report,
     health: Health,
     cursor: usize,
@@ -84,10 +102,12 @@ impl Checker {
         config: &CheckConfig,
     ) -> &Report {
         self.scratch.clear();
+        self.geometry.clear();
         for zone in world.zones() {
             push_zone(zone, &mut self.scratch);
+            push_zone_statics(zone, &mut self.geometry);
         }
-        self.report = check(&self.scratch, camera, config);
+        self.report = check_with(&self.scratch, &self.geometry, camera, config);
         self.health.observe(&self.report);
         self.zone_checks += world.zones().len() as u64;
         self.full_sweeps += 1;
@@ -106,10 +126,12 @@ impl Checker {
         config: &CheckConfig,
     ) -> &Report {
         self.scratch.clear();
+        self.geometry.clear();
         if let Some(zone) = world.zones().get(index) {
             push_zone(zone, &mut self.scratch);
+            push_zone_statics(zone, &mut self.geometry);
         }
-        self.report = check(&self.scratch, camera, config);
+        self.report = check_with(&self.scratch, &self.geometry, camera, config);
         self.health.observe(&self.report);
         self.zone_checks += 1;
         &self.report
@@ -195,6 +217,12 @@ fn smallest_half(half_mm: [i64; 3]) -> i64 {
     half_mm[0].min(half_mm[1]).min(half_mm[2])
 }
 
+fn push_zone_statics(zone: &Zone, out: &mut Vec<StaticBody>) {
+    for geometry in zone.statics() {
+        out.push(StaticBody::new(geometry.id(), zone.id(), geometry.aabb()));
+    }
+}
+
 /// What one tick left behind, judged against what the solver says it did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GateVerdict {
@@ -260,6 +288,7 @@ pub struct ZoneGate {
 pub struct Gate {
     config: CheckConfig,
     scratch: Vec<Body>,
+    geometry: Vec<StaticBody>,
     ticks: u64,
     resolved: u64,
     residual: u64,
@@ -285,6 +314,7 @@ impl Gate {
         Self {
             config,
             scratch: Vec::new(),
+            geometry: Vec::new(),
             ticks: 0,
             resolved: 0,
             residual: 0,
@@ -334,12 +364,17 @@ impl Gate {
         let mut worst: Option<GateVerdict> = None;
         for zone in world.zones() {
             self.scratch.clear();
+            self.geometry.clear();
             push_zone(zone, &mut self.scratch);
-            let report = check(&self.scratch, None, &self.config);
+            push_zone_statics(zone, &mut self.geometry);
+            let report = check_with(&self.scratch, &self.geometry, None, &self.config);
             let mut pairs = 0u64;
             let mut depth_mm = 0i64;
             for finding in report.findings() {
-                if finding.kind == Kind::Interpenetration {
+                // Geometry counts the same as a body pair here: a body left inside
+                // a wall is overlap the solver should have separated, and the whole
+                // point of the gate is to catch it while the scene looks static.
+                if matches!(finding.kind, Kind::Interpenetration | Kind::StaticOverlap) {
                     pairs += 1;
                     depth_mm = depth_mm.max(finding.amount_mm);
                 }

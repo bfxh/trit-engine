@@ -39,7 +39,7 @@
 | L2 | `trit-sim` | body 表、扫掠响应、动量交换、步末接触观察 | spatial | 帧循环、像素、检查器 |
 | L2 | `trit-world` | zone（场景）、body、可移动的带 id 静态体、触发器、接触边沿、空间查询、每 tick 重建的网格 | sim · spatial | 帧循环、渲染器、快照 |
 | L3 | `trit-runtime` | 帧循环、状态机、固定步、提交、输入接 tick、拥有世界 | kernel · latency · view-adapter · input · world（生产）/ sim · check（仅测试） | 像素怎么来、按键从哪个设备来 |
-| L3 | `trit-check` | 只看位置的场景体检（可接调用方的体表，也可接循环拥有的世界） | spatial · world | 帧循环、渲染器、怎么 tick |
+| L3 | `trit-check` | 只看位置的场景体检（可接调用方的体表，也可接循环拥有的世界与关卡几何） | spatial · world | 帧循环、渲染器、怎么 tick |
 | L3 | `trit-store` | Journal / Snapshot / CAS / GC | kernel | 帧内的一切 |
 | L4 | `trit-swrast` | 把 `SceneFrame` 变成真像素 | view-adapter · spatial | body、tick、循环 |
 | — | `trit-headless` | M0 演示（示例，不是层） | kernel | — |
@@ -217,6 +217,21 @@ Boot ──► Running ──► Paused
 - **`trit-world`**（L2）：`move_static(zone, id, aabb)` 替换 zone 里的 `StaticBox`、当场重建查询网格，再更新求解器；id 不变。
 - **接触仍是 M1.72 的边沿**：门滑走时同一个 `Static(id)` 下一 tick 报 `End`，不产生新 id。
 - **没有新层、没有新依赖**：这是 teleport，不是 kinematic；平台速度和 swept 门不在这一层。
+
+## 7.15 M1.76 实际动了什么：关卡几何进了体检，层没动
+
+**这一轮没有新增 crate，也没有改依赖图**，改的是“体检看得见什么”：
+
+- `trit-check` 新增 `StaticBody { id, space, aabb }`：几何不属于 `Body`（没有质量/速度/tick），也不走 `Body` 的“三轴折最小轴”规则——门是 100 mm 薄的，折成立方体就查不出站在门里的箱子。
+- 两个新判定 `static-overlap` / `static-pass-through`，不并进 `interpenetration`：窄相位不同、修法不同（墙不会让开）、读旧判定的人不该误以为墙也查过了。
+- 入口分成 `check_with(bodies, statics, …)` 与 `check(bodies, …)`（后者委托、语义不变）；世界侧 `statics_of(&World)`、`check_world`、`Checker`、`Gate` 都逐 zone 带几何；`Gate` 把几何重叠与 body 重叠一起算，所以“在墙里且一次没推”是 `unexplained`。
+- 多场景：`Scene::statics` + `with_statics` / `set_statics`（后者 `mark_dirty`），几何随场景加载/卸载，缓存不会在卸载后继续说“有 body 在墙里”。
+
+**分层上谁没动，比谁动了更重要**：
+
+- 渲染仍然只读 `Body`（`trit-swrast` 不认识 `StaticBox`、更不认识 `StaticBody`）：几何是碰撞/体检的世界，不是绘制列表。要画墙，走 `SceneFrame` 的实例，不从这里读。
+- `trit-world` 一行没改：几何早就在 zone 里（M1.74/75 的 `StaticBox`），M1.76 只是把已有的东西**读出去**，没有为了体检在 world 里加接口。
+- `Runtime` 仍然不认识 `trit-check`：帧后那次调用属于调用方，`Gate` 也还是调用方手里的工具。
 
 ## 8. 新增一个 crate 的清单
 

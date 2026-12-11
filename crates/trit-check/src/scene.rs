@@ -34,7 +34,7 @@ use std::fmt::Write as _;
 
 use trit_spatial::{Aabb, Grid};
 
-use crate::{check, Body, Camera, CheckConfig, Point, Report, Severity};
+use crate::{check_with, Body, Camera, CheckConfig, Point, Report, Severity, StaticBody};
 
 /// One loaded scene: its own reference space, its own origin in world millimetres.
 #[derive(Clone, Debug)]
@@ -46,6 +46,10 @@ pub struct Scene {
     pub origin_mm: Point,
     /// Bodies, in scene-local millimetres.
     pub bodies: Vec<Body>,
+    /// Level geometry, in scene-local millimetres. Rooms and walls belong to the
+    /// level that streamed them in, so they live in the scene rather than in one
+    /// global list.
+    pub statics: Vec<StaticBody>,
     /// Camera, in scene-local millimetres, when this scene owns one.
     pub camera: Option<Camera>,
     /// Disabled scenes are skipped entirely: not checked, not compared.
@@ -63,6 +67,7 @@ impl Scene {
             space,
             origin_mm,
             bodies: Vec::new(),
+            statics: Vec::new(),
             camera: None,
             enabled: true,
             dirty: true,
@@ -75,6 +80,18 @@ impl Scene {
     pub fn with_bodies(mut self, bodies: Vec<Body>) -> Self {
         self.bodies = bodies;
         self
+    }
+
+    /// Attach the level geometry this scene streamed in.
+    pub fn with_statics(mut self, statics: Vec<StaticBody>) -> Self {
+        self.statics = statics;
+        self
+    }
+
+    /// Replace the geometry and mark the scene dirty in one step.
+    pub fn set_statics(&mut self, statics: Vec<StaticBody>) {
+        self.statics = statics;
+        self.mark_dirty();
     }
 
     /// Attach the scene's camera (in scene-local millimetres).
@@ -513,7 +530,7 @@ impl World {
             } else {
                 Cow::Borrowed(&scene.bodies)
             };
-            let fresh = check(&bodies, scene.camera.as_ref(), &self.config);
+            let fresh = check_with(&bodies, &scene.statics, scene.camera.as_ref(), &self.config);
             scene.cached = fresh.clone();
             scene.dirty = false;
             report.dirty += 1;
