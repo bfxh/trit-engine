@@ -6,8 +6,8 @@
 
 use trit_kernel::prelude::*;
 use trit_runtime::{static_instance_id, Runtime, World};
-use trit_spatial::Aabb;
-use trit_view_adapter::{shape_hint, FrameOutput, SceneFrame, ViewBackend, ViewError};
+use trit_spatial::{Aabb, Capsule};
+use trit_view_adapter::{shape_hint, FrameOutput, SceneFrame, ShapeView, ViewBackend, ViewError};
 
 const FRAME_NS: u64 = 1_000_000_000 / 120;
 
@@ -143,4 +143,68 @@ fn a_moving_platform_keeps_the_previous_box_for_interpolation() {
         + (now[2] - previous[2]).powi(2))
     .sqrt();
     assert!(moved > 0.001, "the platform moved between the two boxes");
+}
+
+#[test]
+fn a_capsule_platform_reaches_the_frame_with_its_shape_and_previous_pose() {
+    let mut world = World::new(2_000);
+    let platform = world.add_capsule_platform(
+        0,
+        [0, 500, 0],
+        Capsule::new(300, 100),
+        [0, 1_000, 0],
+        1,
+        u16::MAX,
+    );
+
+    let mut rt = runtime().with_world(world);
+    let mut backend = Recording::default();
+    rt.frame_owned_dt(&mut backend, [0.0; 4], 42, FRAME_NS, |_, _| {})
+        .expect("first frame")
+        .expect("drawn");
+    let id = static_instance_id(0, platform);
+    let first = backend
+        .last
+        .as_ref()
+        .expect("first frame")
+        .snapshot
+        .instances
+        .iter()
+        .find(|instance| instance.id.get() == id)
+        .expect("capsule platform instance");
+    match first.shape {
+        Some(ShapeView::Capsule {
+            radius_m,
+            half_height_m,
+        }) => {
+            assert!((radius_m - 0.3).abs() < 1e-6, "radius {radius_m}");
+            assert!((half_height_m - 0.1).abs() < 1e-6, "half {half_height_m}");
+        }
+        other => panic!("capsule platform is not a capsule in the frame: {other:?}"),
+    }
+    assert!(
+        first.prev_transform_m.is_none(),
+        "the first frame has no earlier capsule"
+    );
+
+    rt.frame_owned_dt(&mut backend, [0.0; 4], 42, FRAME_NS, |_, _| {})
+        .expect("second frame")
+        .expect("drawn");
+    let second = backend
+        .last
+        .as_ref()
+        .expect("second frame")
+        .snapshot
+        .instances
+        .iter()
+        .find(|instance| instance.id.get() == id)
+        .expect("capsule platform instance");
+    let previous = second
+        .prev_transform_m
+        .expect("the capsule platform has a previous envelope after one tick");
+    let moved = ((second.transform_m[1] - previous[1]).powi(2)).sqrt();
+    assert!(
+        moved > 0.001,
+        "the capsule platform moved between the two frames"
+    );
 }

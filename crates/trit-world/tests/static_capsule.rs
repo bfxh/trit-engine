@@ -44,7 +44,7 @@ fn a_static_capsule_is_not_a_box_for_queries() {
 }
 
 #[test]
-fn a_static_capsule_stops_a_body_and_cannot_teleport() {
+fn a_static_capsule_stops_a_body_and_rejects_a_shape_change() {
     let mut world = World::new(2_000);
     world.add_static_capsule_asset(1, [3_000, 450, 0], Capsule::new(200, 300), 0);
     let body = world.spawn_capsule_filtered(
@@ -65,5 +65,7 @@ fn a_static_capsule_stops_a_body_and_cannot_teleport() {
         "{:?}",
         body.aabb()
     );
+    // A different envelope would have to turn the capsule into a box; the
+    // translation path is covered in capsule_platform.rs.
     assert!(!world.move_static(1, 1, Aabb::new([0, 0, -100], [100, 100, 100])));
 }

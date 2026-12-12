@@ -1,7 +1,7 @@
 //! A vertical capsule uses the same grid, but a rounded narrow phase.
 
 use trit_sim::Sim;
-use trit_spatial::{Aabb, Capsule};
+use trit_spatial::{Aabb, Capsule, Shape};
 
 const DT: u64 = 16_666_667;
 
@@ -268,4 +268,41 @@ fn a_box_stops_at_a_static_capsule_by_its_radius() {
         body.max[0] >= 2_798,
         "box stopped short of the static capsule: {body:?}"
     );
+}
+
+#[test]
+fn a_capsule_rests_on_a_static_capsule_without_sinking() {
+    let mut sim = Sim::new(2_000);
+    sim.space_mut(7)
+        .add_static_capsule_id(1, [0, 450, 0], Capsule::new(150, 300));
+    // Bottom sphere at y = 900, exactly on the static capsule's top.
+    sim.space_mut(7)
+        .add_capsule_mass(2, [0, 1_350, 0], Capsule::new(150, 300), [0, 0, 0], 1);
+
+    sim.step(DT);
+
+    let body = sim.space(7).unwrap().mover(2).unwrap().body();
+    assert!(
+        (body.min[1] - 900).abs() <= 1,
+        "vertical capsule normal pushed the rider into the platform: {body:?}"
+    );
+}
+
+#[test]
+fn a_static_capsule_can_translate_but_not_resize() {
+    let mut sim = Sim::new(2_000);
+    let capsule = Capsule::new(150, 300);
+    sim.space_mut(7)
+        .add_static_capsule_id(1, [0, 450, 0], capsule);
+    let moved = capsule.aabb([400, 450, 0]);
+
+    assert!(sim.space_mut(7).set_static_aabb(1, moved));
+    let wall = &sim.space(7).unwrap().statics()[0];
+    assert_eq!(wall.shape(), Shape::Capsule(capsule));
+    assert_eq!(wall.aabb(), moved);
+
+    assert!(!sim
+        .space_mut(7)
+        .set_static_aabb(1, Aabb::new([0, 0, -150], [150, 300, 150])));
+    assert_eq!(sim.space(7).unwrap().statics()[0].aabb(), moved);
 }

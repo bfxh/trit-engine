@@ -381,16 +381,20 @@ fn rebuild_static_grid(zone: &mut Zone) {
 
 /// Record the bodies a single geometry edit passed through.
 ///
-/// `sweep_toi` grows the target by the sweeper's half extents, so this asks the
-/// exact question the solver would have asked had it swept the box: "while this
-/// box travelled from `old` to `new`, did it reach that body?" Bodies inside
-/// either end box are excluded — those are overlaps, and the checker already has
-/// a kind for them; reporting them here too would double-count one defect.
+/// `shape` is the sweeper's collision shape, not merely its envelope: a moving
+/// capsule has rounded ends and a different first-contact distance than the box
+/// that encloses it. `sweep_toi` grows the target by the sweeper's half extents,
+/// so a box edit asks the exact question the solver would have asked had it
+/// swept the box: "while this box travelled from `old` to `new`, did it reach
+/// that body?" Bodies inside either end shape are excluded — those are overlaps,
+/// and the checker already has a kind for them; reporting them here too would
+/// double-count one defect.
 struct SweepEdit {
     zone: u64,
     geometry: u64,
     old: Aabb,
     new: Aabb,
+    shape: Shape,
     layer: u16,
     mask: u16,
 }
@@ -401,6 +405,7 @@ fn collect_sweeps(edit: SweepEdit, bodies: &[Body], except: &[u64], out: &mut Ve
         geometry,
         old,
         new,
+        shape,
         layer,
         mask,
     } = edit;
@@ -418,10 +423,10 @@ fn collect_sweeps(edit: SweepEdit, bodies: &[Body], except: &[u64], out: &mut Ve
         // inside the box's envelope and outside the capsule; using the envelope
         // here both invents crossings that never happened and lets an
         // envelope-only overlap at the destination hide a crossing that did.
-        if body_overlaps_box(body, &old) || body_overlaps_box(body, &new) {
+        if geometry_overlaps_body(shape, &old, body) || geometry_overlaps_body(shape, &new, body) {
             continue;
         }
-        let Some(toi) = body_sweep_toi(&old, delta, body) else {
+        let Some(toi) = geometry_sweep_toi(shape, &old, delta, body) else {
             continue;
         };
         if toi <= 0.0 {
@@ -435,6 +440,50 @@ fn collect_sweeps(edit: SweepEdit, bodies: &[Body], except: &[u64], out: &mut Ve
             body: body.id,
             travelled_mm: travelled as i64,
         });
+    }
+}
+
+/// Whether a moving geometry's real shape shares volume with a body.
+fn geometry_overlaps_body(shape: Shape, geometry: &Aabb, body: &Body) -> bool {
+    match shape {
+        Shape::Box => body_overlaps_box(body, geometry),
+        Shape::Capsule(capsule) => body_overlaps_capsule(body, geometry.center(), capsule),
+    }
+}
+
+/// Whether a body's real shape shares volume with a vertical capsule.
+fn body_overlaps_capsule(body: &Body, center: [i64; 3], capsule: Capsule) -> bool {
+    let center = [center[0] as f64, center[1] as f64, center[2] as f64];
+    match body.shape {
+        Shape::Box => capsule_box_gap(center, capsule, &body.aabb()) < 0.0,
+        Shape::Capsule(body_capsule) => {
+            capsule_capsule_gap(
+                center,
+                capsule,
+                [
+                    body.center_mm[0] as f64,
+                    body.center_mm[1] as f64,
+                    body.center_mm[2] as f64,
+                ],
+                body_capsule,
+            ) < 0.0
+        }
+    }
+}
+
+/// Earliest fraction of a moving geometry's path that reaches a body's real shape.
+fn geometry_sweep_toi(shape: Shape, old: &Aabb, delta: [i64; 3], body: &Body) -> Option<f64> {
+    match shape {
+        Shape::Box => body_sweep_toi(old, delta, body),
+        Shape::Capsule(capsule) => {
+            let center = old.center();
+            swept_capsule_shape_toi(
+                [center[0] as f64, center[1] as f64, center[2] as f64],
+                capsule,
+                [delta[0] as f64, delta[1] as f64, delta[2] as f64],
+                body,
+            )
+        }
     }
 }
 
@@ -558,6 +607,94 @@ fn swept_capsule_box_toi(
     Some(high)
 }
 
+/// Signed gap between two vertical capsules, in millimetres.
+///
+/// Both segments are vertical, so the closest points have a fixed horizontal
+/// distance and only the vertical interval gap can vary. Negative means the
+/// swept spheres share volume.
+fn capsule_capsule_gap(a_center: [f64; 3], a: Capsule, b_center: [f64; 3], b: Capsule) -> f64 {
+    let dx = a_center[0] - b_center[0];
+    let dz = a_center[2] - b_center[2];
+    let a_min = a_center[1] - a.half_height_mm as f64;
+    let a_max = a_center[1] + a.half_height_mm as f64;
+    let b_min = b_center[1] - b.half_height_mm as f64;
+    let b_max = b_center[1] + b.half_height_mm as f64;
+    let dy = if a_max < b_min {
+        b_min - a_max
+    } else if b_max < a_min {
+        a_min - b_max
+    } else {
+        0.0
+    };
+    (dx * dx + dy * dy + dz * dz).sqrt() - (a.radius_mm + b.radius_mm) as f64
+}
+
+/// Earliest time in `0..=1` at which a moving capsule touches a body.
+///
+/// A box body uses the exact capsule-to-box gap; a capsule body uses the
+/// two-segment gap above. Both gaps are distances between convex sets along a
+/// straight path, so the ternary minimum plus binary root is safe. This mirrors
+/// the checker's sampled static sweep but shares the same integer geometry the
+/// solver uses.
+fn swept_capsule_shape_toi(
+    start: [f64; 3],
+    capsule: Capsule,
+    delta: [f64; 3],
+    body: &Body,
+) -> Option<f64> {
+    if delta == [0.0, 0.0, 0.0] {
+        return None;
+    }
+    let gap = |t: f64| {
+        let center = [
+            start[0] + delta[0] * t,
+            start[1] + delta[1] * t,
+            start[2] + delta[2] * t,
+        ];
+        match body.shape {
+            Shape::Box => capsule_box_gap(center, capsule, &body.aabb()),
+            Shape::Capsule(body_capsule) => capsule_capsule_gap(
+                center,
+                capsule,
+                [
+                    body.center_mm[0] as f64,
+                    body.center_mm[1] as f64,
+                    body.center_mm[2] as f64,
+                ],
+                body_capsule,
+            ),
+        }
+    };
+    if gap(0.0) <= 0.0 {
+        return Some(0.0);
+    }
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..80 {
+        let third = (high - low) / 3.0;
+        let a = low + third;
+        let b = high - third;
+        if gap(a) < gap(b) {
+            high = b;
+        } else {
+            low = a;
+        }
+    }
+    let closest = (low + high) / 2.0;
+    if gap(closest) > 0.0 {
+        return None;
+    }
+    let (mut low, mut high) = (0.0, closest);
+    for _ in 0..60 {
+        let mid = (low + high) / 2.0;
+        if gap(mid) <= 0.0 {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    Some(high)
+}
+
 /// How close a body's bottom has to be to a platform's top face to ride it.
 pub const RIDE_SKIN_MM: i64 = 2;
 
@@ -576,18 +713,19 @@ pub struct StuckBody {
     pub ticks: u32,
 }
 
-/// A static box that moves every tick and carries the bodies standing on it.
+/// A static body that moves every tick and carries the bodies standing on it.
 ///
 /// This is the first thing in the world that moves without being pushed: its
 /// velocity is level animation, not physics. A rider is translated by the same
 /// delta the platform moves (no friction, no torque, no standing still while the
 /// floor slides out), and a body the platform sweeps through is recorded as a
-/// [`StaticSweep`] exactly like a hand-moved door.
+/// [`StaticSweep`] exactly like a hand-moved door. The static body keeps its own
+/// shape: a capsule platform moves as a capsule, not as its envelope box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Platform {
     /// Zone it belongs to.
     pub zone: u64,
-    /// Static box id, usable with [`World::remove_static`].
+    /// Static body id, usable with [`World::remove_static`].
     pub id: u64,
     /// Velocity, millimetres per second.
     pub velocity_mm_s: [i64; 3],
@@ -675,6 +813,31 @@ impl World {
         mask: u16,
     ) -> u64 {
         let id = self.add_static_filtered(zone, aabb, layer, mask);
+        self.install_platform(zone, id, velocity_mm_s);
+        id
+    }
+
+    /// Add a moving platform whose static body is a vertical capsule.
+    ///
+    /// The capsule keeps its shape while it moves; the platform's rideable top
+    /// is the disc at the envelope's top, so a body's centre must fall inside the
+    /// capsule radius. Everything else — velocity, layer, mask, sweep record —
+    /// is the same as [`World::add_platform`].
+    pub fn add_capsule_platform(
+        &mut self,
+        zone: u64,
+        center: [i64; 3],
+        capsule: Capsule,
+        velocity_mm_s: [i64; 3],
+        layer: u16,
+        mask: u16,
+    ) -> u64 {
+        let id = self.add_static_capsule_filtered_asset(zone, center, capsule, layer, mask, 0);
+        self.install_platform(zone, id, velocity_mm_s);
+        id
+    }
+
+    fn install_platform(&mut self, zone: u64, id: u64, velocity_mm_s: [i64; 3]) {
         self.static_prev.remove(&id);
         self.platforms.insert(
             id,
@@ -684,7 +847,6 @@ impl World {
                 velocity_mm_s,
             },
         );
-        id
     }
 
     /// Change a platform's velocity. `false` for an id that is not one.
@@ -1165,14 +1327,19 @@ impl World {
         true
     }
 
-    /// Move a static box by id, keeping its id; true if it was there.
+    /// Move a static body by id, keeping its id; true if it was there.
     ///
-    /// The query grid is rebuilt now; the solver sees the new box on the next
-    /// step. This is a teleport rather than a moving platform: the box has no
+    /// A box may be resized. A capsule may only be translated: its envelope half
+    /// extents are fixed by `radius` and `half_height`, so a different envelope
+    /// is rejected rather than silently turning it into a box.
+    ///
+    /// The query grid is rebuilt now; the solver sees the new body on the next
+    /// step. This is a teleport rather than a moving platform: the body has no
     /// velocity, does not carry a body standing on it, and a body left inside
-    /// the new box is pushed out by depenetration.
+    /// the new body is pushed out by depenetration.
     pub fn move_static(&mut self, zone: u64, id: u64, aabb: Aabb) -> bool {
         let mut sweeps = Vec::new();
+        let new_aabb;
         let moved = {
             let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == zone) else {
                 return false;
@@ -1181,19 +1348,30 @@ impl World {
                 return false;
             };
             let previous = zone_ref.statics[index];
-            if previous.shape().is_capsule() {
-                return false;
-            }
             let old = previous.aabb();
-            zone_ref.statics[index] =
-                StaticBox::new_filtered(id, aabb, previous.layer(), previous.mask());
+            let next = if previous.shape().is_capsule() {
+                // A capsule's envelope is a function of its shape; only a
+                // translation can keep both the shape and the broad-phase box.
+                // Resizing would silently turn the capsule into a box, so it is
+                // rejected instead.
+                if (0..3).any(|axis| old.half(axis) != aabb.half(axis)) {
+                    return false;
+                }
+                previous.moved_to(aabb.center())
+            } else {
+                StaticBox::new_filtered(id, aabb, previous.layer(), previous.mask())
+            };
+            let new = next.aabb();
+            new_aabb = new;
+            zone_ref.statics[index] = next;
             rebuild_static_grid(zone_ref);
             collect_sweeps(
                 SweepEdit {
                     zone,
                     geometry: id,
                     old,
-                    new: aabb,
+                    new,
+                    shape: previous.shape(),
                     layer: previous.layer(),
                     mask: previous.mask(),
                 },
@@ -1210,7 +1388,7 @@ impl World {
         // were a platform. The next platform tick will establish a fresh pair.
         self.static_prev.remove(&id);
         self.pending_sweeps.extend(sweeps);
-        self.sim.space_mut(zone).set_static_aabb(id, aabb);
+        self.sim.space_mut(zone).set_static_aabb(id, new_aabb);
         true
     }
 
@@ -1479,8 +1657,8 @@ impl World {
             let Some(index) = zone_ref.statics.iter().position(|wall| wall.id() == id) else {
                 return false;
             };
-            zone_ref.statics[index] =
-                StaticBox::new_filtered(id, zone_ref.statics[index].aabb(), layer, mask);
+            let previous = zone_ref.statics[index];
+            zone_ref.statics[index] = previous.with_filter(layer, mask);
             true
         };
         if found {
@@ -1639,41 +1817,53 @@ impl World {
 
     /// Whether a body is standing on a platform's top face.
     ///
-    /// A box rides when its envelope overlaps the top footprint and its bottom is
-    /// within [`RIDE_SKIN_MM`] of the top. A capsule rides only when its bottom
-    /// point — the centre in x/z — is over the top face: the envelope is 300 mm
-    /// wide, but the sphere touches the top at one point. A capsule whose envelope
-    /// overlaps the edge while its centre is outside is leaning past the platform,
-    /// not standing on it.
-    fn rides_platform(body: &Body, platform: &Aabb) -> bool {
+    /// A box platform uses its rectangular top: a box rides when its envelope
+    /// overlaps the footprint, and a capsule rides when its bottom point — the
+    /// centre in x/z — is over that footprint. A capsule platform has a rounded
+    /// top, so its rideable footprint is the disc at the envelope's top; the
+    /// body's centre in x/z must fall inside the capsule radius. The vertical
+    /// test is still the envelope's top face, which is the highest point of the
+    /// capsule.
+    fn rides_platform(body: &Body, platform: &StaticBox) -> bool {
+        let top = platform.aabb();
         let aabb = body.aabb();
-        let vertical = (aabb.min[1] - platform.max[1]).abs() <= RIDE_SKIN_MM;
+        let vertical = (aabb.min[1] - top.max[1]).abs() <= RIDE_SKIN_MM;
         if !vertical {
             return false;
         }
-        match body.shape {
-            Shape::Box => {
-                aabb.max[0] > platform.min[0]
-                    && aabb.min[0] < platform.max[0]
-                    && aabb.max[2] > platform.min[2]
-                    && aabb.min[2] < platform.max[2]
-            }
-            Shape::Capsule(_) => {
-                body.center_mm[0] >= platform.min[0]
-                    && body.center_mm[0] <= platform.max[0]
-                    && body.center_mm[2] >= platform.min[2]
-                    && body.center_mm[2] <= platform.max[2]
+        match platform.shape() {
+            Shape::Box => match body.shape {
+                Shape::Box => {
+                    aabb.max[0] > top.min[0]
+                        && aabb.min[0] < top.max[0]
+                        && aabb.max[2] > top.min[2]
+                        && aabb.min[2] < top.max[2]
+                }
+                Shape::Capsule(_) => {
+                    body.center_mm[0] >= top.min[0]
+                        && body.center_mm[0] <= top.max[0]
+                        && body.center_mm[2] >= top.min[2]
+                        && body.center_mm[2] <= top.max[2]
+                }
+            },
+            Shape::Capsule(capsule) => {
+                let center = top.center();
+                let dx = body.center_mm[0] as i128 - center[0] as i128;
+                let dz = body.center_mm[2] as i128 - center[2] as i128;
+                let radius = capsule.radius_mm as i128;
+                dx * dx + dz * dz <= radius * radius
             }
         }
     }
 
     /// Move every platform by `velocity * dt` and carry its riders.
     ///
-    /// Riders are found on the *old* box: a body whose bottom sits on the top face
-    /// and whose footprint overlaps it. They move by the platform's delta, not by
-    /// its velocity — the carry is positional, and the solver still integrates
-    /// each body's own velocity on top. A body the platform sweeps through
-    /// without standing on it is not carried; it becomes a [`StaticSweep`].
+    /// Riders are found on the *old* shape: a body whose bottom sits on the top
+    /// face and whose centre is over the rideable footprint (a rectangle for a
+    /// box, a disc for a capsule). They move by the platform's delta, not by its
+    /// velocity — the carry is positional, and the solver still integrates each
+    /// body's own velocity on top. A body the platform sweeps through without
+    /// standing on it is not carried; it becomes a [`StaticSweep`].
     fn advance_platforms(&mut self, dt_ns: u64) {
         if self.platforms.is_empty() || dt_ns == 0 {
             return;
@@ -1716,7 +1906,7 @@ impl World {
                 if !interacts(previous.layer(), previous.mask(), body.layer, body.mask) {
                     continue;
                 }
-                if Self::rides_platform(body, &old) {
+                if Self::rides_platform(body, &previous) {
                     let mut carried = body.aabb();
                     for axis in 0..3 {
                         carried.min[axis] += delta[axis];
@@ -1726,8 +1916,9 @@ impl World {
                 }
             }
             let rider_ids: Vec<u64> = riders.iter().map(|(id, _)| *id).collect();
-            zone_ref.statics[index] =
-                StaticBox::new_filtered(id, new, previous.layer(), previous.mask());
+            let next = previous.moved_to(new.center());
+            let new = next.aabb();
+            zone_ref.statics[index] = next;
             rebuild_static_grid(zone_ref);
             collect_sweeps(
                 SweepEdit {
@@ -1735,6 +1926,7 @@ impl World {
                     geometry: id,
                     old,
                     new,
+                    shape: previous.shape(),
                     layer: previous.layer(),
                     mask: previous.mask(),
                 },

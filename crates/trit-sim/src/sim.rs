@@ -252,6 +252,37 @@ impl StaticBody {
         }
     }
 
+    /// The same body with a new layer and mask, shape unchanged.
+    pub fn with_filter(self, layer: u16, mask: u16) -> Self {
+        Self {
+            layer,
+            mask,
+            ..self
+        }
+    }
+
+    /// The same body moved so its centre is `center`, keeping its shape.
+    ///
+    /// A capsule's envelope is derived from its centre, so this is the only
+    /// translation that can preserve both the shape and the broad-phase box.
+    /// A box is simply shifted by the difference; its half extents stay put.
+    pub fn moved_to(self, center: [i64; 3]) -> Self {
+        match self.shape {
+            Shape::Box => {
+                let old = self.aabb.center();
+                let delta = [center[0] - old[0], center[1] - old[1], center[2] - old[2]];
+                Self {
+                    aabb: self.aabb.translated(delta),
+                    ..self
+                }
+            }
+            Shape::Capsule(capsule) => Self {
+                aabb: capsule.aabb(center),
+                ..self
+            },
+        }
+    }
+
     /// The collision shape.
     pub fn shape(&self) -> Shape {
         self.shape
@@ -427,7 +458,11 @@ impl SpaceSim {
         self
     }
 
-    /// Move one static box by id, keeping its id; true if it was there.
+    /// Move one static body by id, keeping its id; true if it was there.
+    ///
+    /// A box may change size; a capsule may only translate, because its envelope
+    /// is fixed by `radius` and `half_height`. Passing a different envelope for
+    /// a capsule returns `false` rather than silently turning it into a box.
     ///
     /// This is a teleport, not a kinematic body: the box gets no velocity and
     /// does not carry a mover standing on it. A body that ends up inside the new
@@ -436,8 +471,10 @@ impl SpaceSim {
         let Some(wall) = self.statics.iter_mut().find(|wall| wall.id() == id) else {
             return false;
         };
-        if wall.shape().is_capsule() {
-            return false;
+        if let Shape::Capsule(capsule) = wall.shape() {
+            if capsule.aabb(aabb.center()) != aabb {
+                return false;
+            }
         }
         wall.aabb = aabb;
         self.dirty = true;
@@ -1539,9 +1576,11 @@ pub(crate) fn capsule_capsule_distance(
     let b_min = b_center[1] - b.half_height_mm as f64;
     let b_max = b_center[1] + b.half_height_mm as f64;
     let (vertical_gap, vertical_sign) = if a_max < b_min {
-        (b_min - a_max, 1.0)
+        // `a` is below `b`; the normal from `b` toward `a` points down.
+        (b_min - a_max, -1.0)
     } else if b_max < a_min {
-        (a_min - b_max, -1.0)
+        // `a` is above `b`; the normal from `b` toward `a` points up.
+        (a_min - b_max, 1.0)
     } else {
         (0.0, 1.0)
     };

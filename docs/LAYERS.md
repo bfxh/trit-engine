@@ -537,3 +537,11 @@ Boot ──► Running ──► Paused
 - **运行时只做形状搬运**：`owned_instances` 从 `StaticBody.shape()` 生成 `ShapeSpec`，LSSMJ 的 `ShapeView` 契约没有新增字段——M1.111 已经给出 `Capsule`，M1.113 只是第一次让静态体用它。旧 `flags` hint 仍写，作为 view-api/0 的后备，不是第二权威。
 - **体检仍是 L3 的只读消费者**：`trit-check::StaticBody` 多一个 `shape`，`body_static_depth` 复用 L1 的形状距离；它不依赖 `trit-sim`，也不知道 `StaticBody` 的 id 分配或场景文本。世界桥接 `owned.rs` 只把 `geometry.shape()` 带过去。
 - **没有破的边**：`trit-world` 仍不依赖 `trit-check` / `trit-runtime` / 渲染；`trit-runtime` 的帧循环仍不调用体检；`trit-check` 仍不依赖 `trit-sim` / `trit-game`；`trit-swrast` 仍只认 `SceneFrame`。静态胶囊不能移动、不能当平台，平台仍是盒；没有旋转/OBB。
+
+## 7.50 M1.114 实际动了什么：形状留在 L2，平台与扫掠都在世界层收口
+
+- **静态体平移归 `trit-sim`**：`StaticBody::moved_to` / `with_filter` 只改变换和过滤，不新增类型；`SpaceSim::set_static_aabb` 对胶囊采用“包络必须与形状一致”的判据，拒绝尺寸变化。这样 L2 的静态表仍是唯一权威，`trit-world` 不需要自己拼胶囊包络。
+- **平台与乘员归 `trit-world`**：`add_capsule_platform` 与 `add_platform` 共用 `install_platform`；`advance_platforms` 用 `previous.moved_to` 保留形状，`rides_platform` 才需要按平台形状分派。乘员仍通过 `place_body` 搬运，不写速度；L2 不引入摩擦或运动学约束。
+- **扫掠历史归世界，几何算法归 L1**：`SweepEdit.shape` 是 `trit-world` 的编辑记录；`geometry_overlaps_body` / `body_overlaps_capsule` / `geometry_sweep_toi` 使用 `trit-spatial` 的 `capsule_box_gap` / `capsule_capsule_gap`，不把胶囊距离复制进世界层。盒-盒仍走原来的精确 slab，只有移动几何是胶囊时才走 80+60 的凸距离求根。
+- **运行时只搬形状与旧姿态**：`owned_instances` 不需要新分支，M1.113 的 `wall.shape()` 已经把胶囊平台送成 `ShapeSpec::Capsule`；`static_prev` 仍只存旧 AABB，帧里的 `prev_transform_m` 由中心插值。LSSMJ 契约与 `trit-world 6` 都没改。
+- **没有破的边**：`trit-world` 仍不依赖 `trit-check` / `trit-runtime` / 渲染；`trit-runtime` 的帧循环仍不调用体检；`trit-check` 仍不依赖 `trit-sim` / `trit-game`；`trit-swrast` 仍只认 `SceneFrame`。平台乘员没有速度继承，胶囊平台顶面是 AABB 顶部圆盘，仍是轴对齐盒 + 竖直胶囊，没有旋转/OBB。

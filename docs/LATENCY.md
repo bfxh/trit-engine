@@ -3874,3 +3874,18 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
   - 画面：`cargo run --release -p trit-swrast --example static_capsule_demo` 输出 640×360，972 三角形、36 514 covered px，像素哈希 `c4483cfe70169ee6`；左侧 body 胶囊与右侧静态胶囊都走 `ShapeSpec::Capsule`，圆角上下端不再是盒子直角，地面仍是盒。
 - **测试账**：默认 **575 → 589**、SQLite **580 → 594**、`crc-soft` **575 → 589**；sim 47 → 49（胶囊 10 → 12），spatial 14 → 17（新增 3 条胶囊形状），world 99 → 103（新增 3 条静态胶囊 + 1 条关卡包），check 93 → 98（新增 5 条静态胶囊），runtime 仍 77（改 1 条既有形状测试），view-adapter 68、swrast 24、game 15、input 15 不变。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - **边界**：仍是轴对齐盒 + 竖直胶囊，没有旋转/OBB、角速度或斜面；静态胶囊不能 `move_static`、不能当平台，平台仍只搬盒；`raycast` 的线性回退只在含胶囊静态的 zone 生效，没有为它重建第二套网格；体检的 Box/Capsule 与 Capsule/Capsule 静态穿越是 80+40 采样，极快/极薄的路径仍可能漏；胶囊静态没有逐 tick 上一姿态，画面插值只对平台盒有效；场景是 `trit-world 6`，包仍是 `trit-pack 2`，没有 manifest v3。
+
+#### 5.92 M1.114：胶囊平台、乘员与形状感知扫掠
+
+- **旧缺口**：M1.113 的静态胶囊只是“能挡人”的关卡几何。`World::advance_platforms` 每 tick 用 `StaticBox::new_filtered` 按新 AABB 重建盒，胶囊平台一旦移动就会静默变盒；`move_static` 也只接受盒；扫掠历史 `SweepEdit` 没有形状，移动几何判起点/终点时一律按包络，移动胶囊穿过盒或胶囊时要么漏报、要么把包络角当成真接触。
+- **静态胶囊可平移、不可改包络**：`trit-sim::StaticBody` 新增 `moved_to(center)`（盒按中心差平移并保留半长；胶囊用 `capsule.aabb(center)` 生成新包络，`shape` 仍是胶囊）与 `with_filter(layer, mask)`（换层保留形状）。`SpaceSim::set_static_aabb` 对胶囊只在“新 AABB 与 `capsule.aabb(center)` 完全一致”时接受，改尺寸返回 `false`；盒仍可任意 resize。`World::move_static` 对胶囊先比三轴半长，再走 `previous.moved_to`；`set_static_filter` 不再用 `new_filtered` 重建，避免把胶囊静默变盒。
+- **平台按形状分派**：`World::add_capsule_platform(zone, center, capsule, velocity_mm_s, layer, mask)` 复用盒平台的 `install_platform`，asset 为 0，可在返回 id 上调 `set_static_asset`。`advance_platforms` 把 `previous.moved_to(new.center())` 写回 `static_prev`，所以平台移动后形状和旧包络都还在。`rides_platform` 的盒平台路径保持原 footprint 规则；胶囊平台的可乘坐面是 **AABB 顶部圆盘**：乘员中心 x/z 到平台中心距离 ≤ `capsule.radius_mm`、底面贴顶面 2 mm 内，盒乘员和胶囊乘员都按这条判。不是半球曲面，这是轴对齐引擎里的保守近似。
+- **扫掠历史带形状**：`SweepEdit` 新增 `shape: Shape`，`move_static` 与 `advance_platforms` 都传移动前的形状；`collect_sweeps` 用 `geometry_overlaps_body` 判起点/终点是否真的重叠，盒 body 走 `capsule_box_gap`、胶囊 body 走 `capsule_capsule_gap`。`geometry_sweep_toi` 对移动盒仍走 `body_sweep_toi`；移动胶囊走 `swept_capsule_shape_toi`，gap 沿直线路径凸，80 次三分找最近点 + 60 次二分找首次接触。两个竖直胶囊的 gap 是 `sqrt(dx² + dy_gap² + dz²) - (r1+r2)`，`dy_gap` 取两条竖直线段区间之间的空隙。
+- **抓到的真 bug**：`a_capsule_platform_carries_a_capsule_rider` 第一次跑时，乘员被平台推到中心 y=845（AABB 645..1045），不是抬到约 1100。根因在 `capsule_capsule_distance`：`a` 在 `b` 上方（`b_max < a_min`）时 normal 的 y 返回了 `-1`，方向从 `b` 指向 `a` 反了；平台向上移动时求解器把乘员往下推。改为 `a` 在 `b` 下方 → `-1`、`a` 在 `b` 上方 → `+1`，并新增回归 `a_capsule_rests_on_a_static_capsule_without_sinking`（静态胶囊顶面 y=900，mover 底面 900，tick 后 `min[1]` 仍 900±1）。
+- **实测**：
+  - 胶囊平台 r200/hh100 以 1 m/s 上升 100 ms，胶囊乘员（r100/hh100）随平台抬高 100 mm，脚底仍贴平台顶；盒乘员同样被抬 100 mm，中心 x/z 超出半径的盒不被带走。
+  - 胶囊平台场景 v6 往返后 `platform(id)` 仍在，`static_body(id).shape()` 仍是 `Capsule(200, 100)`；runtime 帧里 `ShapeView::Capsule { radius_m: 0.3, half_height_m: 0.1 }` 与 `prev_transform_m` 都在。
+  - 移动胶囊穿过盒：首次接触约 550 mm；穿过胶囊：约 450 mm；两条都只记一次扫掠，终点不重叠。
+  - `cargo run --release -p trit-swrast --example capsule_platform_demo`：640×360，972 三角形，28 397 covered px，像素哈希 `51b67a25d70048ba`；绿色胶囊平台托住紫色胶囊乘员，盒地面不变。
+- **测试账**：默认 **589 → 599**、SQLite **594 → 604**、`crc-soft` **589 → 599**；sim 49 → 51（胶囊 12 → 14），world 103 → 110（新增 7 条胶囊平台），runtime 77 → 78（新增 1 条胶囊平台帧），check 98、spatial 17、view-adapter 68、swrast 24、game 15、input 15 不变。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- **边界**：平台乘员仍只被位置平移，没有摩擦、加速度、相对滑动或速度继承；胶囊平台顶面是 AABB 顶部圆盘，不是半球真实曲面；静态胶囊只能平移、不能改尺寸或旋转；`World::raycast` 的 body 通道仍只取 `grid.raycast` 的 AABB 结果，只有 `raycast_filtered` 对 body 胶囊做解析求交；LSSMJ `view-api/1` 与 `trit-world 6` 都没有改。
