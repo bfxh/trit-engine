@@ -47,7 +47,7 @@ mod state;
 pub use pacing::{PaceReport, Pacer, Pacing};
 pub use state::{GameState, StateMachine, TransitionError};
 pub use trit_input::{InputFrame as FrameInput, InputSource as FrameInputSource};
-pub use trit_world::{Body, LevelPack, PackError, SceneError, Shape, World, WorldSet};
+pub use trit_world::{Body, LevelPack, PackError, PackMeta, SceneError, Shape, World, WorldSet};
 
 use trit_input::{InputFrame, InputSource};
 use trit_view_adapter::{
@@ -289,6 +289,10 @@ pub struct Runtime {
     /// The scenes the loop owns. Every scene is ticked once per fixed step; the
     /// frame's instances are built from the active one.
     scenes: WorldSet,
+    /// Package metadata the scene set came from, if it came from a level pack.
+    /// Scenes are owned here, not by the pack, so saving a running loop back to
+    /// a package needs this header next to them.
+    pack: Option<PackMeta>,
     /// Stable handles, parallel to the scenes' load order.
     scene_ids: Vec<SceneId>,
     /// Next handle to hand out. Never reused.
@@ -355,6 +359,7 @@ impl Runtime {
             skipped_frames: 0,
             state: StateMachine::new(),
             scenes: WorldSet::new(),
+            pack: None,
             scene_ids: Vec::new(),
             next_scene_id: 1,
             views: Vec::new(),
@@ -757,19 +762,27 @@ impl Runtime {
         self.camera_follow
     }
 
+    /// Give the loop the scenes of a level package, ticked together.
+    ///
+    /// The package's asset table and name are kept even though the worlds move
+    /// into the loop, so [`Runtime::save_level_pack`] can write the scene set
+    /// back as a package instead of a lone scene file.
+    pub fn with_level_pack(self, pack: LevelPack) -> Self {
+        let meta = pack.meta();
+        let mut runtime = self.with_scenes(pack.into_worlds());
+        runtime.pack = Some(meta);
+        runtime
+    }
+
     /// Give the loop several scenes, ticked together.
     ///
     /// Every scene is ticked once per fixed step, in load order, before the frame
     /// is built; only the active scene is drawn. That is the "logic runs, rendering
     /// can be switched off" split at scene level: `advance_owned_dt` ticks all of
     /// them and submits nothing.
-    /// Give the loop the scenes of a level package, ticked together.
-    pub fn with_level_pack(self, pack: LevelPack) -> Self {
-        self.with_scenes(pack.into_worlds())
-    }
-
     pub fn with_scenes(mut self, scenes: WorldSet) -> Self {
         self.scenes = scenes;
+        self.pack = None;
         self.active_scene = 0;
         self.scene_ids = (0..self.scenes.len())
             .map(|_| self.fresh_scene_id())
@@ -836,6 +849,27 @@ impl Runtime {
     ) -> Result<SceneId, SceneError> {
         let world = World::load_scene(path)?;
         Ok(self.attach_scene(world))
+    }
+
+    /// The package metadata the loop's scenes came from, if any.
+    pub fn pack_meta(&self) -> Option<&PackMeta> {
+        self.pack.as_ref()
+    }
+
+    /// Write the loop's current scene set back out as a level package.
+    ///
+    /// The asset table and name come from the package the loop was built with;
+    /// a loop built from bare worlds saves under the name `runtime` with no
+    /// assets. Scene paths keep the original package's names while the scene
+    /// count still matches, otherwise they fall back to
+    /// `scenes/scene-NNN.trit`. The write is staged and renamed by
+    /// [`LevelPack::save_set`], so a failure leaves `dir` untouched.
+    pub fn save_level_pack(&self, dir: impl AsRef<std::path::Path>) -> Result<(), PackError> {
+        let meta = self
+            .pack
+            .clone()
+            .unwrap_or_else(|| PackMeta::new("runtime"));
+        LevelPack::save_set(&meta, &self.scenes, dir)
     }
 
     /// Write the loop's current scene set to one text file.

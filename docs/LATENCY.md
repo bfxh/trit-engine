@@ -3817,3 +3817,16 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
   - manifest 声明 wall 资源（id 1）、静态体也写 1：引用为空，保存后重新加载仍为空；说明静态 asset 与 body asset 走同一张表。
 - **测试账**：默认 **558 → 560**、SQLite **563 → 565**、`crc-soft` **558 → 560**；world 90 → 92（关卡包 9 → 11），runtime 仍 74，view-adapter 仍 66、swrast 仍 21、check 仍 93。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - **边界**：这里只校验“id 有没有声明”，不检查文件是否存在——后者仍是 `missing_assets` 的职责；也不把静态 asset 写进求解器或 `Gate`。场景 v5 的格式与 M1.108 相同，没有 v6。
+
+#### 5.88 M1.110：跑起来的循环能把场景集写回关卡包
+
+- **旧缺口**：`Runtime::with_level_pack` 把包拆成 `WorldSet` 之后就把包丢了。循环能 tick、能 `save_scenes_file`，但写出来的是单场景文本：manifest 的名字、asset 表和场景路径全部消失。一个已经加载了资源引用的关卡跑过之后，反而不能原样存回包。
+- **包头与场景分离**：`LevelPack::meta()` 返回 `PackMeta`（名字、asset 表、场景路径），不复制世界；`LevelPack::save_set(&meta, &WorldSet, dir)` 借用场景集，复用 `LevelPack::save` 同一条 staged-rename 写入路径。`save` 仍走自己的 `self`，两者只在私有 `save_package` 汇合，校验、临时目录、失败清理和 `rename` 没有第二套。
+- **运行时只记住包头**：`Runtime` 新增 `pack: Option<PackMeta>`；`with_level_pack` 在把世界交给 `with_scenes` 之前取出 meta，随后放回循环。`save_level_pack(dir)` 用这份 meta 和当前 `scenes` 写包，`pack_meta()` 让调用方看见包的来源；`with_world` / `with_scenes` 清空 meta，所以裸世界不会被冒充成某个包。
+- **场景数变化时路径回退**：包头里的场景路径只在“路径数 == 当前场景数”时沿用；装卸过场景后回退到 `scenes/scene-NNN.trit`。包名与 asset 表仍保留，因为资源 id 是实体字段，不随场景路径变化。
+- **实测**：
+  - 一个包声明 wall / crate 两个 asset，静态体写 wall、body 写 crate；交给 `Runtime` 后 tick 2 次，`save_level_pack` 到新目录，再 `LevelPack::load`：名字、两个 asset、`worlds().ticks() == 2`、静态 asset 与 body asset 都还在，`unknown_asset_refs()` 为空。
+  - 裸 `Runtime::with_world` 保存后以 `runtime` 为名、asset 表为空、场景数与 tick 保留；说明没有包头时不会凭空造资源。
+  - `save_set` 的未知静态 asset 99 在任何目录创建之前被拒；场景数从 1 改成 2 时 manifest 写 `scene scenes/scene-000.trit` / `001.trit`。
+- **测试账**：默认 **560 → 565**、SQLite **565 → 570**、`crc-soft` **560 → 565**；world 92 → 95（关卡包 11 → 14），runtime 74 → 76（新增 2 条包往返），view-adapter 仍 66、swrast 仍 21、check 仍 93。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- **边界**：`save_set` 不复制 `assets/` 文件，资源仍是 manifest 里的引用；场景路径在装卸后会被规范化，不保留原包的自定义文件名；包格式仍是 `trit-pack 2` / `trit-world 5`，没有新版本；渲染、求解器和 `Gate` 都没有读 `PackMeta`。

@@ -26,6 +26,45 @@ const PACK_HEADER_V1: &str = "trit-pack 1";
 const PACK_HEADER_V2: &str = "trit-pack 2";
 const MANIFEST: &str = "level.manifest";
 
+/// The part of a package that is not its scenes.
+///
+/// A running loop owns the scenes; the package's name, asset table and scene
+/// paths are what let it write those scenes back out as a package instead of a
+/// lone scene file. Kept separate from [`LevelPack`] so a caller does not have
+/// to hand the worlds back just to borrow the manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackMeta {
+    name: String,
+    assets: Vec<Asset>,
+    scene_files: Vec<String>,
+}
+
+impl PackMeta {
+    /// An empty package header with a name and no assets or scene paths.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            assets: Vec::new(),
+            scene_files: Vec::new(),
+        }
+    }
+
+    /// Package name, as written in the manifest.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Assets this package references, in manifest order.
+    pub fn assets(&self) -> &[Asset] {
+        &self.assets
+    }
+
+    /// Scene paths, in load order, when the package still has one path per scene.
+    pub fn scene_files(&self) -> &[String] {
+        &self.scene_files
+    }
+}
+
 /// One external asset a package expects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Asset {
@@ -120,6 +159,19 @@ impl LevelPack {
         &self.assets
     }
 
+    /// The package's name, asset table and scene paths, without its worlds.
+    ///
+    /// A caller that wants to save a different scene set under the same asset
+    /// table (a running loop, an editor) keeps this and calls
+    /// [`LevelPack::save_set`] with its own [`WorldSet`].
+    pub fn meta(&self) -> PackMeta {
+        PackMeta {
+            name: self.name.clone(),
+            assets: self.assets.clone(),
+            scene_files: self.scene_files.clone(),
+        }
+    }
+
     /// Scene files, in load order.
     pub fn scene_files(&self) -> &[String] {
         &self.scene_files
@@ -210,22 +262,34 @@ impl LevelPack {
 
     /// The manifest text this package would write.
     pub fn manifest_text(&self) -> Result<String, PackError> {
-        validate_token(&self.name, "package name", 0)?;
-        let mut out = String::new();
-        let _ = writeln!(out, "{PACK_HEADER_V2}");
-        let _ = writeln!(out, "name {}", self.name);
-        let _ = writeln!(out, "ticks {}", self.worlds.ticks());
-        for asset in &self.assets {
-            validate_token(&asset.name, "asset name", 0)?;
-            validate_relative(&asset.path, 0)?;
-            let _ = writeln!(out, "asset {} {} {}", asset.id, asset.name, asset.path);
-        }
-        for path in &self.scene_files {
-            validate_relative(path, 0)?;
-            let _ = writeln!(out, "scene {path}");
-        }
-        let _ = writeln!(out, "end");
-        Ok(out)
+        manifest_text_for(
+            &self.name,
+            &self.assets,
+            &self.scene_files,
+            self.worlds.ticks(),
+        )
+    }
+
+    /// Write a package from a metadata header and a live scene set.
+    ///
+    /// The worlds are borrowed, so a running loop can save without handing over
+    /// ownership. Scene paths fall back to `scenes/scene-NNN.trit` when the
+    /// header does not have one path per scene.
+    pub fn save_set(
+        meta: &PackMeta,
+        worlds: &WorldSet,
+        dir: impl AsRef<Path>,
+    ) -> Result<(), PackError> {
+        let scene_files = scene_files_for(meta, worlds.len());
+        let scenes: Vec<&World> = worlds.worlds().iter().collect();
+        save_package(
+            &meta.name,
+            &meta.assets,
+            &scene_files,
+            &scenes,
+            worlds.ticks(),
+            dir.as_ref(),
+        )
     }
 
     /// Asset ids referenced by bodies or static boxes but not defined here.
@@ -234,30 +298,7 @@ impl LevelPack {
     /// package promises that an id resolves to a path. Both kinds share the same
     /// asset id space, so a floor or a door must be declared just like a crate.
     pub fn unknown_asset_refs(&self) -> Vec<u64> {
-        let mut unknown: Vec<u64> = Vec::new();
-        for world in self.worlds.worlds() {
-            for zone in world.zones() {
-                for body in zone.bodies() {
-                    if body.asset != 0
-                        && !self.assets.iter().any(|asset| asset.id == body.asset)
-                        && !unknown.contains(&body.asset)
-                    {
-                        unknown.push(body.asset);
-                    }
-                }
-                for wall in zone.statics() {
-                    let asset = world.static_asset(wall.id()).unwrap_or(0);
-                    if asset != 0
-                        && !self.assets.iter().any(|known| known.id == asset)
-                        && !unknown.contains(&asset)
-                    {
-                        unknown.push(asset);
-                    }
-                }
-            }
-        }
-        unknown.sort_unstable();
-        unknown
+        unknown_asset_refs_for(&self.assets, self.worlds.worlds().iter())
     }
 
     /// Write the package into `dir`.
@@ -270,69 +311,20 @@ impl LevelPack {
     /// place only after every scene and the manifest are complete. A failure
     /// therefore leaves the target untouched instead of a half-written package.
     pub fn save(&self, dir: impl AsRef<Path>) -> Result<(), PackError> {
-        let root = dir.as_ref();
-        if let Some(id) = self.unknown_asset_refs().first() {
-            return Err(PackError::UnknownAsset(*id));
-        }
-        let manifest = self.manifest_text()?;
         if self.scene_files.len() != self.worlds.len() {
             return Err(PackError::Io(
                 "scene file list and world count disagree".to_string(),
             ));
         }
-        if root.exists() {
-            if !root.is_dir() {
-                return Err(PackError::NotEmpty(root.display().to_string()));
-            }
-            let mut entries = std::fs::read_dir(root)?;
-            if entries.next().is_some() {
-                return Err(PackError::NotEmpty(root.display().to_string()));
-            }
-        }
-
-        let parent = root
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)?;
-        let leaf = root
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("package");
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let temp = parent.join(format!(".{leaf}.tmp-{}-{nanos}", std::process::id()));
-        if temp.exists() {
-            std::fs::remove_dir_all(&temp)?;
-        }
-        std::fs::create_dir_all(&temp)?;
-
-        let staged = (|| -> Result<(), PackError> {
-            for (path, world) in self.scene_files.iter().zip(self.worlds.worlds()) {
-                let target = temp.join(path);
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(target, world.to_scene_text())?;
-            }
-            std::fs::write(temp.join(MANIFEST), &manifest)?;
-            Ok(())
-        })();
-        if let Err(error) = staged {
-            let _ = std::fs::remove_dir_all(&temp);
-            return Err(error);
-        }
-
-        if root.exists() {
-            std::fs::remove_dir(root)?;
-        }
-        if let Err(error) = std::fs::rename(&temp, root) {
-            let _ = std::fs::remove_dir_all(&temp);
-            return Err(error.into());
-        }
-        Ok(())
+        let scenes: Vec<&World> = self.worlds.worlds().iter().collect();
+        save_package(
+            &self.name,
+            &self.assets,
+            &self.scene_files,
+            &scenes,
+            self.worlds.ticks(),
+            dir.as_ref(),
+        )
     }
 
     /// Read a package from `dir`.
@@ -349,6 +341,141 @@ impl LevelPack {
         }
         Ok(package)
     }
+}
+
+fn manifest_text_for(
+    name: &str,
+    assets: &[Asset],
+    scene_files: &[String],
+    ticks: u64,
+) -> Result<String, PackError> {
+    validate_token(name, "package name", 0)?;
+    let mut out = String::new();
+    let _ = writeln!(out, "{PACK_HEADER_V2}");
+    let _ = writeln!(out, "name {name}");
+    let _ = writeln!(out, "ticks {ticks}");
+    for asset in assets {
+        validate_token(&asset.name, "asset name", 0)?;
+        validate_relative(&asset.path, 0)?;
+        let _ = writeln!(out, "asset {} {} {}", asset.id, asset.name, asset.path);
+    }
+    for path in scene_files {
+        validate_relative(path, 0)?;
+        let _ = writeln!(out, "scene {path}");
+    }
+    let _ = writeln!(out, "end");
+    Ok(out)
+}
+
+fn scene_files_for(meta: &PackMeta, scenes: usize) -> Vec<String> {
+    if meta.scene_files.len() == scenes {
+        return meta.scene_files.clone();
+    }
+    (0..scenes)
+        .map(|index| format!("scenes/scene-{index:03}.trit"))
+        .collect()
+}
+
+fn unknown_asset_refs_for<'a>(
+    assets: &[Asset],
+    worlds: impl IntoIterator<Item = &'a World>,
+) -> Vec<u64> {
+    let mut unknown: Vec<u64> = Vec::new();
+    for world in worlds {
+        for zone in world.zones() {
+            for body in zone.bodies() {
+                if body.asset != 0
+                    && !assets.iter().any(|asset| asset.id == body.asset)
+                    && !unknown.contains(&body.asset)
+                {
+                    unknown.push(body.asset);
+                }
+            }
+            for wall in zone.statics() {
+                let asset = world.static_asset(wall.id()).unwrap_or(0);
+                if asset != 0
+                    && !assets.iter().any(|known| known.id == asset)
+                    && !unknown.contains(&asset)
+                {
+                    unknown.push(asset);
+                }
+            }
+        }
+    }
+    unknown.sort_unstable();
+    unknown
+}
+
+fn save_package(
+    name: &str,
+    assets: &[Asset],
+    scene_files: &[String],
+    worlds: &[&World],
+    ticks: u64,
+    root: &Path,
+) -> Result<(), PackError> {
+    if scene_files.len() != worlds.len() {
+        return Err(PackError::Io(
+            "scene file list and world count disagree".to_string(),
+        ));
+    }
+    if let Some(id) = unknown_asset_refs_for(assets, worlds.iter().copied()).first() {
+        return Err(PackError::UnknownAsset(*id));
+    }
+    let manifest = manifest_text_for(name, assets, scene_files, ticks)?;
+    if root.exists() {
+        if !root.is_dir() {
+            return Err(PackError::NotEmpty(root.display().to_string()));
+        }
+        let mut entries = std::fs::read_dir(root)?;
+        if entries.next().is_some() {
+            return Err(PackError::NotEmpty(root.display().to_string()));
+        }
+    }
+
+    let parent = root
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let leaf = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("package");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temp = parent.join(format!(".{leaf}.tmp-{}-{nanos}", std::process::id()));
+    if temp.exists() {
+        std::fs::remove_dir_all(&temp)?;
+    }
+    std::fs::create_dir_all(&temp)?;
+
+    let staged = (|| -> Result<(), PackError> {
+        for (path, world) in scene_files.iter().zip(worlds) {
+            let target = temp.join(path);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(target, world.to_scene_text())?;
+        }
+        std::fs::write(temp.join(MANIFEST), &manifest)?;
+        Ok(())
+    })();
+    if let Err(error) = staged {
+        let _ = std::fs::remove_dir_all(&temp);
+        return Err(error);
+    }
+
+    if root.exists() {
+        std::fs::remove_dir(root)?;
+    }
+    if let Err(error) = std::fs::rename(&temp, root) {
+        let _ = std::fs::remove_dir_all(&temp);
+        return Err(error.into());
+    }
+    Ok(())
 }
 
 fn validate_token(value: &str, what: &str, line: usize) -> Result<(), PackError> {

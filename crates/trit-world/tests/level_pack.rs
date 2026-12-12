@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use trit_spatial::Aabb;
-use trit_world::{LevelPack, PackError, World};
+use trit_world::{LevelPack, PackError, World, WorldSet};
 
 const DT: u64 = 16_666_667;
 
@@ -213,6 +213,72 @@ fn a_declared_static_asset_resolves_like_a_body_asset() {
     let loaded = LevelPack::load(&dir).expect("load");
     std::fs::remove_dir_all(&dir).ok();
     assert_eq!(loaded.unknown_asset_refs(), Vec::<u64>::new());
+}
+
+#[test]
+fn save_set_borrows_worlds_and_keeps_the_static_asset_table() {
+    let mut pack = LevelPack::new("borrowed");
+    let wall = pack.add_asset("wall", "assets/wall.glb").expect("asset");
+    let mut world = World::new(2_000);
+    world.add_static_asset(1, cube([0, 0, 0], 500), wall);
+    pack.add_world(world).expect("scene");
+    pack.worlds_mut().tick(DT);
+
+    let meta = pack.meta();
+    let dir = temp_dir("save-set");
+    LevelPack::save_set(&meta, pack.worlds(), &dir).expect("save set");
+
+    let loaded = LevelPack::load(&dir).expect("load");
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(loaded.name(), "borrowed");
+    assert_eq!(loaded.assets(), pack.assets());
+    assert_eq!(loaded.unknown_asset_refs(), Vec::<u64>::new());
+    assert_eq!(loaded.worlds().ticks(), 1);
+    assert_eq!(
+        loaded.worlds().get(0).expect("scene").static_asset(1),
+        Some(wall)
+    );
+}
+
+#[test]
+fn save_set_uses_default_scene_paths_when_the_scene_count_changes() {
+    let mut pack = LevelPack::new("changed");
+    pack.add_world(World::new(2_000)).expect("one scene");
+    let meta = pack.meta();
+
+    let mut scenes = WorldSet::new();
+    scenes.add(World::new(2_000));
+    scenes.add(World::new(3_000));
+    let dir = temp_dir("save-set-paths");
+    LevelPack::save_set(&meta, &scenes, &dir).expect("save set");
+
+    let manifest = std::fs::read_to_string(dir.join("level.manifest")).expect("manifest");
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(
+        manifest.contains("scene scenes/scene-000.trit"),
+        "{manifest}"
+    );
+    assert!(
+        manifest.contains("scene scenes/scene-001.trit"),
+        "{manifest}"
+    );
+    assert_eq!(scenes.len(), 2);
+}
+
+#[test]
+fn save_set_refuses_an_unknown_static_asset_before_touching_the_target() {
+    let mut pack = LevelPack::new("unknown-set");
+    pack.add_world(World::new(2_000)).expect("scene");
+    let meta = pack.meta();
+
+    let mut scenes = WorldSet::new();
+    let mut world = World::new(2_000);
+    world.add_static_asset(1, cube([0, 0, 0], 500), 99);
+    scenes.add(world);
+    let dir = temp_dir("save-set-unknown");
+    let error = LevelPack::save_set(&meta, &scenes, &dir).expect_err("unknown asset");
+    assert!(matches!(error, PackError::UnknownAsset(99)), "{error}");
+    assert!(!dir.exists(), "a refused save creates nothing");
 }
 
 #[test]

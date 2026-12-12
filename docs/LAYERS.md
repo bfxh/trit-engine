@@ -505,3 +505,12 @@ Boot ──► Running ──► Paused
 - **同一个 id 空间**：body 与 static 共用 manifest 的 asset 表；这不是把两个命名空间合并，而是承认它们本来就在同一个包资源表里取号。`add_asset` 的分配、`unknown_asset_refs` 的排序去重和 `save`/`load` 的拒绝点都没有分叉。
 - **错误文案不再偏 body**：`UnknownAsset` 改成“scene references unknown asset”，因为触发者可能是地板。错误类型、返回时机和目录不被创建的保证都没变。
 - **没破的边**：`LevelPack` 仍只依赖 `trit-world`；`trit-world` 不依赖渲染；场景格式仍是 v5；静态 asset 仍不参与碰撞、平台搬运或 `Gate`。
+
+
+## 7.46 M1.110 实际动了什么：包头留在 L3，包写入借用 L2 的场景集
+
+- **包头是 L2 的类型，L3 只持有**：`PackMeta` 定义在 `trit-world`，因为 asset 表与场景路径本来就是关卡包的概念；`Runtime` 只多一个 `Option<PackMeta>`，不把 manifest 解析、资源路径或文件写入搬进帧循环。
+- **`save_set` 借用而不是接管**：运行时仍拥有 `WorldSet`，保存只是在 `&WorldSet` 上逐场景调用 `to_scene_text`，不需要 clone 世界，也不需要在保存期间把场景移出循环。`LevelPack::save` 与 `save_set` 共用 `save_package`，临时目录、未知 asset 检查和 `rename` 只有一份。
+- **没有新依赖，也没有新契约**：`trit-runtime` 仍只依赖 `trit-world` 与既有层；`SceneFrame`、LSSMJ `InstanceView`、场景格式和 `Gate` 都未改。`PackMeta` 不是渲染数据，`trit-swrast` 看不到它。
+- **回退规则写在 L2**：场景数变化时由 `scene_files_for` 生成默认路径，运行时不做文件名推断；裸循环用 `PackMeta::new("runtime")`，未知资源仍由 `save_package` 拒绝。
+- **没破的边**：`LevelPack` 仍只依赖 `trit-world`；`trit-world` 不依赖 `trit-runtime` / 渲染；`trit-runtime` 不依赖 `trit-check`；包保存仍不复制资源文件。
