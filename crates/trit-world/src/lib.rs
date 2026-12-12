@@ -151,12 +151,16 @@ pub struct Body {
     pub prev_center_mm: [i64; 3],
     /// Velocity the solver ended the tick with (contacts change it).
     pub velocity_mm_s: [i64; 3],
-    /// Velocity of the platform carrying this body at the end of the last tick.
+    /// Contact-tangent velocity of the platform carrying this body at the end
+    /// of the last tick.
     ///
     /// Zero when the body is not riding. A platform translates its rider by its
     /// own delta, so this value is not added to `velocity_mm_s` while the ride
     /// lasts; when the support ends, it is added once so a jump or a step off
-    /// keeps the platform's momentum. It is transient state, not scene data.
+    /// keeps the platform's momentum. On a capsule platform the horizontal part
+    /// is projected onto the spherical cap, so the recorded value can point
+    /// down-slope instead of copying the platform's horizontal velocity. It is
+    /// transient state, not scene data.
     pub support_velocity_mm_s: [i64; 3],
     /// Mass; 0 means immovable.
     pub mass: u32,
@@ -2027,6 +2031,61 @@ impl World {
         }
     }
 
+    /// The platform velocity a rider can inherit at its contact.
+    ///
+    /// A box platform's top is flat, so the whole velocity is tangent and this
+    /// is just `platform.velocity_mm_s`. A capsule platform's cap is curved:
+    /// the horizontal part of the platform velocity is projected onto the
+    /// contact tangent plane. The vertical part still lifts the rider because
+    /// the carry is positional. The projection can give the recorded velocity
+    /// a vertical component; that is the down-slope exit from the cap, not a
+    /// body angular velocity. Bodies have no orientation state.
+    fn support_velocity(body: &Body, platform: &StaticBody, velocity: [i64; 3]) -> [i64; 3] {
+        let Shape::Capsule(capsule) = platform.shape() else {
+            return velocity;
+        };
+        if velocity[0] == 0 && velocity[2] == 0 {
+            return velocity;
+        }
+        let top = platform.aabb();
+        let center = top.center();
+        let radius = capsule.radius_mm as i128;
+        if radius <= 0 {
+            return velocity;
+        }
+        let (nx, ny, nz) = match body.shape {
+            Shape::Capsule(body_capsule) => {
+                let bottom_y = body.center_mm[1] as i128 - body_capsule.half_height_mm as i128;
+                (
+                    body.center_mm[0] as i128 - center[0] as i128,
+                    bottom_y - (center[1] as i128 + capsule.half_height_mm as i128),
+                    body.center_mm[2] as i128 - center[2] as i128,
+                )
+            }
+            Shape::Box => {
+                let aabb = body.aabb();
+                let nearest_x = center[0].clamp(aabb.min[0], aabb.max[0]) as i128;
+                let nearest_z = center[2].clamp(aabb.min[2], aabb.max[2]) as i128;
+                let ndx = nearest_x - center[0] as i128;
+                let ndz = nearest_z - center[2] as i128;
+                let cap = (radius * radius - ndx * ndx - ndz * ndz).max(0).isqrt();
+                (ndx, cap, ndz)
+            }
+        };
+        let norm_sq = nx * nx + ny * ny + nz * nz;
+        if norm_sq == 0 {
+            return velocity;
+        }
+        let hx = velocity[0] as i128;
+        let hz = velocity[2] as i128;
+        let dot = hx * nx + hz * nz;
+        [
+            (hx - dot * nx / norm_sq) as i64,
+            (velocity[1] as i128 - dot * ny / norm_sq) as i64,
+            (hz - dot * nz / norm_sq) as i64,
+        ]
+    }
+
     /// Move every platform by `velocity * dt` and carry its riders.
     ///
     /// Riders are found on the *old* shape: a body whose bottom sits on the top
@@ -2092,7 +2151,10 @@ impl World {
                     continue;
                 }
                 if Self::rides_platform(body, &previous) {
-                    riding_before.insert((platform.zone, body.id), platform.velocity_mm_s);
+                    riding_before.insert(
+                        (platform.zone, body.id),
+                        Self::support_velocity(body, &previous, platform.velocity_mm_s),
+                    );
                     let mut carried = body.aabb();
                     for axis in 0..3 {
                         carried.min[axis] += delta[axis];
@@ -2170,7 +2232,10 @@ impl World {
                     continue;
                 }
                 if Self::rides_platform(body, wall) {
-                    after.insert((platform.zone, body.id), platform.velocity_mm_s);
+                    after.insert(
+                        (platform.zone, body.id),
+                        Self::support_velocity(body, wall, platform.velocity_mm_s),
+                    );
                 }
             }
         }

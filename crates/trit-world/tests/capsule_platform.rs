@@ -306,6 +306,125 @@ fn a_moving_capsule_records_a_sweep_through_a_capsule() {
 }
 
 #[test]
+fn a_capsule_platform_projects_a_horizontal_push_onto_the_cap() {
+    let mut world = World::new(1_000);
+    world.add_capsule_platform(
+        7,
+        [0, 500, 0],
+        Capsule::new(200, 100),
+        [500, 0, 0],
+        1,
+        u16::MAX,
+    );
+    let rider = world.spawn_capsule_filtered(
+        7,
+        [200, 923, 0],
+        Capsule::new(100, 100),
+        [0, 0, 0],
+        1,
+        1,
+        u16::MAX,
+    );
+
+    world.tick(DT);
+
+    let aabb = body_aabb(&world, rider);
+    assert!(
+        (250..=252).contains(&aabb.center()[0]),
+        "the carry is still the platform delta: {aabb:?}"
+    );
+    let support = world
+        .zone(7)
+        .unwrap()
+        .body(rider)
+        .unwrap()
+        .support_velocity_mm_s;
+    assert!(
+        (270..=285).contains(&support[0]),
+        "the horizontal push loses its normal component: {support:?}"
+    );
+    assert!(
+        (-255..=-240).contains(&support[1]),
+        "the tangent points down the cap: {support:?}"
+    );
+    assert_eq!(support[2], 0);
+}
+
+#[test]
+fn a_capsule_platform_projects_a_box_push_onto_the_nearest_cap_point() {
+    let mut world = World::new(1_000);
+    world.add_capsule_platform(
+        7,
+        [0, 500, 0],
+        Capsule::new(200, 100),
+        [500, 0, 0],
+        1,
+        u16::MAX,
+    );
+    let rider = world.spawn(7, cube([150, 823, 0], 50), [0, 0, 0], 1);
+
+    world.tick(DT);
+
+    let aabb = body_aabb(&world, rider);
+    assert!(
+        (200..=202).contains(&aabb.center()[0]),
+        "the box is carried by the platform delta: {aabb:?}"
+    );
+    let support = world
+        .zone(7)
+        .unwrap()
+        .body(rider)
+        .unwrap()
+        .support_velocity_mm_s;
+    assert!(
+        (365..=385).contains(&support[0]),
+        "the box push is projected at its nearest footprint point: {support:?}"
+    );
+    assert!(
+        (-225..=-205).contains(&support[1]),
+        "the flat bottom inherits a down-slope component: {support:?}"
+    );
+    assert_eq!(support[2], 0);
+}
+
+#[test]
+fn a_capsule_platform_releases_a_rider_with_its_tangent_velocity() {
+    let mut world = World::new(1_000);
+    let platform = world.add_capsule_platform(
+        7,
+        [0, 500, 0],
+        Capsule::new(200, 100),
+        [500, 0, 0],
+        1,
+        u16::MAX,
+    );
+    let rider = world.spawn_capsule_filtered(
+        7,
+        [200, 923, 0],
+        Capsule::new(100, 100),
+        [0, 0, 0],
+        1,
+        1,
+        u16::MAX,
+    );
+    world.tick(DT);
+
+    world.remove_static(7, platform);
+    world.tick(DT);
+
+    let velocity = world.zone(7).unwrap().body(rider).unwrap().velocity_mm_s;
+    assert!(
+        (270..=285).contains(&velocity[0]),
+        "the horizontal part is inherited after projection: {velocity:?}"
+    );
+    assert!(
+        (-255..=-240).contains(&velocity[1]),
+        "the rider leaves down the cap, not on the flat top: {velocity:?}"
+    );
+    assert_eq!(velocity[2], 0);
+}
+
+#[test]
 fn a_capsule_platform_round_trips_scene_version_six() {
     let mut world = World::new(1_000);
     let id = world.add_capsule_platform(
