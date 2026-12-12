@@ -22,15 +22,17 @@ const WORLD_HEADER_V1: &str = "trit-world 1";
 const WORLD_HEADER_V2: &str = "trit-world 2";
 const WORLD_HEADER_V3: &str = "trit-world 3";
 const WORLD_HEADER_V4: &str = "trit-world 4";
+const WORLD_HEADER_V5: &str = "trit-world 5";
 
 /// Current world scene-text version written by [`World::to_scene_text`].
 ///
 /// Version 2 adds explicit `zone` records, so an empty zone (one with only a
 /// trigger or only a bounds rule) survives a save. Version 3 adds a per-body
 /// `asset` id, so a level package can point one body at one asset. Version 4
-/// appends a shape token: `box` or `capsule:<radius>:<half-height>`. Versions
-/// 1-3 still load; their bodies are boxes, and the next save writes version 4.
-pub const SCENE_VERSION: u32 = 4;
+/// appends a shape token: `box` or `capsule:<radius>:<half-height>`. Version 5
+/// appends a per-static `asset` id. Versions 1-4 still load; their statics use
+/// the frame default, and the next save writes version 5.
+pub const SCENE_VERSION: u32 = 5;
 const SET_HEADER: &str = "trit-scenes 1";
 
 /// Why a scene file could not be read or written.
@@ -252,12 +254,23 @@ fn push_body(world: &mut World, zone: u64, body: Body) {
         .set_body_filter(body.id, body.layer, body.mask);
 }
 
-fn push_static(world: &mut World, zone: u64, id: u64, aabb: Aabb, layer: u16, mask: u16) {
+fn push_static(
+    world: &mut World,
+    zone: u64,
+    id: u64,
+    aabb: Aabb,
+    layer: u16,
+    mask: u16,
+    asset: u64,
+) {
     let zone_ref = world.zone_mut(zone);
     zone_ref
         .statics
         .push(StaticBox::new_filtered(id, aabb, layer, mask));
     zone_ref.static_grid.insert(aabb);
+    if asset != 0 {
+        world.static_assets.insert(id, asset);
+    }
     world.sim.space_mut(zone).add_static_id(id, aabb);
     world.sim.space_mut(zone).set_static_filter(id, layer, mask);
 }
@@ -270,7 +283,7 @@ impl World {
     /// body after a load cannot reuse a live id.
     pub fn to_scene_text(&self) -> String {
         let mut out = String::new();
-        let _ = writeln!(out, "{WORLD_HEADER_V4}");
+        let _ = writeln!(out, "{WORLD_HEADER_V5}");
         write_world_lines(self, &mut out);
         out
     }
@@ -285,10 +298,11 @@ impl World {
             && header != WORLD_HEADER_V2
             && header != WORLD_HEADER_V3
             && header != WORLD_HEADER_V4
+            && header != WORLD_HEADER_V5
         {
             return Err(parse_error(
                 line,
-                format!("expected `{WORLD_HEADER_V1}` to `{WORLD_HEADER_V4}`"),
+                format!("expected `{WORLD_HEADER_V1}` to `{WORLD_HEADER_V5}`"),
             ));
         }
         let world = parse_world(&mut reader, line)?;
@@ -450,7 +464,7 @@ fn write_world_lines(world: &World, out: &mut String) {
         let aabb = wall.aabb();
         let _ = writeln!(
             out,
-            "static {zone} {} {} {} {} {} {} {} {} {}",
+            "static {zone} {} {} {} {} {} {} {} {} {} {}",
             wall.id(),
             aabb.min[0],
             aabb.min[1],
@@ -459,7 +473,8 @@ fn write_world_lines(world: &World, out: &mut String) {
             aabb.max[1],
             aabb.max[2],
             wall.layer(),
-            wall.mask()
+            wall.mask(),
+            world.static_asset(wall.id()).unwrap_or(0)
         );
     }
 
@@ -631,7 +646,15 @@ fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World, SceneErro
                 push_body(&mut world, zone, body);
             }
             "static" => {
-                expect(&fields, 11, line)?;
+                if !(11..=12).contains(&fields.len()) {
+                    return Err(parse_error(
+                        line,
+                        format!(
+                            "expected 11 or 12 fields on `static`, found {}",
+                            fields.len()
+                        ),
+                    ));
+                }
                 let zone = u64_at(&fields, 1, line, "zone")?;
                 let id = u64_at(&fields, 2, line, "static id")?;
                 if zone == 0 || id == 0 {
@@ -643,7 +666,12 @@ fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World, SceneErro
                 let (min, max) = corners(&fields, 3, line)?;
                 let layer = u16_at(&fields, 9, line, "layer")?;
                 let mask = u16_at(&fields, 10, line, "mask")?;
-                push_static(&mut world, zone, id, Aabb { min, max }, layer, mask);
+                let asset = if fields.len() == 12 {
+                    u64_at(&fields, 11, line, "asset")?
+                } else {
+                    0
+                };
+                push_static(&mut world, zone, id, Aabb { min, max }, layer, mask, asset);
             }
             "platform" => {
                 expect(&fields, 6, line)?;

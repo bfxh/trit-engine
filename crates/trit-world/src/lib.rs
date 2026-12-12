@@ -110,6 +110,17 @@ pub struct World {
     bounds: HashMap<u64, Aabb>,
     /// Static boxes that move every tick and carry what stands on them.
     platforms: HashMap<u64, Platform>,
+    /// Package asset id per static box, keyed by the world-wide static id.
+    ///
+    /// Kept beside `StaticBox` instead of inside it: the solver owns that struct
+    /// and has no business knowing about packages or renderers. Absent means the
+    /// frame default, exactly like `Body::asset == 0`.
+    static_assets: HashMap<u64, u64>,
+    /// The previous tick's box for a moving platform, for view interpolation.
+    ///
+    /// Only platforms get an entry. A hand-moved door is a teleport and must not
+    /// be smeared across the frame; a platform's motion is animation.
+    static_prev: HashMap<u64, Aabb>,
 }
 
 /// One scene: statics, bodies, broad phase.
@@ -605,6 +616,8 @@ impl World {
             static_sweeps: Vec::new(),
             bounds: HashMap::new(),
             platforms: HashMap::new(),
+            static_assets: HashMap::new(),
+            static_prev: HashMap::new(),
         }
     }
 
@@ -662,6 +675,7 @@ impl World {
         mask: u16,
     ) -> u64 {
         let id = self.add_static_filtered(zone, aabb, layer, mask);
+        self.static_prev.remove(&id);
         self.platforms.insert(
             id,
             Platform {
@@ -968,8 +982,28 @@ impl World {
         self.add_static_filtered(zone, aabb, LAYER_DEFAULT, u16::MAX)
     }
 
+    /// Add a static box that draws with a package asset id.
+    ///
+    /// `0` means "no package asset"; the frame's default is used, matching
+    /// [`Body::asset`]. The solver never sees the id.
+    pub fn add_static_asset(&mut self, zone: u64, aabb: Aabb, asset: u64) -> u64 {
+        self.add_static_filtered_asset(zone, aabb, LAYER_DEFAULT, u16::MAX, asset)
+    }
+
     /// Add level geometry on an explicit layer and mask.
     pub fn add_static_filtered(&mut self, zone: u64, aabb: Aabb, layer: u16, mask: u16) -> u64 {
+        self.add_static_filtered_asset(zone, aabb, layer, mask, 0)
+    }
+
+    /// Add level geometry with a layer, mask and package asset id.
+    pub fn add_static_filtered_asset(
+        &mut self,
+        zone: u64,
+        aabb: Aabb,
+        layer: u16,
+        mask: u16,
+        asset: u64,
+    ) -> u64 {
         let id = self.next_static;
         self.next_static += 1;
         {
@@ -979,12 +1013,48 @@ impl World {
                 .push(StaticBox::new_filtered(id, aabb, layer, mask));
             zone_ref.static_grid.insert(aabb);
         }
+        if asset != 0 {
+            self.static_assets.insert(id, asset);
+        }
         // The zone's list is for gameplay queries; the solver keeps its own copy
         // in the static grid. Forgetting this line is exactly the bug the wall
         // test caught: the body sailed through at 3.4 m.
         self.sim.space_mut(zone).add_static_id(id, aabb);
         self.sim.space_mut(zone).set_static_filter(id, layer, mask);
         id
+    }
+
+    /// The package asset id of a static box, or `None` for the frame default.
+    ///
+    /// Static ids are world-wide, so the zone is not part of the lookup. Removal
+    /// clears the entry; a stale id can never keep an asset alive.
+    pub fn static_asset(&self, id: u64) -> Option<u64> {
+        self.static_assets.get(&id).copied()
+    }
+
+    /// Change which package asset a static box draws with; `0` clears it.
+    pub fn set_static_asset(&mut self, zone: u64, id: u64, asset: u64) -> bool {
+        let exists = self
+            .zone(zone)
+            .is_some_and(|zone| zone.statics.iter().any(|wall| wall.id() == id));
+        if !exists {
+            return false;
+        }
+        if asset == 0 {
+            self.static_assets.remove(&id);
+        } else {
+            self.static_assets.insert(id, asset);
+        }
+        true
+    }
+
+    /// The previous tick's box for a moving platform, for interpolation.
+    ///
+    /// `None` for a static that has never moved as a platform, including a plain
+    /// wall and a door moved by [`World::move_static`]. Static ids are
+    /// world-wide, so the zone is not part of the lookup.
+    pub fn static_prev_aabb(&self, id: u64) -> Option<Aabb> {
+        self.static_prev.get(&id).copied()
     }
 
     /// Remove a static box from `zone` by id; true if it was there.
@@ -1011,6 +1081,8 @@ impl World {
         }
         self.sim.space_mut(zone).remove_static(id);
         self.platforms.remove(&id);
+        self.static_assets.remove(&id);
+        self.static_prev.remove(&id);
         true
     }
 
@@ -1052,6 +1124,9 @@ impl World {
         if !moved {
             return false;
         }
+        // A hand move is a teleport: never interpolate a door slide as if it
+        // were a platform. The next platform tick will establish a fresh pair.
+        self.static_prev.remove(&id);
         self.pending_sweeps.extend(sweeps);
         self.sim.space_mut(zone).set_static_aabb(id, aabb);
         true
@@ -1526,6 +1601,7 @@ impl World {
         let mut sweeps = Vec::new();
         let mut moved: Vec<(u64, u64, Aabb)> = Vec::new();
         let mut carried: Vec<(u64, Vec<(u64, Aabb)>)> = Vec::new();
+        let mut prevs: Vec<(u64, Aabb)> = Vec::new();
         for id in ids {
             let Some(platform) = self.platforms.get(&id).copied() else {
                 continue;
@@ -1533,9 +1609,6 @@ impl World {
             let delta = platform
                 .velocity_mm_s
                 .map(|v| (v as i128 * dt_ns as i128 / 1_000_000_000) as i64);
-            if delta == [0, 0, 0] {
-                continue;
-            }
             let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == platform.zone) else {
                 continue;
             };
@@ -1544,6 +1617,13 @@ impl World {
             };
             let previous = zone_ref.statics[index];
             let old = previous.aabb();
+            // Record the pair even when this tick's delta rounds to zero: the
+            // platform stopped, so the view must stop between the same two
+            // boxes, not replay last tick's motion.
+            prevs.push((id, old));
+            if delta == [0, 0, 0] {
+                continue;
+            }
             let mut new = old;
             for axis in 0..3 {
                 new.min[axis] += delta[axis];
@@ -1582,6 +1662,9 @@ impl World {
             );
             carried.push((platform.zone, riders));
             moved.push((platform.zone, id, new));
+        }
+        for (id, old) in prevs {
+            self.static_prev.insert(id, old);
         }
         for (zone, id, aabb) in moved {
             self.sim.space_mut(zone).set_static_aabb(id, aabb);

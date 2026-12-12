@@ -17,7 +17,7 @@ fn a_world_round_trips_with_ids_history_and_trigger_state() {
     let mut world = World::new(2_000);
     world.set_bounds(1, Some(cube([0, 0, 0], 5_000)));
     let body = world.spawn_filtered(1, cube([0, 100, 0], 100), [10, 0, 0], 2, 3, 0b1010);
-    let wall = world.add_static_filtered(1, cube([1_000, 100, 0], 100), 4, 0b11);
+    let wall = world.add_static_filtered_asset(1, cube([1_000, 100, 0], 100), 4, 0b11, 9);
     let platform = world.add_platform(1, cube([0, 500, 0], 200), [0, 50, 0], 1, u16::MAX);
     let trigger = world.add_trigger(1, cube([0, 100, 0], 300));
     let second = world.spawn(2, cube([0, 100, 0], 50), [0, 0, 0], 1);
@@ -38,6 +38,11 @@ fn a_world_round_trips_with_ids_history_and_trigger_state() {
     );
     assert_eq!(loaded.zone(1).expect("zone 1").bodies().len(), 1);
     assert_eq!(loaded.zone(1).expect("zone 1").statics().len(), 2);
+    assert_eq!(
+        loaded.static_asset(wall),
+        Some(9),
+        "the per-static asset id survives v5"
+    );
     assert_eq!(
         loaded.zone(1).expect("zone 1").bodies()[0],
         world.zone(1).expect("zone 1").bodies()[0],
@@ -157,7 +162,7 @@ body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0\nend\n";
 }
 
 #[test]
-fn version_one_migrates_to_version_four_and_keeps_empty_zones() {
+fn version_one_migrates_to_version_five_and_keeps_empty_zones() {
     let v1 = "trit-world 1\ncell_mm 2000\nticks 3\nnext 2 1 1\n\
 body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0\nend\n";
     let mut world = World::from_scene_text(v1).expect("v1 loads");
@@ -165,19 +170,19 @@ body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0\nend\n";
     assert_eq!(world.body_count(), 1);
 
     let upgraded = world.to_scene_text();
-    assert!(upgraded.starts_with("trit-world 4\n"), "{upgraded}");
+    assert!(upgraded.starts_with("trit-world 5\n"), "{upgraded}");
     assert!(upgraded.contains("zone 1\n"), "{upgraded}");
     assert_eq!(
         World::from_scene_text(&upgraded)
-            .expect("v4 loads")
+            .expect("v5 loads")
             .to_scene_text(),
         upgraded
     );
 
-    // An empty zone has no body to imply it; version 3 keeps writing it explicitly.
+    // An empty zone has no body to imply it; the current format writes it explicitly.
     world.zone_mut(9);
     let with_empty = world.to_scene_text();
-    let loaded = World::from_scene_text(&with_empty).expect("v4 loads");
+    let loaded = World::from_scene_text(&with_empty).expect("v5 loads");
     assert!(loaded.zone(9).is_some(), "empty zone survived the save");
     assert_eq!(loaded.zone(9).expect("zone 9").bodies().len(), 0);
 }

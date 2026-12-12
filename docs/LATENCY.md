@@ -3792,3 +3792,17 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
   - `world_in_loop` 的 8 个 zone 各有一面 200³ 墙：实例数从 64 变成 **72**（64 body + 8 static），id 集合仍有 72 个不同值，asset 全是 42。
 - **测试账**：默认 **554 → 556**、SQLite **559 → 561**、`crc-soft` **554 → 556**；view-adapter 65 → 66，runtime 72 → 73，world 仍是 89、check 仍是 93。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - **边界**：静态体没有逐实体 asset、没有旋转/OBB、没有上一姿态；半长超过 12 700 mm 的静态盒仍无 hint，回退仍是 asset 立方体。静态实例只影响画面，不改变碰撞、平台搬运、`Gate` 或场景格式。
+
+#### 5.86 M1.108：静态体有 asset，移动平台有上一姿态
+
+- **旧画面**：M1.107 把静态几何送进帧，但 `Runtime::owned_instances` 给所有静态体都用帧默认 asset；地板、墙、门、平台无法各自指向一个资源。移动平台又把 `prev_position` 固定成 `None`，120 Hz 画面里的平台只能跟着 60 Hz 的 tick 一跳一跳，不能像 body 那样插值。
+- **asset 不进求解器**：`World` 在 `StaticBox` 旁边维护 `static_assets: HashMap<u64, u64>`，键是世界级静态 id（M1.74 起不再复用）。`StaticBox` 仍由 `trit-sim` 拥有，不知道包、文件或渲染器；查询和碰撞逐位不变。新入口是 `add_static_asset` / `add_static_filtered_asset`，旧 `add_static` / `add_static_filtered` 仍写 0；`set_static_asset(zone, id, asset)` 校验 zone，`static_asset(id)` 只按世界级 id 查，`0` 会清掉而不是存一个假资源。
+- **场景格式 v5**：`SCENE_VERSION = 5`，static 行从 11 字段变 12，末尾多一个 asset。v1–v4 的 11 字段仍读，asset 补 0；下次保存写 v5。body 行不变，v4 的 shape token 仍按原规则解析。
+- **平台上一姿态**：`World` 另存 `static_prev: HashMap<u64, Aabb>`，只由 `advance_platforms` 写入。每个平台 tick 都记录移动前的盒子，包括 `delta == [0, 0, 0]` 的那一 tick——平台停下时上一帧和当前帧必须是同一个盒子，不能重放上一 tick 的运动。`move_static` 是瞬移，会清掉该 id 的上一姿态，滑门不会被插值抹成一条轨迹。
+- **运行时只复制**：`owned_instances` 用 `static_asset(id)` 覆盖帧默认 asset，用 `static_prev_aabb(id)` 填 `prev_position`；没有上一姿态的墙仍是 `None`。`trit-swrast` 不需要新代码，它原本就按 `prev_transform_m` 和 `alpha` 插值。
+- **实测**：
+  - 两个 zone 的静态盒，近处设 asset 7、远处不设：帧里分别是 7 和帧默认 42；普通静态的 `prev_transform_m` 仍为 `None`。
+  - 1 m/s 的横移平台，第一帧没有上一姿态；第二帧的 `prev_transform_m` 存在，且与当前 `transform_m` 的距离大于 1 mm，证明上一盒子确实来自 tick 前而不是当前盒子。
+  - `statics.rs` 的 asset 生命周期：设置、清零、按错误 zone 设置失败、删除后清空；场景往返保留 asset 9。
+- **测试账**：默认 **556 → 558**、SQLite **561 → 563**、`crc-soft` **556 → 558**；world 89 → 90，runtime 73 → 74，view-adapter 仍 66、swrast 仍 21、check 仍 93。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- **边界**：asset 是视图元数据，不参与碰撞、求解器或 `Gate`；平台只做位置插值，仍不给乘客摩擦、加速度或相对滑动；静态体仍没有旋转/OBB、没有逐实体材质和动画；`SceneFrame` 与 LSSMJ `InstanceView` 契约未改，仍用既有的 `prev_transform_m` 与 `asset` 字段。

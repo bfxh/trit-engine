@@ -50,6 +50,7 @@ fn statics_from_every_zone_reach_the_frame_with_distinct_ids() {
     let mut world = World::new(2_000);
     let near = world.add_static(0, Aabb::new([-500, -500, -500], [500, 500, 500]));
     let far = world.add_static(1, Aabb::new([2_500, -100, -100], [3_500, 100, 100]));
+    assert!(world.set_static_asset(0, near, 7));
 
     let mut rt = runtime().with_world(world);
     let mut backend = Recording::default();
@@ -70,10 +71,10 @@ fn statics_from_every_zone_reach_the_frame_with_distinct_ids() {
         shape_hint::decode_box(near_view.flags),
         Some([500, 500, 500])
     );
-    assert_eq!(near_view.asset.get(), 42, "statics use the frame asset");
+    assert_eq!(near_view.asset.get(), 7, "a static keeps its own asset");
     assert!(
         near_view.prev_transform_m.is_none(),
-        "statics do not interpolate"
+        "a plain static does not interpolate"
     );
 
     let far_view = frame
@@ -88,4 +89,58 @@ fn statics_from_every_zone_reach_the_frame_with_distinct_ids() {
         "the static's real half extents reach the view"
     );
     assert_ne!(near_view.id, far_view.id, "zone ids keep statics distinct");
+}
+
+#[test]
+fn a_moving_platform_keeps_the_previous_box_for_interpolation() {
+    let mut world = World::new(2_000);
+    let platform = world.add_platform(
+        0,
+        Aabb::new([-500, 0, -500], [500, 200, 500]),
+        [1_000, 0, 0],
+        1,
+        u16::MAX,
+    );
+
+    let mut rt = runtime().with_world(world);
+    let mut backend = Recording::default();
+    rt.frame_owned_dt(&mut backend, [0.0; 4], 42, FRAME_NS, |_, _| {})
+        .expect("first frame")
+        .expect("drawn");
+    let id = static_instance_id(0, platform);
+    let first = backend
+        .last
+        .as_ref()
+        .expect("first frame")
+        .snapshot
+        .instances
+        .iter()
+        .find(|instance| instance.id.get() == id)
+        .expect("platform instance");
+    assert!(
+        first.prev_transform_m.is_none(),
+        "the first frame has no earlier box"
+    );
+
+    rt.frame_owned_dt(&mut backend, [0.0; 4], 42, FRAME_NS, |_, _| {})
+        .expect("second frame")
+        .expect("drawn");
+    let second = backend
+        .last
+        .as_ref()
+        .expect("second frame")
+        .snapshot
+        .instances
+        .iter()
+        .find(|instance| instance.id.get() == id)
+        .expect("platform instance");
+    let previous = second
+        .prev_transform_m
+        .expect("the platform has a previous box after one tick");
+    let now = second.transform_m;
+    let moved = ((now[0] - previous[0]).powi(2)
+        + (now[1] - previous[1]).powi(2)
+        + (now[2] - previous[2]).powi(2))
+    .sqrt();
+    assert!(moved > 0.001, "the platform moved between the two boxes");
 }

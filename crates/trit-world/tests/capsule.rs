@@ -1,4 +1,4 @@
-//! Capsules are a real body shape, and scene v4 keeps it.
+//! Capsules are a real body shape, and scene v5 keeps it.
 
 use trit_spatial::{Aabb, Capsule, Shape};
 use trit_world::{World, SCENE_VERSION};
@@ -35,8 +35,8 @@ fn a_world_capsule_falls_onto_its_hemisphere() {
 }
 
 #[test]
-fn scene_version_four_round_trips_a_capsule() {
-    assert_eq!(SCENE_VERSION, 4);
+fn scene_version_five_round_trips_a_capsule() {
+    assert_eq!(SCENE_VERSION, 5);
     let mut world = floor();
     let body = world.spawn_capsule_filtered(
         1,
@@ -49,10 +49,10 @@ fn scene_version_four_round_trips_a_capsule() {
     );
     world.tick(1_000_000_000 / 120);
     let text = world.to_scene_text();
-    assert!(text.starts_with("trit-world 4\n"), "{text}");
+    assert!(text.starts_with("trit-world 5\n"), "{text}");
     assert!(text.contains("capsule:150:300"), "{text}");
 
-    let loaded = World::from_scene_text(&text).expect("v4 loads");
+    let loaded = World::from_scene_text(&text).expect("v5 loads");
     let loaded_body = loaded
         .zone(1)
         .and_then(|zone| zone.body(body))

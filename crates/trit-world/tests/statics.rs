@@ -33,6 +33,25 @@ fn static_ids_are_distinct_and_kept_in_the_zone_table() {
 }
 
 #[test]
+fn static_assets_are_scoped_to_the_wall_and_leave_with_it() {
+    let mut world = World::new(1_000);
+    let wall = world.add_static_asset(0, cube([100, 0, 0], 50), 9);
+    let plain = world.add_static(0, cube([300, 0, 0], 50));
+
+    assert_eq!(world.static_asset(wall), Some(9));
+    assert_eq!(world.static_asset(plain), None);
+    assert!(!world.set_static_asset(1, wall, 1), "the zone must match");
+    assert!(world.set_static_asset(0, wall, 0));
+    assert_eq!(world.static_asset(wall), None, "zero clears the asset");
+    assert!(world.set_static_asset(0, wall, 4));
+    assert_eq!(world.static_asset(wall), Some(4));
+
+    assert!(world.remove_static(0, wall));
+    assert_eq!(world.static_asset(wall), None);
+    assert!(!world.set_static_asset(0, wall, 1), "the wall is gone");
+}
+
+#[test]
 fn removing_a_static_unblocks_the_body_and_the_query_immediately() {
     let mut world = World::new(1_000);
     let wall = world.add_static(0, box3([200, -500, -500], [400, 500, 500]));

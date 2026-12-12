@@ -1107,13 +1107,24 @@ impl Runtime {
                 let aabb = wall.aabb();
                 let centre = aabb.center();
                 let half = [aabb.half(0), aabb.half(1), aabb.half(2)];
+                let previous = world.static_prev_aabb(wall.id());
+                let static_asset = world.static_asset(wall.id()).unwrap_or(0);
                 instances.push(InstanceSpec {
                     id: static_instance_id(zone.id(), wall.id()),
-                    asset,
+                    // A static's package asset wins; 0 means the frame default.
+                    asset: if static_asset == 0 {
+                        asset
+                    } else {
+                        static_asset
+                    },
                     position: WorldPos::new(frame, Vec3Mm::new(centre[0], centre[1], centre[2])),
-                    // A static box has no previous pose; the renderer uses the
-                    // current one instead of interpolating a platform's motion.
-                    prev_position: None,
+                    // Moving platforms keep the previous tick's box, so a frame
+                    // between ticks can interpolate them like a body. A hand
+                    // move has no entry and stays a cut.
+                    prev_position: previous.map(|previous| {
+                        let centre = previous.center();
+                        WorldPos::new(frame, Vec3Mm::new(centre[0], centre[1], centre[2]))
+                    }),
                     flags: shape_hint::with_box(0, half),
                 });
             }

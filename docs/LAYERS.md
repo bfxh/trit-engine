@@ -488,3 +488,12 @@ Boot ──► Running ──► Paused
 - **第三个形状 kind 是 hint 的扩展，不是新契约**：100 mm 单位的 large box 仍塞在 `flags` 的保留位里，LSSMJ `InstanceView` 没有新字段；不懂 hint 的后端仍只看到变换。
 - **回退仍在**：没有 hint 的超大静态盒仍按 asset 立方体画；平台这种会动的静态体因为 `prev_position = None` 不做插值，画面会跟当前盒子走，而不是伪造上一帧。
 - **没破的边**：`trit-world` 不依赖 `trit-check`；`trit-runtime` 的帧循环不调用体检；`trit-check` 不依赖 `trit-sim` / `trit-game`；场景格式、`SceneFrame` 契约、平台乘客规则都未改。
+
+
+## 7.44 M1.108 实际动了什么：asset 与上一姿态都留在世界，渲染只读
+
+- **asset 不塞进 `StaticBox`**：`StaticBox` 是 `trit-sim` 的碰撞类型，加一个包 id 会让求解器持有它不理解的字段。`World` 用旁边的 `static_assets` 映射保存，`trit-runtime` 只读 `static_asset(id)`；碰撞、层过滤、查询和扫掠的代码路径一行未改。
+- **世界级 id 是真键**：M1.74 起静态 id 世界级、不复用，所以 asset 和上一姿态都不需要 zone 前缀；`set_static_asset` 仍校验 zone，防止调用方拿错关卡改到另一个同名 id。删除静态会同时清 asset 与上一姿态，不存在“删了墙还留着资源”的悬空记录。
+- **上一姿态只属于平台**：`static_prev` 只在 `advance_platforms` 写入，`move_static` 明确清掉。这样平台是动画、滑门是瞬移；渲染层不需要判断“这个静态到底会不会动”，它只看 `prev_transform_m` 有没有值。
+- **v5 是存档版本，不是求解器版本**：static 行末尾的 asset 只在 `scene_file` 解析/写出；`trit-world` 的内存模型、`SceneFrame`、LSSMJ `InstanceView` 都没有新字段。旧 v1–v4 文件照读，asset 补 0。
+- **没破的边**：`trit-world` 不依赖 `trit-check`；`trit-runtime` 的帧循环不调用体检；`trit-check` 不依赖 `trit-sim` / `trit-game`；平台乘客规则、`Gate` 判定和渲染契约都未改。
