@@ -619,4 +619,14 @@ Boot ──► Running ──► Paused
 - **视图契约不变**：M1.122 的 `InstanceView.rotation` / `view-api/2` 已经能表达朝向；M1.123 只是让 `angular_velocity` 由冲量而不是 `rolling_spin` 产生，`Runtime::owned_instances` 与 `trit-swrast` 不需要新字段。
 - **v9 是 L2 持久化**：`trit-world 9` 只在 platform 行尾加 `grip:<permille>`；v1–v8 缺省 0，写出总是 v9。`trit-pack 2`、LSSMJ `view-api/2`、`SceneFrame` / `InstanceView` 没有新字段。
 - **没有破的边**：`trit-world` 仍不依赖 `trit-check` / `trit-runtime` / 渲染；`trit-check` / `trit-game` 仍不读 `orientation_q30`；`trit-swrast` 仍只认 `SceneFrame`。
-- **边界**：只有球体；只有平台支撑点；没有重力、法向力、μN、滚动阻力、OBB、持久角动量张量、连续冲量队列或球-球 / 球-静态墙的滚动接触。
+- **边界**：只有球体；只有平台支撑点；没有重力、法向力、μN、滚动阻力、OBB、持久角动量张量、连续冲量队列或球-球 / 球-静态墙的滚动接触。M1.124 把同一冲量补到了静态支撑，但静态侧壁、球-球与自由飞行落地仍不处理。
+
+## 7.60 M1.124 实际动了什么：静态支撑参数归世界，接触几何仍借用 L1/L2 形状
+
+- **静态 grip 是 L2 数据**：`World` 用 `HashMap<u64, u16>` 保存每个静态体的 `static_rolling_grip`，默认 `1_000`。它和 `static_assets` 一样按 world-wide static id 索引，不写进 `trit-sim::StaticBody`；`trit-sim` 仍不知道滚动抓地，静态体的 `Shape` / `Aabb` 仍是唯一几何。
+- **接触几何归世界组合**：`static_support_normal_millionths` 用 `trit-spatial` 的 `Shape` / `Aabb` / `Capsule` 字段做最近点：盒取 AABB 最近点，竖直胶囊取轴段最近点。`trit-spatial` 不知道“支撑”或“滚动”，`trit-sim` 不参与这个查询；世界只把朝上的法线交给同一个 `tangent_contact_impulse`。
+- **查询用 solver 前的球心**：`apply_static_support_impulses` 在 solver 之后运行，但用 `Body::prev_center_mm` 和 `RIDE_SKIN_MM` 扩大 AABB 去静态网格里找候选。这样球在一步内从胶囊顶帽滚开时，仍按本步开始时存在的接触施冲量；它不是连续碰撞，也不改求解器的 swept 路径。
+- **平台跳过**：平台静态体也在 `zone.statics` 和 `static_grid` 里，但 `platforms.contains_key` 把它们排除；平台乘员仍只走 M1.123 的 `advance_platforms` / `rebuild_support`，不会被静态路径再施一次冲量。
+- **v10 是 L2 持久化**：`trit-world 10` 只在 static 行尾加 `grip:<permille>`；解析器接受 11–14 字段，旧 v1–v9 缺省 `1_000`，写出总是 v10。platform 行仍是 v9 的 8 字段，`trit-pack 2`、LSSMJ `view-api/2`、`SceneFrame` / `InstanceView` 没有新字段。
+- **没有破的边**：`trit-world` 仍不依赖 `trit-check` / `trit-runtime` / 渲染；`trit-check` / `trit-game` 仍不读 `orientation_q30`；`trit-swrast` 仍只认 `SceneFrame`。静态 grip 只影响球体的线速度 / 角速度，不改变静态几何或渲染实例。
+- **边界**：只处理朝上的静态支撑（盒顶 / 胶囊顶帽），不做静态侧壁摩擦；仍只有球体；没有重力、法向冲量、Coulomb μN、滚动阻力、球-球接触、OBB、持久角动量张量或连续冲量队列。查询用 solver 前球心，刚离开支撑的那一 tick 仍可能收到最后一次冲量，这是单次接触近似。

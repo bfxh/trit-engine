@@ -16,7 +16,10 @@ use std::path::Path;
 
 use trit_spatial::{Aabb, Capsule, Shape};
 
-use crate::{Body, Platform, StaticBody, StaticBox, Trigger, World, WorldSet};
+use crate::{
+    Body, Platform, StaticBody, StaticBox, Trigger, World, WorldSet,
+    DEFAULT_STATIC_ROLLING_GRIP_PERMILLE,
+};
 
 const WORLD_HEADER_V1: &str = "trit-world 1";
 const WORLD_HEADER_V2: &str = "trit-world 2";
@@ -27,6 +30,7 @@ const WORLD_HEADER_V6: &str = "trit-world 6";
 const WORLD_HEADER_V7: &str = "trit-world 7";
 const WORLD_HEADER_V8: &str = "trit-world 8";
 const WORLD_HEADER_V9: &str = "trit-world 9";
+const WORLD_HEADER_V10: &str = "trit-world 10";
 
 /// Current world scene-text version written by [`World::to_scene_text`].
 ///
@@ -42,9 +46,10 @@ const WORLD_HEADER_V9: &str = "trit-world 9";
 /// `quat:<x>:<y>:<z>:<w>` (Q30) after the shape token. A spherical body writes
 /// the readable `sphere:<radius>` shape; a non-sphere writes zero spin and
 /// identity orientation. Version 9 appends a per-platform rolling grip token,
-/// `grip:<permille>`, after `friction:`. Versions 1-8 still load; a missing
-/// grip reads as `0`, and the next save writes version 9.
-pub const SCENE_VERSION: u32 = 9;
+/// `grip:<permille>`, after `friction:`. Version 10 appends a per-static rolling
+/// grip token, `grip:<permille>`, after the static shape; a missing grip reads
+/// as `1000`. Versions 1-9 still load; the next save writes version 10.
+pub const SCENE_VERSION: u32 = 10;
 const SET_HEADER: &str = "trit-scenes 1";
 
 /// Why a scene file could not be read or written.
@@ -394,7 +399,7 @@ impl World {
     /// body after a load cannot reuse a live id.
     pub fn to_scene_text(&self) -> String {
         let mut out = String::new();
-        let _ = writeln!(out, "{WORLD_HEADER_V9}");
+        let _ = writeln!(out, "{WORLD_HEADER_V10}");
         write_world_lines(self, &mut out);
         out
     }
@@ -414,10 +419,11 @@ impl World {
             && header != WORLD_HEADER_V7
             && header != WORLD_HEADER_V8
             && header != WORLD_HEADER_V9
+            && header != WORLD_HEADER_V10
         {
             return Err(parse_error(
                 line,
-                format!("expected `{WORLD_HEADER_V1}` to `{WORLD_HEADER_V9}`"),
+                format!("expected `{WORLD_HEADER_V1}` to `{WORLD_HEADER_V10}`"),
             ));
         }
         let world = parse_world(&mut reader, line)?;
@@ -601,7 +607,7 @@ fn write_world_lines(world: &World, out: &mut String) {
         };
         let _ = writeln!(
             out,
-            "static {zone} {} {} {} {} {} {} {} {} {} {} {shape}",
+            "static {zone} {} {} {} {} {} {} {} {} {} {} {shape} grip:{}",
             wall.id(),
             aabb.min[0],
             aabb.min[1],
@@ -611,7 +617,8 @@ fn write_world_lines(world: &World, out: &mut String) {
             aabb.max[2],
             wall.layer(),
             wall.mask(),
-            world.static_asset(wall.id()).unwrap_or(0)
+            world.static_asset(wall.id()).unwrap_or(0),
+            world.static_rolling_grip_value(wall.id())
         );
     }
 
@@ -808,11 +815,11 @@ fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World, SceneErro
                 push_body(&mut world, zone, body);
             }
             "static" => {
-                if !(11..=13).contains(&fields.len()) {
+                if !(11..=14).contains(&fields.len()) {
                     return Err(parse_error(
                         line,
                         format!(
-                            "expected 11 to 13 fields on `static`, found {}",
+                            "expected 11 to 14 fields on `static`, found {}",
                             fields.len()
                         ),
                     ));
@@ -834,7 +841,7 @@ fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World, SceneErro
                     0
                 };
                 let aabb = Aabb { min, max };
-                let shape = if fields.len() == 13 {
+                let shape = if fields.len() >= 13 {
                     let half = [
                         (max[0] - min[0]) / 2,
                         (max[1] - min[1]) / 2,
@@ -844,6 +851,24 @@ fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World, SceneErro
                 } else {
                     Shape::Box
                 };
+                let grip = if fields.len() == 14 {
+                    let token = fields[13];
+                    let Some(rest) = token.strip_prefix("grip:") else {
+                        return Err(parse_error(line, format!("unknown static token `{token}`")));
+                    };
+                    let value: u16 = rest.parse().map_err(|_| {
+                        parse_error(line, format!("malformed static grip `{token}`"))
+                    })?;
+                    if value > 1_000 {
+                        return Err(parse_error(
+                            line,
+                            format!("static grip `{token}` exceeds 1000"),
+                        ));
+                    }
+                    value
+                } else {
+                    DEFAULT_STATIC_ROLLING_GRIP_PERMILLE
+                };
                 if let Shape::Capsule(capsule) = shape {
                     let center = aabb.center();
                     if capsule.aabb(center) != aabb {
@@ -851,6 +876,9 @@ fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World, SceneErro
                     }
                 }
                 push_static_shape(&mut world, zone, id, aabb, shape, layer, mask, asset);
+                if grip != DEFAULT_STATIC_ROLLING_GRIP_PERMILLE {
+                    world.set_static_rolling_grip(zone, id, grip);
+                }
             }
             "platform" => {
                 if !(6..=8).contains(&fields.len()) {

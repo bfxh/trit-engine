@@ -129,15 +129,15 @@ fn a_frictionless_platform_leaves_the_sphere_still_and_unrotated() {
 }
 
 #[test]
-fn scene_version_eight_keeps_a_rolling_sphere() {
-    assert_eq!(SCENE_VERSION, 9);
+fn scene_version_ten_keeps_a_rolling_sphere() {
+    assert_eq!(SCENE_VERSION, 10);
     let mut world = World::new(2_000);
     let (zone, body) = free_sphere(&mut world, [0, 1_000, 0], 100);
     assert!(world.set_body_spin(zone, body, [0, 0, 5_000]));
     world.tick(100_000_000);
 
     let text = world.to_scene_text();
-    assert!(text.starts_with("trit-world 9\n"), "{text}");
+    assert!(text.starts_with("trit-world 10\n"), "{text}");
     assert!(text.contains("sphere:100 spin:0:0:5000 quat:"), "{text}");
 
     let loaded = World::from_scene_text(&text).expect("v8 loads");
@@ -152,7 +152,7 @@ fn scene_version_eight_keeps_a_rolling_sphere() {
 
 #[test]
 fn a_scene_line_cannot_put_spin_on_a_box() {
-    let text = "trit-world 9\ncell_mm 2000\nticks 0\nnext 2 1 1\n\
+    let text = "trit-world 10\ncell_mm 2000\nticks 0\nnext 2 1 1\n\
 body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0 0 box spin:0:0:1000 quat:0:0:0:1073741824\nend\n";
     let error = World::from_scene_text(text).expect_err("box with spin");
     assert!(
@@ -163,7 +163,7 @@ body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0 0 box spin:0:0:1000 quat:
 
 #[test]
 fn a_scene_line_rejects_a_non_unit_quaternion() {
-    let text = "trit-world 9\ncell_mm 2000\nticks 0\nnext 2 1 1\n\
+    let text = "trit-world 10\ncell_mm 2000\nticks 0\nnext 2 1 1\n\
 body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0 0 sphere:100 spin:0:0:0 quat:0:0:0:1\nend\n";
     let error = World::from_scene_text(text).expect_err("short quaternion");
     assert!(

@@ -46,6 +46,12 @@ pub const IDENTITY_ORIENTATION_Q30: [i32; 4] = [0, 0, 0, QUAT_ONE];
 /// A cap keeps the fixed-point orientation integrator from doing unbounded
 /// sub-steps on a corrupt scene or an absurd gameplay value.
 pub const MAX_BODY_SPIN_MRAD_S: i64 = 100_000;
+/// Default tangential grip for a sphere on a static support, per mille.
+///
+/// Static geometry has no velocity of its own, so a sphere that touches a
+/// static top with grip `1000` is pulled into rolling by the contact impulse.
+/// Set a static's grip to `0` for an ice-like surface.
+pub const DEFAULT_STATIC_ROLLING_GRIP_PERMILLE: u16 = 1_000;
 
 /// One side of a world query: a body id or a static box's insertion index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +132,11 @@ pub struct World {
     /// and has no business knowing about packages or renderers. Absent means the
     /// frame default, exactly like `Body::asset == 0`.
     static_assets: HashMap<u64, u64>,
+    /// Per-static rolling grip for sphere contact impulses, per mille.
+    ///
+    /// Absent means [`DEFAULT_STATIC_ROLLING_GRIP_PERMILLE`]. Keyed by the
+    /// world-wide static id, like `static_assets`.
+    static_rolling_grips: HashMap<u64, u16>,
     /// The previous tick's box for a moving platform, for view interpolation.
     ///
     /// Only platforms get an entry. A hand-moved door is a teleport and must not
@@ -935,6 +946,7 @@ impl World {
             bounds: HashMap::new(),
             platforms: HashMap::new(),
             static_assets: HashMap::new(),
+            static_rolling_grips: HashMap::new(),
             static_prev: HashMap::new(),
         }
     }
@@ -1586,6 +1598,47 @@ impl World {
         self.static_assets.get(&id).copied()
     }
 
+    /// The rolling grip of a static support, per mille.
+    ///
+    /// Returns `None` for an id that is not a static in this world. A static
+    /// without an override reports [`DEFAULT_STATIC_ROLLING_GRIP_PERMILLE`].
+    pub fn static_rolling_grip(&self, id: u64) -> Option<u16> {
+        let exists = self
+            .zones
+            .iter()
+            .any(|zone| zone.statics.iter().any(|wall| wall.id() == id));
+        exists.then(|| self.static_rolling_grip_value(id))
+    }
+
+    /// The effective grip without the existence check; the scene writer
+    /// already has a static in hand, so serializing must not rescan every zone
+    /// for every record.
+    pub(crate) fn static_rolling_grip_value(&self, id: u64) -> u16 {
+        self.static_rolling_grips
+            .get(&id)
+            .copied()
+            .unwrap_or(DEFAULT_STATIC_ROLLING_GRIP_PERMILLE)
+    }
+
+    /// Change how strongly a static support pulls a touching sphere into
+    /// rolling, per mille. Values above 1000 are clamped; `0` is frictionless.
+    /// `false` for an id that is not a static in `zone`.
+    pub fn set_static_rolling_grip(&mut self, zone: u64, id: u64, grip_permille: u16) -> bool {
+        let exists = self
+            .zone(zone)
+            .is_some_and(|zone| zone.statics.iter().any(|wall| wall.id() == id));
+        if !exists {
+            return false;
+        }
+        let grip = grip_permille.min(1_000);
+        if grip == DEFAULT_STATIC_ROLLING_GRIP_PERMILLE {
+            self.static_rolling_grips.remove(&id);
+        } else {
+            self.static_rolling_grips.insert(id, grip);
+        }
+        true
+    }
+
     /// Change which package asset a static box draws with; `0` clears it.
     pub fn set_static_asset(&mut self, zone: u64, id: u64, asset: u64) -> bool {
         let exists = self
@@ -1636,6 +1689,7 @@ impl World {
         self.sim.space_mut(zone).remove_static(id);
         self.platforms.remove(&id);
         self.static_assets.remove(&id);
+        self.static_rolling_grips.remove(&id);
         self.static_prev.remove(&id);
         true
     }
@@ -2163,6 +2217,7 @@ impl World {
             rebuilds += 1;
         }
         self.grid_rebuilds += rebuilds;
+        self.apply_static_support_impulses();
         self.rebuild_support(support_before, dt_ns > 0);
         self.integrate_spins(dt_ns);
         self.observe_triggers();
@@ -2381,13 +2436,30 @@ impl World {
         support_velocity: [i64; 3],
         grip_permille: u16,
     ) -> Option<([i64; 3], [i64; 3])> {
+        let normal = Self::contact_normal_millionths(body, platform)?;
+        Self::tangent_contact_impulse(body, normal, support_velocity, grip_permille)
+    }
+
+    /// Apply a tangential contact impulse to a sphere.
+    ///
+    /// `normal` is a unit vector scaled by 1e6, pointing from the surface into
+    /// the sphere. `surface_velocity` is the velocity of the other surface at
+    /// the contact. For a static support it is zero; a platform passes its
+    /// friction-scaled support velocity. The same `J` updates linear and angular
+    /// velocity, so a rolling sphere can push itself and a moving surface can
+    /// spin it up. One impulse per tick, not a Coulomb normal-force solve.
+    fn tangent_contact_impulse(
+        body: &Body,
+        normal: [i128; 3],
+        surface_velocity: [i64; 3],
+        grip_permille: u16,
+    ) -> Option<([i64; 3], [i64; 3])> {
         const SCALE: i128 = 1_000_000;
         let radius = body.sphere_radius_mm()?;
         let mass = body.mass as i128;
         if radius <= 0 || mass <= 0 {
             return None;
         }
-        let normal = Self::contact_normal_millionths(body, platform)?;
         let r = [
             -radius as i128 * normal[0] / SCALE,
             -radius as i128 * normal[1] / SCALE,
@@ -2401,9 +2473,9 @@ impl World {
             velocity[2] + (omega[0] * r[1] - omega[1] * r[0]) / 1_000,
         ];
         let relative = [
-            contact[0] - support_velocity[0] as i128,
-            contact[1] - support_velocity[1] as i128,
-            contact[2] - support_velocity[2] as i128,
+            contact[0] - surface_velocity[0] as i128,
+            contact[1] - surface_velocity[1] as i128,
+            contact[2] - surface_velocity[2] as i128,
         ];
         let dot =
             (relative[0] * normal[0] + relative[1] * normal[1] + relative[2] * normal[2]) / SCALE;
@@ -2448,6 +2520,153 @@ impl World {
             ) as i64,
         ];
         Some((next_velocity, next_omega))
+    }
+
+    /// Unit normal from a static support to a sphere, if it is within the ride
+    /// skin. Only upward-facing contacts are returned: this is a support impulse,
+    /// not a full contact solver, and a wall has no ground to roll on.
+    fn static_support_normal_millionths(
+        body: &Body,
+        wall: &StaticBody,
+        skin_mm: i64,
+        center: [i64; 3],
+    ) -> Option<[i128; 3]> {
+        const SCALE: i128 = 1_000_000;
+        let radius = body.sphere_radius_mm()?;
+        let (delta, limit) = match wall.shape() {
+            Shape::Box => {
+                let aabb = wall.aabb();
+                let closest = [
+                    center[0].clamp(aabb.min[0], aabb.max[0]),
+                    center[1].clamp(aabb.min[1], aabb.max[1]),
+                    center[2].clamp(aabb.min[2], aabb.max[2]),
+                ];
+                (
+                    [
+                        center[0] as i128 - closest[0] as i128,
+                        center[1] as i128 - closest[1] as i128,
+                        center[2] as i128 - closest[2] as i128,
+                    ],
+                    radius as i128 + skin_mm as i128,
+                )
+            }
+            Shape::Capsule(capsule) => {
+                let aabb = wall.aabb();
+                let axis = aabb.center();
+                let low = axis[1] as i128 - capsule.half_height_mm as i128;
+                let high = axis[1] as i128 + capsule.half_height_mm as i128;
+                let nearest_y = (center[1] as i128).clamp(low, high);
+                (
+                    [
+                        center[0] as i128 - axis[0] as i128,
+                        center[1] as i128 - nearest_y,
+                        center[2] as i128 - axis[2] as i128,
+                    ],
+                    radius as i128 + capsule.radius_mm as i128 + skin_mm as i128,
+                )
+            }
+        };
+        let norm_sq = delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
+        if norm_sq == 0 {
+            return None;
+        }
+        let norm = norm_sq.isqrt();
+        if norm > limit || delta[1] <= 0 {
+            return None;
+        }
+        Some([
+            delta[0] * SCALE / norm,
+            delta[1] * SCALE / norm,
+            delta[2] * SCALE / norm,
+        ])
+    }
+
+    /// Give every sphere touching a static top the M1.123 tangential impulse.
+    ///
+    /// Static supports have zero surface velocity, so this is what turns a
+    /// sliding sphere into a rolling one and lets an existing spin push it
+    /// across the floor. Platforms are skipped: they have their own support
+    /// path and must not receive the impulse twice. The query is expanded by
+    /// [`RIDE_SKIN_MM`] because the solver leaves a small gap at rest.
+    fn apply_static_support_impulses(&mut self) {
+        let mut driven: Vec<(u64, u64, [i64; 3], [i64; 3])> = Vec::new();
+        for zone in &self.zones {
+            for body in &zone.bodies {
+                if !body.is_sphere() || body.mass == 0 {
+                    continue;
+                }
+                let radius = body.sphere_radius_mm().unwrap_or(0);
+                if radius <= 0 {
+                    continue;
+                }
+                // Use the pre-solver centre: the sphere may have rolled a long
+                // way off a curved cap during this tick, but the contact that
+                // applied the impulse is the one at the start of the step.
+                let center = body.prev_center_mm;
+                let skin = RIDE_SKIN_MM;
+                let query = Aabb::new(
+                    [
+                        center[0] - radius - skin,
+                        center[1] - radius - skin,
+                        center[2] - radius - skin,
+                    ],
+                    [
+                        center[0] + radius + skin,
+                        center[1] + radius + skin,
+                        center[2] + radius + skin,
+                    ],
+                );
+                let mut best: Option<([i128; 3], u16, u64)> = None;
+                for index in zone.static_grid.query(query) {
+                    let Some(wall) = zone.statics.get(index as usize) else {
+                        continue;
+                    };
+                    if self.platforms.contains_key(&wall.id())
+                        || !wall.interacts_with(body.layer, body.mask)
+                    {
+                        continue;
+                    }
+                    let Some(normal) =
+                        Self::static_support_normal_millionths(body, wall, skin, center)
+                    else {
+                        continue;
+                    };
+                    let grip = self
+                        .static_rolling_grips
+                        .get(&wall.id())
+                        .copied()
+                        .unwrap_or(DEFAULT_STATIC_ROLLING_GRIP_PERMILLE);
+                    if grip == 0 {
+                        continue;
+                    }
+                    let better = match best {
+                        None => true,
+                        Some((other, _, other_id)) => {
+                            normal[1] > other[1] || (normal[1] == other[1] && wall.id() < other_id)
+                        }
+                    };
+                    if better {
+                        best = Some((normal, grip, wall.id()));
+                    }
+                }
+                if let Some((normal, grip, _)) = best {
+                    if let Some((velocity, omega)) =
+                        Self::tangent_contact_impulse(body, normal, [0; 3], grip)
+                    {
+                        driven.push((zone.id, body.id, velocity, omega));
+                    }
+                }
+            }
+        }
+        for (zone, id, velocity, omega) in driven {
+            self.sim.space_mut(zone).set_velocity(id, velocity);
+            if let Some(zone_ref) = self.zones.iter_mut().find(|zone_ref| zone_ref.id == zone) {
+                if let Some(body) = zone_ref.bodies.iter_mut().find(|body| body.id == id) {
+                    body.velocity_mm_s = velocity;
+                    body.angular_velocity_mrad_s = omega;
+                }
+            }
+        }
     }
 
     /// Move every platform by `velocity * dt` and carry its riders.

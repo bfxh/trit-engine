@@ -4024,4 +4024,21 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
   - 静止盒平台、球自旋 `[0,0,-5000]`、grip 1000：球中心 x 落在 10..20，`velocity=[142,0,0]`、`angular_velocity=[0,0,-1450]`；自旋确实把球推走。
   - v9 往返保留 `grip:600`；`grip:1001` 解析报 “exceeds 1000”；setter 把 4000 夹到 1000。
 - **测试账**：默认 **635 → 643**、SQLite **640 → 648**、`crc-soft` **635 → 643**；world **137 → 145**（新增 8 条 `rolling_grip.rs`），其余 crate 计数不变。`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。
-- **边界**：仍只有球体能转；盒 / 竖直胶囊 identity。冲量只处理平台支撑，不处理球-球、球-静态墙、自由飞行落地；没有重力、法向力、μN、滚动阻力、OBB、持久角动量张量或连续碰撞冲量队列。`trit-check` / `trit-game` 仍未读 `orientation_q30`；`trit-pack 2` 与 LSSMJ `view-api/2` 未改。
+- **边界**：仍只有球体能转；盒 / 竖直胶囊 identity。冲量只处理平台支撑；M1.124 补了静态支撑，但仍不处理球-球、球-静态墙侧面、自由飞行落地；没有重力、法向力、μN、滚动阻力、OBB、持久角动量张量或连续碰撞冲量队列。`trit-check` / `trit-game` 仍未读 `orientation_q30`；`trit-pack 2` 与 LSSMJ `view-api/2` 未改。
+
+#### 5.102 M1.124：静态支撑上的球体也能滚动
+
+- **问题**：M1.123 的接触冲量只挂在平台乘员路径上。球体在静态盒地板或静态胶囊顶上时没有 support，既不会把滑动转成滚动，也不会让已有自旋推动自己；这正是 M1.123 明确留下的边界。
+- **参数**：`World` 新增每静态体的 `static_rolling_grip`，默认 `1_000`，`set_static_rolling_grip(zone, id, p)` 越界夹到 `1_000`，`0` 是冰面。值存在 world 的 `HashMap` 里，不进入 `trit-sim` 的 `StaticBody`；删除静态体时一起清掉，避免陈旧 id 继续生效。
+- **接触几何**：球体每个 tick 用 **solver 前的球心** `prev_center_mm` 查询 `RIDE_SKIN_MM` 内的静态网格。盒取球心到 AABB 的最近点，竖直胶囊取球心到轴段的最近点；只接受 `n_y > 0` 的朝上支撑，多个候选时取法线 y 最大的一个。用 solver 前球心是因为球可能在一步里从胶囊顶帽滚开，接触发生在本步开始，不能拿移动后的位置判丢。
+- **冲量**：与 M1.123 共用 `tangent_contact_impulse`：`r = -R n`，`v_slip = v + ω × r - 0`，`J = -(2m/7)·(grip/1000)·v_slip`，同一个 `J` 更新线速度和角速度。静态支撑没有表面速度，也没有位置搬运；法向去穿透仍由 `trit-sim` 的 solver 负责，这里只处理切向滑移。
+- **为什么跳过平台**：平台静态体也在静态网格里，但平台有自己的 support / 搬运 / grip 路径；如果这里再算一次，球体在平台上会收到双份冲量。用 `platforms.contains_key(id)` 跳过，平台上的行为完全沿用 M1.123。
+- **场景 v10**：`SCENE_VERSION = 10`，头 `trit-world 10`；static 行从 13 字段扩到 14，末尾追加 `grip:<permille>`。解析器接受 11–14 字段：11–12 字段旧行按盒、默认 grip；13 字段读 shape，缺省 grip `1000`；14 字段必须是 `grip:` 且不超过 `1000`。v1–v9 仍读，写文件总是 v10；platform 行仍是 8 字段，`trit-pack 2`、LSSMJ `view-api/2`、`SceneFrame` / `InstanceView` 未改。
+- **实测**：
+  - 静态盒地板、球 `r=100`、速度 `[1000,0,0]`、100 ms、grip 1000：速度变为 `[715,0,0]`，角速度 `[0,0,-7125]`，朝向 z 为负；滑动被转成滚动。
+  - 同一地板、球静止、初始自旋 `[0,0,-5000]`、100 ms 两 tick：球中心 x 落在 10..20，速度 x > 100，自旋仍为负；静止支撑上的自旋也能推动球。
+  - 同一地板 grip 0：速度保持 `[1000,0,0]`、自旋 0、朝向 identity；冰面不产生切向冲量。
+  - 静态胶囊 `Capsule(200,100)` 中心 y=500、球 `r=100` 在 `[0,900,0]`、速度 `[1000,0,0]`：速度同样变为 `[715,0,0]`、角速度 `[0,0,-7125]`；胶囊顶帽也走同一路径。
+  - v10 往返保留 `grip:600`；旧 v9 static 行缺省 `1000`；`grip:1001` 解析报“exceeds 1000”；setter 把 4000 夹到 1000。
+- **测试账**：默认 **643 → 650**、SQLite **648 → 655**、`crc-soft` **643 → 650**；world **145 → 152**（新增 7 条 `static_roll.rs`），其余 crate 计数不变。`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- **边界**：只处理朝上的静态支撑（盒顶 / 胶囊顶帽），不做静态侧壁摩擦；仍只有球体；没有重力、法向冲量、Coulomb μN、滚动阻力、球-球接触、OBB、持久角动量张量或连续冲量队列。查询用 solver 前球心，因此刚离开支撑的那一 tick 仍可能收到最后一次冲量；这是单次接触的近似，不是连续碰撞求解。
