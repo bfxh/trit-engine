@@ -148,6 +148,12 @@ pub struct Body {
     pub mask: u16,
     /// Consecutive ticks this body asked to move and got nowhere.
     pub stuck_ticks: u32,
+    /// Package asset id this body draws with, or `0` for the frame default.
+    ///
+    /// The world stores an integer because it must not know a package, a file
+    /// path or a renderer. A level pack resolves the number to a name/path; a
+    /// standalone world leaves it zero.
+    pub asset: u64,
 }
 
 impl Body {
@@ -999,6 +1005,24 @@ impl World {
         layer: u16,
         mask: u16,
     ) -> u64 {
+        self.spawn_filtered_asset(zone, body, velocity_mm_s, mass, layer, mask, 0)
+    }
+
+    /// [`World::spawn_filtered`] with an asset id for the renderer.
+    ///
+    /// `0` means "no package asset"; the frame's default is used. The world does
+    /// not resolve the id: [`crate::LevelPack`] owns the id -> path table.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_filtered_asset(
+        &mut self,
+        zone: u64,
+        body: Aabb,
+        velocity_mm_s: [i64; 3],
+        mass: u32,
+        layer: u16,
+        mask: u16,
+        asset: u64,
+    ) -> u64 {
         // Ids are world-wide, not per zone: two zones both holding "body 1" would
         // collide the moment a frame draws both.
         let id = self.next_body;
@@ -1017,6 +1041,7 @@ impl World {
                 layer,
                 mask,
                 stuck_ticks: 0,
+                asset,
             });
             zone.grid.insert(body);
             id
@@ -1076,6 +1101,18 @@ impl World {
         found
     }
 
+    /// Change which package asset a body draws with (`0` = frame default).
+    pub fn set_body_asset(&mut self, zone: u64, id: u64, asset: u64) -> bool {
+        let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == zone) else {
+            return false;
+        };
+        let Some(body) = zone_ref.bodies.iter_mut().find(|body| body.id == id) else {
+            return false;
+        };
+        body.asset = asset;
+        true
+    }
+
     /// Change which layers a static box is and reacts to; next tick onwards.
     pub fn set_static_filter(&mut self, zone: u64, id: u64, layer: u16, mask: u16) -> bool {
         let found = {
@@ -1110,6 +1147,51 @@ impl World {
             }
         };
         found && self.sim.space_mut(zone).set_velocity(id, velocity_mm_s)
+    }
+
+    /// Move a body to a new centre and forget the old one.
+    ///
+    /// This is a teleport, not a velocity: the next [`World::tick`] starts the
+    /// body's sweep from the new box. A character controller uses it for a
+    /// step-up, where the body really has climbed onto the step.
+    pub fn teleport_body(&mut self, zone: u64, id: u64, center_mm: [i64; 3]) -> bool {
+        let aabb = {
+            let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == zone) else {
+                return false;
+            };
+            let Some(body) = zone_ref.bodies.iter_mut().find(|body| body.id == id) else {
+                return false;
+            };
+            body.center_mm = center_mm;
+            body.prev_center_mm = center_mm;
+            body.aabb()
+        };
+        self.sim.space_mut(zone).teleport_body(id, aabb)
+    }
+
+    /// Change a body's half extents while keeping its feet at the same height.
+    ///
+    /// Used by crouch / stand: the centre moves down or up by the change in
+    /// height, so the contact with the floor is preserved. Returns `false` for a
+    /// missing body or a negative extent.
+    pub fn set_body_half_keep_feet(&mut self, zone: u64, id: u64, half_mm: [i64; 3]) -> bool {
+        if half_mm.iter().any(|extent| *extent < 0) {
+            return false;
+        }
+        let aabb = {
+            let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == zone) else {
+                return false;
+            };
+            let Some(body) = zone_ref.bodies.iter_mut().find(|body| body.id == id) else {
+                return false;
+            };
+            let feet = body.center_mm[1] - body.half_mm[1];
+            body.half_mm = half_mm;
+            body.center_mm[1] = feet + half_mm[1];
+            body.prev_center_mm = body.center_mm;
+            body.aabb()
+        };
+        self.sim.space_mut(zone).teleport_body(id, aabb)
     }
 
     /// Advance every zone by `dt_ns`, then rebuild its grid.

@@ -292,3 +292,55 @@ fn a_level_pack_can_seed_the_loop() {
     assert_eq!(rt.scene(ids[1]).expect("scene 1").ticks(), 1);
     assert_eq!(rt.rendered_frames(), 0, "logic-only draws nothing");
 }
+
+/// A backend that records the asset id of every instance.
+#[derive(Default)]
+struct AssetLog {
+    inner: HashBackend,
+    frames: Vec<Vec<u64>>,
+}
+
+impl ViewBackend for AssetLog {
+    fn submit(&mut self, frame: &SceneFrame) -> Result<FrameOutput, ViewError> {
+        self.frames.push(
+            frame
+                .snapshot
+                .instances
+                .iter()
+                .map(|instance| instance.asset.get())
+                .collect(),
+        );
+        self.inner.submit(frame)
+    }
+
+    fn drain_input(&mut self) -> Vec<InputEvent> {
+        self.inner.drain_input()
+    }
+
+    fn latest_pointer(&self) -> Option<PointerSample> {
+        self.inner.latest_pointer()
+    }
+}
+
+#[test]
+fn a_body_asset_reaches_the_frame_instead_of_the_frame_default() {
+    let mut world = World::new(2_000);
+    let body = world.spawn(1, cube([0, 0, 0], 100), [0, 0, 0], 1);
+    let mut rt = runtime().with_world(world);
+    let scene = rt.scene_ids()[0];
+    let mut backend = AssetLog::default();
+
+    rt.frame_owned_dt(&mut backend, CLEAR, 42, FRAME_NS, |_, _| {})
+        .expect("frame")
+        .expect("drawn");
+    assert_eq!(backend.frames[0], vec![42], "asset 0 means frame default");
+
+    assert!(rt
+        .scene_mut(scene)
+        .expect("scene")
+        .set_body_asset(1, body, 7));
+    rt.frame_owned_dt(&mut backend, CLEAR, 42, FRAME_NS, |_, _| {})
+        .expect("frame")
+        .expect("drawn");
+    assert_eq!(backend.frames[1], vec![7], "the body's package asset wins");
+}

@@ -3,8 +3,8 @@
 //! The engine below this crate already answers "where is everything after a
 //! tick" and "what is in the way". What it deliberately does not answer is
 //! *why* a body should move: that is a game rule. This crate is the smallest
-//! useful game rule — a player box with walk, gravity and jump — and it is
-//! still a value-level citizen of the layer below:
+//! useful game rule — a player box with walk, run, crouch, gravity, jump and a
+//! step-up — and it is still a value-level citizen of the layer below:
 //!
 //! ```text
 //! input (PlayerInput) -> PlayerController::step -> World::set_velocity
@@ -15,15 +15,21 @@
 //! velocity after the solver has already moved the body is one tick late and
 //! cannot stop at a wall. The [`Runtime`](https://docs.rs/trit-runtime) hook
 //! that gives it that position is
-//! `frame_owned_dt_with(before_tick, after_tick)`; the camera follow belongs in
-//! `after_tick`, because only then is the body at the position the frame draws.
+//! `frame_owned_dt_with(before_tick, after_tick)`.
 //!
 //! The player is a normal body on [`PLAYER_LAYER`], reacting only to
 //! [`WORLD_LAYER`]. Its own body is excluded from the ground probe by that mask,
 //! so "standing on the floor" is a query result, not a flag the solver wrote.
 //!
-//! No renderer, no frame loop, no checker: this crate only knows
-//! `trit-world` and `trit-spatial`.
+//! The body stays a box. A capsule would need a second shape in the solver, and
+//! pretending an AABB is a capsule makes every corner lie. What a platformer
+//! actually needs from a capsule — not catching on a 10 cm lip — is supplied by
+//! [`PlayerController::with_step_height`], which lifts the box over a low
+//! obstacle before the tick. Slopes are level geometry's job: build them as
+//! shallow stair boxes, and the same step-up walks them.
+//!
+//! No renderer, no frame loop, no checker: this crate only knows `trit-world` and
+//! `trit-spatial`.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -36,10 +42,16 @@ pub const PLAYER_LAYER: u16 = 0x0002;
 /// The layer level geometry and ordinary props live on.
 pub const WORLD_LAYER: u16 = 0x0001;
 
-/// Default half extents of a player box: 300 × 900 × 300 mm.
+/// Default half extents of a standing player box: 300 × 900 × 300 mm.
 pub const DEFAULT_HALF_MM: [i64; 3] = [150, 450, 150];
+/// Half extents while crouching: 300 × 500 × 300 mm.
+pub const CROUCH_HALF_MM: [i64; 3] = [150, 250, 150];
 /// Default walking speed, millimetres per second.
 pub const DEFAULT_SPEED_MM_S: i64 = 2_400;
+/// Default running speed, millimetres per second.
+pub const DEFAULT_RUN_SPEED_MM_S: i64 = 3_600;
+/// Default crouching speed, millimetres per second.
+pub const DEFAULT_CROUCH_SPEED_MM_S: i64 = 1_200;
 /// Default jump speed, millimetres per second.
 pub const DEFAULT_JUMP_MM_S: i64 = 4_500;
 /// Default gravity, millimetres per second squared.
@@ -48,12 +60,74 @@ pub const DEFAULT_GRAVITY_MM_S2: i64 = 9_800;
 pub const DEFAULT_EYE_MM: i64 = 1_600;
 /// How far below the feet the ground probe reaches, millimetres.
 pub const GROUND_PROBE_MM: i64 = 2;
+/// Default highest lip the controller steps over, millimetres.
+pub const DEFAULT_STEP_HEIGHT_MM: i64 = 300;
+/// Resolution of the step-up search, millimetres.
+pub const STEP_PROBE_MM: i64 = 10;
+
+/// Build an axis-aligned stair ramp out of static boxes.
+///
+/// `from` is the foot of the ramp and `to` the top; only one of X/Z may change,
+/// so the boxes stay axis-aligned. Each step rises by at most `rise_mm`, which
+/// keeps every lip inside [`PlayerController::with_step_height`]'s reach. The
+/// boxes extend 1 m below `from.y`, so the ramp is solid even when it stands on
+/// a floor. Returns the number of boxes added.
+///
+/// A smooth slope is not a shape the AABB solver has; a stair ramp is the same
+/// slope expressed in shapes it does have, and the player's step-up walks it.
+pub fn add_stair_ramp(
+    world: &mut World,
+    zone: u64,
+    from: [i64; 3],
+    to: [i64; 3],
+    width_mm: i64,
+    rise_mm: i64,
+) -> usize {
+    assert!(width_mm > 0, "ramp width must be positive");
+    assert!(rise_mm > 0, "ramp rise must be positive");
+    let dx = to[0] - from[0];
+    let dz = to[2] - from[2];
+    assert!(
+        dx == 0 || dz == 0,
+        "a stair ramp must run along exactly one axis"
+    );
+    assert!(dx != 0 || dz != 0, "a stair ramp needs horizontal length");
+    let rise = to[1] - from[1];
+    assert!(rise > 0, "a stair ramp must go up");
+    let steps = ((rise + rise_mm - 1) / rise_mm) as usize;
+    let half_w = width_mm / 2;
+    let base = from[1] - 1_000;
+    for i in 0..steps {
+        let lo = i as i64;
+        let hi = (i + 1) as i64;
+        let n = steps as i64;
+        let top = from[1] + rise * hi / n;
+        let aabb = if dx != 0 {
+            let x0 = from[0] + dx * lo / n;
+            let x1 = from[0] + dx * hi / n;
+            Aabb::new(
+                [x0.min(x1), base, from[2] - half_w],
+                [x0.max(x1), top, from[2] + half_w],
+            )
+        } else {
+            let z0 = from[2] + dz * lo / n;
+            let z1 = from[2] + dz * hi / n;
+            Aabb::new(
+                [from[0] - half_w, base, z0.min(z1)],
+                [from[0] + half_w, top, z0.max(z1)],
+            )
+        };
+        world.add_static_filtered(zone, aabb, WORLD_LAYER, u16::MAX);
+    }
+    steps
+}
 
 /// One frame of player intent.
 ///
 /// Axes are milli-units in `-1000..=1000`, not pixels: the caller owns the
 /// dead zone, key repeat and pointer-to-look mapping. `jump` is edge-triggered
-/// by the controller, so holding it does not bunny-hop.
+/// by the controller, so holding it does not bunny-hop; `run` and `crouch` are
+/// held states and are read every step.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PlayerInput {
     /// World +X intent, `-1000..=1000`.
@@ -62,6 +136,10 @@ pub struct PlayerInput {
     pub move_z: i32,
     /// Jump this step; only the rising edge is consumed.
     pub jump: bool,
+    /// Hold to run.
+    pub run: bool,
+    /// Hold to crouch.
+    pub crouch: bool,
 }
 
 impl PlayerInput {
@@ -70,7 +148,7 @@ impl PlayerInput {
         Self {
             move_x: x,
             move_z: z,
-            jump: false,
+            ..Self::default()
         }
     }
 
@@ -81,6 +159,106 @@ impl PlayerInput {
             ..Self::default()
         }
     }
+
+    /// Ask this input to run.
+    pub fn with_run(mut self) -> Self {
+        self.run = true;
+        self
+    }
+
+    /// Ask this input to crouch.
+    pub fn with_crouch(mut self) -> Self {
+        self.crouch = true;
+        self
+    }
+
+    /// Build intent from the keys currently held.
+    ///
+    /// `held` is the engine's `InputFrame::held` / `Step::held` set: sorted key
+    /// codes, not events. The map is the caller's because a key code is a host
+    /// detail; [`PlayerKeyMap::wasd`] is a conventional starting point.
+    pub fn from_held(held: &[u32], map: &PlayerKeyMap) -> Self {
+        let down = |key: u32| held.binary_search(&key).is_ok();
+        let mut x = 0i32;
+        let mut z = 0i32;
+        if down(map.right) {
+            x += 1_000;
+        }
+        if down(map.left) {
+            x -= 1_000;
+        }
+        if down(map.forward) {
+            z += 1_000;
+        }
+        if down(map.back) {
+            z -= 1_000;
+        }
+        Self {
+            move_x: x,
+            move_z: z,
+            jump: down(map.jump),
+            run: down(map.run),
+            crouch: down(map.crouch),
+        }
+    }
+}
+
+/// Key codes for the conventional W/A/S/D + Space + Shift + Ctrl controls.
+///
+/// The numbers are the PC virtual-key codes used by the examples (W=87, A=65,
+/// S=83, D=68, Space=32, Shift=16, Ctrl=17). A platform layer is free to map its
+/// own codes; the gameplay crate never sees a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlayerKeyMap {
+    /// Forward (+Z).
+    pub forward: u32,
+    /// Back (-Z).
+    pub back: u32,
+    /// Left (-X).
+    pub left: u32,
+    /// Right (+X).
+    pub right: u32,
+    /// Jump edge.
+    pub jump: u32,
+    /// Hold to run.
+    pub run: u32,
+    /// Hold to crouch.
+    pub crouch: u32,
+}
+
+impl PlayerKeyMap {
+    /// W/A/S/D + Space + Shift + Ctrl.
+    pub fn wasd() -> Self {
+        Self {
+            forward: 87,
+            back: 83,
+            left: 65,
+            right: 68,
+            jump: 32,
+            run: 16,
+            crouch: 17,
+        }
+    }
+}
+
+/// The movement state the controller is presenting.
+///
+/// This is the state a character animation graph would consume; the engine stops
+/// at the state and does not own clips. `Crouch` wins over `Walk` / `Run` because
+/// the body is actually shorter, not just slower. `Air` wins over everything
+/// while the ground probe is empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayerMotion {
+    /// Standing still on the ground.
+    Idle,
+    /// Walking on the ground.
+    Walk,
+    /// Running on the ground.
+    Run,
+    /// Crouching on the ground, moving or not.
+    Crouch,
+    /// Not touching the ground (jumping or falling).
+    Air,
 }
 
 /// What the controller can see about its body after a tick.
@@ -96,6 +274,10 @@ pub struct PlayerState {
     pub velocity_mm_s: [i64; 3],
     /// Whether the ground probe found level geometry under the feet.
     pub grounded: bool,
+    /// Current half extents (the y extent changes when crouching).
+    pub half_mm: [i64; 3],
+    /// Movement state for animation / HUD.
+    pub motion: PlayerMotion,
 }
 
 /// A player box and the rules that turn [`PlayerInput`] into velocity.
@@ -104,12 +286,19 @@ pub struct PlayerController {
     zone: u64,
     body: u64,
     half_mm: [i64; 3],
+    stand_half_mm: [i64; 3],
+    crouch_half_mm: [i64; 3],
     speed_mm_s: i64,
+    run_speed_mm_s: i64,
+    crouch_speed_mm_s: i64,
     jump_speed_mm_s: i64,
     gravity_mm_s2: i64,
     eye_mm: i64,
+    step_height_mm: i64,
     jump_held: bool,
     grounded: bool,
+    crouched: bool,
+    motion: PlayerMotion,
 }
 
 impl PlayerController {
@@ -132,18 +321,37 @@ impl PlayerController {
             zone,
             body,
             half_mm,
+            stand_half_mm: half_mm,
+            crouch_half_mm: CROUCH_HALF_MM,
             speed_mm_s: DEFAULT_SPEED_MM_S,
+            run_speed_mm_s: DEFAULT_RUN_SPEED_MM_S,
+            crouch_speed_mm_s: DEFAULT_CROUCH_SPEED_MM_S,
             jump_speed_mm_s: DEFAULT_JUMP_MM_S,
             gravity_mm_s2: DEFAULT_GRAVITY_MM_S2,
             eye_mm: DEFAULT_EYE_MM,
+            step_height_mm: DEFAULT_STEP_HEIGHT_MM,
             jump_held: false,
             grounded: false,
+            crouched: false,
+            motion: PlayerMotion::Air,
         }
     }
 
     /// Walking speed in mm/s.
     pub fn with_speed(mut self, speed_mm_s: i64) -> Self {
         self.speed_mm_s = speed_mm_s.max(0);
+        self
+    }
+
+    /// Running speed in mm/s.
+    pub fn with_run_speed(mut self, run_speed_mm_s: i64) -> Self {
+        self.run_speed_mm_s = run_speed_mm_s.max(0);
+        self
+    }
+
+    /// Crouching speed in mm/s.
+    pub fn with_crouch_speed(mut self, crouch_speed_mm_s: i64) -> Self {
+        self.crouch_speed_mm_s = crouch_speed_mm_s.max(0);
         self
     }
 
@@ -165,6 +373,12 @@ impl PlayerController {
         self
     }
 
+    /// Highest lip the controller steps over, in mm. `0` disables step-up.
+    pub fn with_step_height(mut self, step_height_mm: i64) -> Self {
+        self.step_height_mm = step_height_mm.max(0);
+        self
+    }
+
     /// Body id this controller drives.
     pub fn body_id(&self) -> u64 {
         self.body
@@ -175,14 +389,34 @@ impl PlayerController {
         self.zone
     }
 
-    /// Half extents used at spawn.
+    /// Current half extents (changes while crouching).
     pub fn half_mm(&self) -> [i64; 3] {
         self.half_mm
+    }
+
+    /// Half extents used while standing.
+    pub fn stand_half_mm(&self) -> [i64; 3] {
+        self.stand_half_mm
+    }
+
+    /// Half extents used while crouching.
+    pub fn crouch_half_mm(&self) -> [i64; 3] {
+        self.crouch_half_mm
     }
 
     /// Eye height above the feet.
     pub fn eye_height_mm(&self) -> i64 {
         self.eye_mm
+    }
+
+    /// Whether the body is currently crouched.
+    pub fn crouched(&self) -> bool {
+        self.crouched
+    }
+
+    /// The last movement state this controller presented.
+    pub fn motion(&self) -> PlayerMotion {
+        self.motion
     }
 
     /// The body's current state, or `None` if it was despawned.
@@ -194,6 +428,8 @@ impl PlayerController {
             center_mm: body.center_mm,
             velocity_mm_s: body.velocity_mm_s,
             grounded: self.probe_grounded(world, body),
+            half_mm: body.half_mm,
+            motion: self.motion,
         })
     }
 
@@ -207,7 +443,7 @@ impl PlayerController {
     pub fn eye_from_body(&self, body: &Body) -> [i64; 3] {
         [
             body.center_mm[0],
-            body.center_mm[1] + (self.eye_mm - self.half_mm[1]),
+            body.center_mm[1] + (self.eye_mm - body.half_mm[1]),
             body.center_mm[2],
         ]
     }
@@ -219,16 +455,72 @@ impl PlayerController {
     /// it probes the world it is about to tick, so a body that was teleported
     /// or had its floor removed does not jump off nothing.
     pub fn step(&mut self, world: &mut World, input: PlayerInput, dt_ns: u64) -> bool {
-        let Some(body) = world
-            .zone(self.zone)
-            .and_then(|zone| zone.body(self.body))
-            .copied()
-        else {
+        let Some(mut body) = self.body(world) else {
             return false;
         };
-        let grounded = self.probe_grounded(world, &body);
         let jump_pressed = input.jump && !self.jump_held;
         self.jump_held = input.jump;
+
+        // Crouch / stand before the ground probe: both keep the feet planted, so
+        // the same floor answers. Standing is refused when the taller box would
+        // enter a ceiling; the controller stays crouched instead of clipping.
+        if input.crouch && !self.crouched {
+            if world.set_body_half_keep_feet(self.zone, self.body, self.crouch_half_mm) {
+                self.crouched = true;
+                self.half_mm = self.crouch_half_mm;
+                body = self.body(world).expect("body survived resize");
+            }
+        } else if !input.crouch && self.crouched {
+            let feet = body.center_mm[1] - body.half_mm[1];
+            let proposed = self.box_at(
+                body.center_mm[0],
+                feet,
+                body.center_mm[2],
+                self.stand_half_mm,
+            );
+            // The player's own layer is excluded by the mask, so this is only
+            // level geometry and props.
+            if world
+                .overlaps_filtered(self.zone, proposed, PLAYER_LAYER, WORLD_LAYER)
+                .is_empty()
+                && world.set_body_half_keep_feet(self.zone, self.body, self.stand_half_mm)
+            {
+                self.crouched = false;
+                self.half_mm = self.stand_half_mm;
+                body = self.body(world).expect("body survived resize");
+            }
+        }
+
+        let mut grounded = self.probe_grounded(world, &body);
+        let moving = input.move_x != 0 || input.move_z != 0;
+        if grounded
+            && !jump_pressed
+            && moving
+            && self.step_height_mm > 0
+            && self.try_step_up(world, &body, &input)
+        {
+            body = self.body(world).expect("body survived step-up");
+            grounded = self.probe_grounded(world, &body);
+        }
+
+        let airborne = !grounded || jump_pressed;
+        self.motion = if airborne {
+            PlayerMotion::Air
+        } else if self.crouched {
+            PlayerMotion::Crouch
+        } else if !moving {
+            PlayerMotion::Idle
+        } else if input.run {
+            PlayerMotion::Run
+        } else {
+            PlayerMotion::Walk
+        };
+
+        let speed_mm_s = match self.motion {
+            PlayerMotion::Run => self.run_speed_mm_s,
+            PlayerMotion::Crouch => self.crouch_speed_mm_s,
+            _ => self.speed_mm_s,
+        };
 
         let mut velocity = body.velocity_mm_s;
         if grounded && velocity[1] <= 0 {
@@ -241,8 +533,8 @@ impl PlayerController {
             velocity[1] = velocity[1].saturating_sub(drop);
         }
 
-        let mut x = axis_speed(input.move_x, self.speed_mm_s);
-        let mut z = axis_speed(input.move_z, self.speed_mm_s);
+        let mut x = axis_speed(input.move_x, speed_mm_s);
+        let mut z = axis_speed(input.move_z, speed_mm_s);
         if x != 0 && z != 0 {
             // Keep diagonal walking at the same top speed without floats.
             x = x * 707 / 1_000;
@@ -258,6 +550,94 @@ impl PlayerController {
     /// Whether the last [`PlayerController::step`] found ground.
     pub fn grounded(&self) -> bool {
         self.grounded
+    }
+
+    fn body(&self, world: &World) -> Option<Body> {
+        world
+            .zone(self.zone)
+            .and_then(|zone| zone.body(self.body))
+            .copied()
+    }
+
+    fn box_at(&self, x: i64, feet_y: i64, z: i64, half_mm: [i64; 3]) -> Aabb {
+        let center_y = feet_y + half_mm[1];
+        let center = [x, center_y, z];
+        Aabb::new(
+            [
+                center[0] - half_mm[0],
+                center[1] - half_mm[1],
+                center[2] - half_mm[2],
+            ],
+            [
+                center[0] + half_mm[0],
+                center[1] + half_mm[1],
+                center[2] + half_mm[2],
+            ],
+        )
+    }
+
+    fn try_step_up(&self, world: &mut World, body: &Body, input: &PlayerInput) -> bool {
+        let aabb = body.aabb();
+        // Only a lip that is actually against the body is a step. Extending the
+        // probe by a whole tick would lift the player off the floor a frame
+        // before it reaches the wall, then drop it, and repeat. Two millimetres
+        // matter because `Aabb::overlaps` is strict: a body resting flush at
+        // `face - 1` with a one-millimetre probe lands exactly on the face and
+        // sees nothing.
+        let dx = input.move_x.signum() as i64;
+        let dz = input.move_z.signum() as i64;
+        const REACH_MM: i64 = 2;
+
+        let mut probe = aabb;
+        // Start above the feet: the solver may rest a millimetre inside the
+        // floor, and that overlap is not a step to climb.
+        probe.min[1] = probe.min[1].saturating_add(1);
+        if dx > 0 {
+            probe.max[0] = probe.max[0].saturating_add(dx * REACH_MM);
+        } else if dx < 0 {
+            probe.min[0] = probe.min[0].saturating_add(dx * REACH_MM);
+        }
+        if dz > 0 {
+            probe.max[2] = probe.max[2].saturating_add(dz * REACH_MM);
+        } else if dz < 0 {
+            probe.min[2] = probe.min[2].saturating_add(dz * REACH_MM);
+        }
+        probe.max[1] = aabb.min[1].saturating_add(self.step_height_mm);
+        let hits = world.overlaps_filtered(self.zone, probe, PLAYER_LAYER, WORLD_LAYER);
+        if hits.is_empty() {
+            return false;
+        }
+
+        // The lowest clear lift is the step height. Searching in 10 mm units
+        // keeps a 150 mm stair from making the body hop 300 mm and fall back.
+        for lift in (STEP_PROBE_MM..=self.step_height_mm).step_by(STEP_PROBE_MM as usize) {
+            let mut raised = aabb.translated([0, lift, 0]);
+            // Look one millimetre *into* the lip at the raised height. Checking
+            // only the current box would accept a 900 mm wall whose face merely
+            // touches the raised box, then drop the player back down.
+            if dx > 0 {
+                raised.max[0] = raised.max[0].saturating_add(dx * REACH_MM);
+            } else if dx < 0 {
+                raised.min[0] = raised.min[0].saturating_add(dx * REACH_MM);
+            }
+            if dz > 0 {
+                raised.max[2] = raised.max[2].saturating_add(dz * REACH_MM);
+            } else if dz < 0 {
+                raised.min[2] = raised.min[2].saturating_add(dz * REACH_MM);
+            }
+            if world
+                .overlaps_filtered(self.zone, raised, PLAYER_LAYER, WORLD_LAYER)
+                .is_empty()
+            {
+                let center = [
+                    body.center_mm[0].saturating_add(dx * REACH_MM),
+                    body.center_mm[1].saturating_add(lift).saturating_add(1),
+                    body.center_mm[2].saturating_add(dz * REACH_MM),
+                ];
+                return world.teleport_body(self.zone, self.body, center);
+            }
+        }
+        false
     }
 
     fn probe_grounded(&self, world: &World, body: &Body) -> bool {

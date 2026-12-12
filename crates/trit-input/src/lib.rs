@@ -25,7 +25,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 pub use lssmj_view::{InputEvent, InputKind, PointerSample};
 
@@ -43,11 +43,18 @@ pub struct InputFrame {
     pub events: Vec<InputEvent>,
     /// Folded pointer delta for this frame, if the device reported anything.
     pub pointer: Option<PointerSample>,
-    /// Device reports the source had to drop because its queue was full.
+    /// Report sources the source had to drop because its queue was full.
     ///
     /// Non-zero means the app is not polling often enough; the loop records it
     /// instead of pretending the motion existed.
     pub dropped: u64,
+    /// Keys held after this frame, sorted and unique.
+    ///
+    /// `events` says what happened; this says what is still down. A game that
+    /// wants "walk while W is held" must not reconstruct that from a stream of
+    /// key events, because a frame can miss the press or fold several repeats.
+    /// This is the state the loop actually sampled.
+    pub held: Vec<u32>,
 }
 
 impl InputFrame {
@@ -72,9 +79,20 @@ impl InputFrame {
         }
     }
 
+    /// A frame whose only state is the set of keys held.
+    pub fn held(keys: impl IntoIterator<Item = u32>) -> Self {
+        let mut held: Vec<u32> = keys.into_iter().collect();
+        held.sort_unstable();
+        held.dedup();
+        Self {
+            held,
+            ..Self::default()
+        }
+    }
+
     /// Whether this frame carries nothing at all.
     pub fn is_empty(&self) -> bool {
-        self.events.is_empty() && self.pointer.is_none()
+        self.events.is_empty() && self.pointer.is_none() && self.held.is_empty()
     }
 }
 
@@ -110,6 +128,8 @@ impl InputSource for NullInput {
 pub struct QueueInput {
     events: VecDeque<(u64, InputEvent)>,
     pointers: VecDeque<(u64, PointerSample)>,
+    key_changes: VecDeque<(u64, u32, bool)>,
+    keys: BTreeSet<u32>,
     capacity: usize,
     dropped: u64,
     /// Pointer samples folded into frames so far (one dropped-by-folding is not
@@ -134,6 +154,8 @@ impl QueueInput {
         Self {
             events: VecDeque::new(),
             pointers: VecDeque::new(),
+            key_changes: VecDeque::new(),
+            keys: BTreeSet::new(),
             capacity: capacity.max(1),
             dropped: 0,
             folded: 0,
@@ -149,6 +171,18 @@ impl QueueInput {
         self.events.push_back((at_ns, event));
     }
 
+    /// Queue a key going down or up at `at_ns`.
+    ///
+    /// The state is applied in time order at the next poll; the frame then
+    /// carries the complete set of keys held, not just the change.
+    pub fn push_key(&mut self, at_ns: u64, key: u32, down: bool) {
+        if self.key_changes.len() >= self.capacity {
+            self.key_changes.pop_front();
+            self.dropped += 1;
+        }
+        self.key_changes.push_back((at_ns, key, down));
+    }
+
     /// Queue one pointer delta at `at_ns` (a 1 kHz device pushes ~8 per frame).
     pub fn push_pointer(&mut self, at_ns: u64, dx_px: f32, dy_px: f32) {
         if self.pointers.len() >= self.capacity {
@@ -161,7 +195,7 @@ impl QueueInput {
 
     /// Reports still waiting for a poll.
     pub fn len(&self) -> usize {
-        self.events.len() + self.pointers.len()
+        self.events.len() + self.pointers.len() + self.key_changes.len()
     }
 
     /// Whether nothing is queued.
@@ -210,10 +244,23 @@ impl InputSource for QueueInput {
             });
         }
 
+        while let Some((at, _, _)) = self.key_changes.front() {
+            if *at > now_ns {
+                break;
+            }
+            let (_, key, down) = self.key_changes.pop_front().expect("front");
+            if down {
+                self.keys.insert(key);
+            } else {
+                self.keys.remove(&key);
+            }
+        }
+
         InputFrame {
             events,
             pointer,
             dropped: self.dropped,
+            held: self.keys.iter().copied().collect(),
         }
     }
 }
@@ -295,5 +342,22 @@ mod tests {
         assert!(NullInput.poll(10).is_empty());
         assert!(InputFrame::none().is_empty());
         assert_eq!(InputFrame::default(), InputFrame::none());
+    }
+
+    #[test]
+    fn a_held_key_lasts_until_a_release_and_normalises_order() {
+        let mut q = QueueInput::new();
+        q.push_key(0, 87, true);
+        q.push_key(0, 65, true);
+        q.push_key(0, 87, true);
+        let frame = q.poll(0);
+        assert_eq!(frame.held, vec![65, 87], "sorted and unique");
+
+        let still = q.poll(10);
+        assert_eq!(still.held, vec![65, 87], "state survives a quiet poll");
+
+        q.push_key(20, 87, false);
+        let released = q.poll(20);
+        assert_eq!(released.held, vec![65]);
     }
 }

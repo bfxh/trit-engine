@@ -3543,7 +3543,47 @@ runtime: 511 ticks, 391 rendered frames, 120 skipped frames
 
 **测试账**：+5 `trit-game`（落地、撞墙不穿且不爬、跳跃单边沿并落回、`Runtime` 钩子先于 tick 且相机后于 tick、两场景同帧各驱动一个玩家），默认 **481 → 486**、sqlite **486 → 491**。
 
-**缺口**：只有 AABB，没有胶囊/台阶自动上台/斜坡；输入映射（按键→`PlayerInput`）仍在调用方，`InputFrame` 没有"按住"语义；相机跟随是 demo 的 `after_tick` 接线，不是运行时的内建策略；没有动画、没有角色状态机（走/跑/蹲），也没有网络预测。
+**缺口**：只有 AABB，没有胶囊/台阶自动上台/斜坡；输入映射（按键→`PlayerInput`）仍在调用方，`InputFrame` 没有"按住"语义；相机跟随是 demo 的 `after_tick` 接线，不是运行时的内建策略；没有动画、没有角色状态机（走/跑/蹲），也没有网络预测。（台阶、坡道、走/跑/蹲、持键与内建相机已在 §5.69–§5.70 补上；胶囊与动画仍缺。）
+
+#### 5.69 M1.91：玩家先有状态，才谈得上动画
+
+上一节的玩家只有"走"和"跳"，落地就写速度。这一节把**意图**和**姿态**分开：`PlayerMotion` 是规则层算出来的状态，不是渲染层猜出来的。
+
+- **状态不是输入**：`PlayerMotion { Idle, Walk, Run, Crouch, Air }` 每个 step 从 `grounded / moving / input.run / input.crouch` 重新推导。`Air` 优先；落地后蹲优先于走跑；没有位移是 `Idle`；按住 run 且移动是 `Run`，否则 `Walk`。输入只描述"想干什么"，状态描述"现在是什么"，动画图以后只读状态。
+- **蹲是换盒子，不是换速度**：站立半长 `[150,450,150]`、蹲伏 `[150,250,150]`（300×500×300 mm）。`World::set_body_half_keep_feet` 保持脚底 y 不变，改半长、中心与 `prev`；站起来前先用 `overlaps_filtered(PLAYER_LAYER, WORLD_LAYER)` 查头顶，650 mm 净空下站不起来就继续蹲，不会把头顶进墙里。
+- **跑和蹲各有速度**：walk 2 400、run 3 600、crouch 1 200 mm/s；`PlayerController::with_run_speed / with_crouch_speed / with_step_height` 可改，状态和速度同一条路径。
+- **自动上台是几何查询**：只在"在地面、没跳、有水平意图"时，把当前盒朝移动方向探 2 mm 进唇口、向上抬 `step_height`（默认 300 mm），命中后按 10 mm 步进找最低净空，`World::teleport_body` 把 body 与 `prev` 一起搬过去。2 mm 不是随手写的：`Aabb::overlaps` 是严格小于，body 停在 `face - 1` 时 1 mm 探针正好落在面上、什么也看不到；贴脸 900 mm 高墙仍会被"抬高后仍重叠"拒绝。
+- **斜坡是台阶，不是假斜面**：`add_stair_ramp(world, zone, from, to, width, rise_mm)` 把轴对齐的一段坡拆成不超过 `rise_mm` 的静态盒（1.2 m 高、300 mm 一级就是 4 级），玩家用同一套 step-up 走上去。AABB 求解器没有斜面形状；把斜面表达成它有的形状，比在窄相位里塞一个假法线诚实。
+- **实测**（`cargo run --release -p trit-game --example player_demo`，120 Hz）：
+
+```text
+step: centre y 751, feet y 301, motion Walk, x 2552
+ramp: 4 steps, centre x 4421, feet y 1201, grounded true
+crouch: half y 250, motion Crouch, x 1050
+crouch release under ceiling: half y 250 (still crouched: true)
+```
+
+**测试账**：玩家 5 → 13 条（新增 300 mm 台阶、650 mm 净空蹲/站、跑比走快、持键连走、内建相机、纯逻辑相机、坡道、owned 持键循环），world 新增 3 条 `teleport_body` / 保脚底换高。全量默认 **486 → 505**、SQLite **491 → 510**（M1.91–M1.93 合计）。
+
+**缺口**：玩家仍是 AABB，不是胶囊；真胶囊/真斜面需要求解器新增形状，不能用盒子冒充。动画不在引擎里——引擎只给 `PlayerMotion`，clip、骨骼、混合属于视图层。
+
+#### 5.70 M1.92：按住是一个值，相机跟随是一条运行时策略
+
+- **held 是状态，不是事件**：`InputFrame.held: Vec<u32>` 排序去重，`InputFrame::held(iter)` 构造；`QueueInput::push_key(at_ns, key, down)` 记的是绝对按下集合，poll 时按时间应用变化并返回当前全量。`is_empty` 把 held 算进去，只有 held 的帧不会被当成空帧丢掉。
+- **每个固定步都拿到同一份 held**：`Step` 新增 `held: &'a [u32]`，`events` 仍只给当帧第一步——边沿只发生一次，状态每个 step 都在。60 Hz 两步帧里按住 W 不会第二步就"松手"。
+- **录制格式向后兼容**：文本仍是 `trit-input 1`，`frame` 行多一个可选 `held=65,87`；旧记录没有 held 解析为空；`Replay` 折叠多帧时 held 取最后一帧，释放后为空。
+- **相机跟随进 Runtime**：`CameraFollow { scene, zone, body, eye_mm }`，`with_camera_follow / set_camera_follow`。`frame_owned_dt_with` 在 `scenes.tick` 之后、`after_tick` 之前把 camera 设到 `body.center + eye_mm - half_y`；`frame_owned_with_input_dt` 先把输入交给 `supply` 再走同一条路；纯逻辑的 `advance_owned_dt` 也走同一个 `apply_camera_follow`，关渲染时相机不会掉队。scene/body 消失就不动，不制造瞬移。
+- **实测**：`held W: z 150 -> 1350 (1200 mm), held keys [87]`；`render off` 段相机 x 跟到 450，submits 391 → 391。
+- **缺口**：按键到 `PlayerInput` 的映射仍是 `PlayerKeyMap::wasd` 这一张固定表，没有重映射 UI；没有网络预测/回滚。
+
+#### 5.71 M1.93：资源引用下放到实体，保存要有事务边界
+
+- **实体有 asset id**：`Body.asset` 为 0 表示"用帧默认"，非 0 时渲染用这个 id。`spawn_filtered_asset(..., asset)` 与 `set_body_asset` 是入口；世界只存 id，不存路径——路径表归 `LevelPack`。
+- **场景 v3**：`SCENE_VERSION = 3`，头 `trit-world 3`，body 行 20 字段，末尾多 asset；v1/v2 的 19 字段照样读，asset 补 0，下次保存写 v3。`WorldSet` 的 `trit-scenes 1` 头不变，body 行按 19/20 字段兼容。
+- **manifest v2**：`trit-pack 2` + `asset <id> <name> <path>`；`add_asset` 返回 id，`asset_path_by_id` 查路径，`unknown_asset_refs` 找出场景里引用了但 manifest 没有的 id，`load` / `save` 都拒绝悬空引用并返回 `PackError::UnknownAsset`。`trit-pack 1` 仍可读，按出现顺序补 id 1..。
+- **保存是临时的，不是半成品**：`LevelPack::save` 先写同级 `.<leaf>.tmp-<pid>-<nanos>`，场景与 manifest 全写完后，目标不存在或为空才 `rename(temp, root)`；任何失败清理 temp，目标保持原样。仍拒绝覆盖非空目录——那是"合并旧包"的产品决定，不是事务能解决的。
+- **实测**：三场景 12 body 的包 manifest **178 字节**，资产 id `crate=1` / `lamp=2`，缺资源 2 → 0，10 tick 后逐 body 相同；八场景 48 body 的场景文件 **4 287 字节**（v2 是 4 191，v3 每个 body 多一个 asset 字段）。
+- **缺口**：资源只到引用，包不复制字节、不做流式加载；manifest 还没有 v3；静态体还没有逐实体 asset；`rename` 不是 fsync 级持久性。
 
 ## 6. 依据
 

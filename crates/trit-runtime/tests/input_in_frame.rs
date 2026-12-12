@@ -107,6 +107,42 @@ fn events_land_on_the_first_step_only() {
 }
 
 #[test]
+fn held_keys_reach_every_step_and_clear_on_release() {
+    let mut rt = runtime(120.0);
+    let mut backend = HashBackend::default();
+    let none: &[InstanceSpec] = &[];
+    let frame_ns = 2 * (1_000_000_000 / 120);
+
+    let mut queue = QueueInput::new();
+    queue.push_key(0, 87, true);
+    let input = queue.poll(0);
+    assert_eq!(input.held, vec![87]);
+
+    let mut per_step = Vec::new();
+    let outcome = rt
+        .frame_with_input_dt(&mut backend, input, none, CLEAR, frame_ns, |_, step| {
+            per_step.push(step.held.to_vec());
+        })
+        .expect("frame")
+        .expect("drawn");
+    assert_eq!(outcome.steps, 2, "a 16.6 ms frame over a 120 Hz step");
+    assert_eq!(per_step, vec![vec![87], vec![87]], "state, not an event");
+
+    let t = rt.host_ns_now();
+    queue.push_key(t, 87, false);
+    let release = queue.poll(t);
+    assert!(release.held.is_empty());
+    let mut seen = Vec::new();
+    rt.frame_with_input_dt(&mut backend, release, none, CLEAR, FRAME_NS, |_, step| {
+        seen.push(step.held.to_vec());
+    })
+    .expect("frame")
+    .expect("drawn");
+    assert_eq!(seen, vec![Vec::<u32>::new()]);
+    assert!(rt.held_keys().is_empty());
+}
+
+#[test]
 fn a_frame_that_does_not_tick_drops_its_input() {
     let mut rt = runtime(120.0);
     let mut backend = HashBackend::default();

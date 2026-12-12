@@ -16,12 +16,15 @@ fn cube(center: [i64; 3], half: i64) -> Aabb {
 
 fn main() {
     let mut pack = LevelPack::new("demo");
-    pack.add_asset("crate", "assets/crate.glb").expect("asset");
+    let crate_id = pack.add_asset("crate", "assets/crate.glb").expect("asset");
+    let lamp_id = pack.add_asset("lamp", "assets/lamp.glb").expect("asset");
     for scene in 0..3 {
         let mut world = World::new(2_000);
         world.add_static(1, cube([2_000, 100, 0], 100));
         for body in 0..4 {
-            world.spawn(1, cube([body * 300, 100, scene * 50], 100), [100, 0, 0], 1);
+            let id = world.spawn(1, cube([body * 300, 100, scene * 50], 100), [100, 0, 0], 1);
+            let asset = if body % 2 == 0 { crate_id } else { lamp_id };
+            assert!(world.set_body_asset(1, id, asset));
         }
         pack.add_world(world).expect("scene");
     }
@@ -32,20 +35,26 @@ fn main() {
     pack.save(&dir).expect("save");
     let missing = pack.missing_assets(&dir).len();
     std::fs::create_dir_all(dir.join("assets")).expect("assets dir");
-    std::fs::write(dir.join("assets/crate.glb"), b"glb").expect("asset");
-    assert_eq!(missing, 1);
+    std::fs::write(dir.join("assets/crate.glb"), b"glb").expect("crate");
+    std::fs::write(dir.join("assets/lamp.glb"), b"glb").expect("lamp");
+    assert_eq!(missing, 2);
     assert!(pack.missing_assets(&dir).is_empty());
 
     let mut loaded = LevelPack::load(&dir).expect("load");
     let manifest = loaded.manifest_text().expect("manifest");
     println!(
-        "{} scenes, {} bodies, {} scene files, {} bytes of manifest",
+        "{} scenes, {} bodies, {} scene files, {} asset ids, {} bytes of manifest",
         loaded.worlds().len(),
         loaded.worlds().body_count(),
         loaded.scene_files().len(),
+        loaded.assets().len(),
         manifest.len()
     );
-    println!("missing asset before writing it: {missing}; after: 0");
+    println!(
+        "asset ids: crate {crate_id} -> {}, lamp {lamp_id} -> {}; missing before writing: {missing}; after: 0",
+        loaded.asset_path_by_id(&dir, crate_id).expect("crate path").display(),
+        loaded.asset_path_by_id(&dir, lamp_id).expect("lamp path").display()
+    );
     assert_eq!(loaded.name(), "demo");
     assert_eq!(loaded.worlds().ticks(), 1);
     assert_eq!(loaded.scene_files().len(), 3);

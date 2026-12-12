@@ -22,6 +22,7 @@ fn a_world_round_trips_with_ids_history_and_trigger_state() {
     let trigger = world.add_trigger(1, cube([0, 100, 0], 300));
     let second = world.spawn(2, cube([0, 100, 0], 50), [0, 0, 0], 1);
     assert_ne!(body, second);
+    assert!(world.set_body_asset(1, body, 7));
     world.tick(DT);
 
     let text = world.to_scene_text();
@@ -30,6 +31,11 @@ fn a_world_round_trips_with_ids_history_and_trigger_state() {
     assert_eq!(loaded.to_scene_text(), text, "the format is stable");
     assert_eq!(loaded.ticks(), 1);
     assert_eq!(loaded.body_count(), 2);
+    assert_eq!(
+        loaded.zone(1).expect("zone 1").bodies()[0].asset,
+        7,
+        "the per-body asset id survives v3"
+    );
     assert_eq!(loaded.zone(1).expect("zone 1").bodies().len(), 1);
     assert_eq!(loaded.zone(1).expect("zone 1").statics().len(), 2);
     assert_eq!(
@@ -151,7 +157,7 @@ body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0\nend\n";
 }
 
 #[test]
-fn version_one_migrates_to_version_two_and_keeps_empty_zones() {
+fn version_one_migrates_to_version_three_and_keeps_empty_zones() {
     let v1 = "trit-world 1\ncell_mm 2000\nticks 3\nnext 2 1 1\n\
 body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0\nend\n";
     let mut world = World::from_scene_text(v1).expect("v1 loads");
@@ -159,19 +165,19 @@ body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0\nend\n";
     assert_eq!(world.body_count(), 1);
 
     let upgraded = world.to_scene_text();
-    assert!(upgraded.starts_with("trit-world 2\n"), "{upgraded}");
+    assert!(upgraded.starts_with("trit-world 3\n"), "{upgraded}");
     assert!(upgraded.contains("zone 1\n"), "{upgraded}");
     assert_eq!(
         World::from_scene_text(&upgraded)
-            .expect("v2 loads")
+            .expect("v3 loads")
             .to_scene_text(),
         upgraded
     );
 
-    // An empty zone has no body to imply it; version 2 writes it explicitly.
+    // An empty zone has no body to imply it; version 3 keeps writing it explicitly.
     world.zone_mut(9);
     let with_empty = world.to_scene_text();
-    let loaded = World::from_scene_text(&with_empty).expect("v2 loads");
+    let loaded = World::from_scene_text(&with_empty).expect("v3 loads");
     assert!(loaded.zone(9).is_some(), "empty zone survived the save");
     assert_eq!(loaded.zone(9).expect("zone 9").bodies().len(), 0);
 }

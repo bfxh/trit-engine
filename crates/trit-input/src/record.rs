@@ -10,14 +10,15 @@
 //!
 //! ```text
 //! trit-input 1
-//! frame 0 dropped=0 pointer=1200000,0.5,-0.25
+//! frame 0 dropped=0 pointer=1200000,0.5,-0.25 held=87,65
 //! event key 7 - -
 //! event text 7 - hello world
-//! frame 8333333
+//! frame 8333333 held=
 //! ```
 //!
-//! - `frame <at_ns>` starts one recorded frame; `dropped=` and `pointer=` are
-//!   optional and order-free.
+//! - `frame <at_ns>` starts one recorded frame; `dropped=`, `pointer=` and
+//!   `held=` are optional and order-free. `held=` is a comma-separated set of
+//!   key codes; an empty value means no keys are down.
 //! - `event <kind> <frame_id> <hit|-> <text|->` adds an event to the frame above
 //!   it. `text` runs to the end of the line, so spaces need no quoting; `\\`,
 //!   `\n` and `\t` are the only escapes.
@@ -130,6 +131,15 @@ impl Record {
                 out.push(',');
                 out.push_str(&pointer.dy_px.to_string());
             }
+            if !recorded.frame.held.is_empty() {
+                out.push_str(" held=");
+                for (index, key) in recorded.frame.held.iter().enumerate() {
+                    if index != 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&key.to_string());
+                }
+            }
             out.push('\n');
             for event in &recorded.frame.events {
                 out.push_str("event ");
@@ -195,6 +205,7 @@ impl Record {
             frames: self.frames,
             next: 0,
             rebase: None,
+            held: Vec::new(),
         }
     }
 }
@@ -220,6 +231,8 @@ pub struct Replay {
     frames: Vec<RecordedFrame>,
     next: usize,
     rebase: Option<(u64, u64)>,
+    /// Keys still held after the most recent frame handed out.
+    held: Vec<u32>,
 }
 
 impl Replay {
@@ -273,6 +286,7 @@ impl Replay {
         let mut events = Vec::new();
         let mut pointer: Option<PointerSample> = None;
         let mut dropped = 0u64;
+        let mut held = self.held.clone();
         let mut taken = 0usize;
         while let Some(recorded) = self.frames.get(self.next) {
             if one && taken == 1 {
@@ -304,13 +318,18 @@ impl Replay {
                     None => sample,
                 });
             }
+            // Held is an absolute state, not a delta: the last frame folded into
+            // this poll is the current keyboard.
+            held.clone_from(&recorded.frame.held);
             self.next += 1;
             taken += 1;
         }
+        self.held.clone_from(&held);
         InputFrame {
             events,
             pointer,
             dropped,
+            held,
         }
     }
 
@@ -433,6 +452,19 @@ fn parse_frame(rest: &str, line: usize) -> Result<RecordedFrame, RecordError> {
                 });
             }
             frame.pointer = Some(PointerSample::new(sample_ns, dx, dy));
+        } else if let Some(value) = token.strip_prefix("held=") {
+            let mut held = Vec::new();
+            if !value.is_empty() {
+                for key in value.split(',') {
+                    held.push(key.parse::<u32>().map_err(|_| RecordError {
+                        line,
+                        what: "held= keys must be numbers",
+                    })?);
+                }
+            }
+            held.sort_unstable();
+            held.dedup();
+            frame.held = held;
         } else if at_ns.is_none() {
             at_ns = Some(token.parse().map_err(|_| RecordError {
                 line,
@@ -528,6 +560,25 @@ mod tests {
         record.record(8_333_333, second);
         record.record(16_666_666, InputFrame::none());
         record
+    }
+
+    #[test]
+    fn held_keys_round_trip_and_replay_as_state() {
+        let mut record = Record::new();
+        let mut first = InputFrame::held([87, 65]);
+        first.pointer = Some(PointerSample::new(1_000, 1.0, 0.0));
+        record.record(0, first);
+        record.record(1_000, InputFrame::held([65]));
+        record.record(2_000, InputFrame::held([]));
+
+        let text = record.to_text();
+        assert!(text.contains("held=65,87"), "sorted keys in the file");
+        assert_eq!(Record::from_text(&text).unwrap(), record);
+
+        let mut replay = record.replay();
+        assert_eq!(replay.poll(0).held, vec![65, 87]);
+        assert_eq!(replay.poll(1_000).held, vec![65]);
+        assert!(replay.poll(2_000).held.is_empty());
     }
 
     #[test]

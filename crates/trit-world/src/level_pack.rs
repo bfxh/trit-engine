@@ -22,12 +22,15 @@ use std::path::{Component, Path};
 
 use crate::{SceneError, World, WorldSet};
 
-const PACK_HEADER: &str = "trit-pack 1";
+const PACK_HEADER_V1: &str = "trit-pack 1";
+const PACK_HEADER_V2: &str = "trit-pack 2";
 const MANIFEST: &str = "level.manifest";
 
 /// One external asset a package expects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Asset {
+    /// Numeric id written into a body's `asset` field.
+    pub id: u64,
     /// Stable name used by scenes / tools.
     pub name: String,
     /// Path relative to the package root, using `/` separators.
@@ -50,6 +53,8 @@ pub enum PackError {
     Scene(SceneError),
     /// `save` refuses to mix a new package into an existing directory.
     NotEmpty(String),
+    /// A body points at an asset id the manifest does not define.
+    UnknownAsset(u64),
 }
 
 impl std::fmt::Display for PackError {
@@ -59,6 +64,7 @@ impl std::fmt::Display for PackError {
             Self::Io(message) => write!(f, "pack io: {message}"),
             Self::Scene(error) => write!(f, "pack scene: {error}"),
             Self::NotEmpty(path) => write!(f, "pack directory is not empty: {path}"),
+            Self::UnknownAsset(id) => write!(f, "body references unknown asset {id}"),
         }
     }
 }
@@ -91,6 +97,7 @@ pub struct LevelPack {
     assets: Vec<Asset>,
     scene_files: Vec<String>,
     worlds: WorldSet,
+    next_asset: u64,
 }
 
 impl LevelPack {
@@ -98,6 +105,7 @@ impl LevelPack {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
+            next_asset: 1,
             ..Self::default()
         }
     }
@@ -140,7 +148,7 @@ impl LevelPack {
         &mut self,
         name: impl Into<String>,
         path: impl Into<String>,
-    ) -> Result<(), PackError> {
+    ) -> Result<u64, PackError> {
         let name = name.into();
         let path = path.into();
         validate_token(&name, "asset name", 0)?;
@@ -148,8 +156,10 @@ impl LevelPack {
         if self.assets.iter().any(|asset| asset.name == name) {
             return Err(parse_error(0, format!("duplicate asset name `{name}`")));
         }
-        self.assets.push(Asset { name, path });
-        Ok(())
+        let id = self.next_asset;
+        self.next_asset = self.next_asset.saturating_add(1);
+        self.assets.push(Asset { id, name, path });
+        Ok(id)
     }
 
     /// Add a scene under the default path `scenes/scene-NNN.trit`.
@@ -190,17 +200,25 @@ impl LevelPack {
             .map(|asset| dir.as_ref().join(&asset.path))
     }
 
+    /// Absolute path of an asset by numeric id.
+    pub fn asset_path_by_id(&self, dir: impl AsRef<Path>, id: u64) -> Option<std::path::PathBuf> {
+        self.assets
+            .iter()
+            .find(|asset| asset.id == id)
+            .map(|asset| dir.as_ref().join(&asset.path))
+    }
+
     /// The manifest text this package would write.
     pub fn manifest_text(&self) -> Result<String, PackError> {
         validate_token(&self.name, "package name", 0)?;
         let mut out = String::new();
-        let _ = writeln!(out, "{PACK_HEADER}");
+        let _ = writeln!(out, "{PACK_HEADER_V2}");
         let _ = writeln!(out, "name {}", self.name);
         let _ = writeln!(out, "ticks {}", self.worlds.ticks());
         for asset in &self.assets {
             validate_token(&asset.name, "asset name", 0)?;
             validate_relative(&asset.path, 0)?;
-            let _ = writeln!(out, "asset {} {}", asset.name, asset.path);
+            let _ = writeln!(out, "asset {} {} {}", asset.id, asset.name, asset.path);
         }
         for path in &self.scene_files {
             validate_relative(path, 0)?;
@@ -210,36 +228,100 @@ impl LevelPack {
         Ok(out)
     }
 
+    /// Asset ids referenced by bodies but not defined by this package.
+    ///
+    /// Returned sorted and unique. A standalone scene may carry any id; only a
+    /// package promises that an id resolves to a path.
+    pub fn unknown_asset_refs(&self) -> Vec<u64> {
+        let mut unknown: Vec<u64> = Vec::new();
+        for world in self.worlds.worlds() {
+            for zone in world.zones() {
+                for body in zone.bodies() {
+                    if body.asset != 0
+                        && !self.assets.iter().any(|asset| asset.id == body.asset)
+                        && !unknown.contains(&body.asset)
+                    {
+                        unknown.push(body.asset);
+                    }
+                }
+            }
+        }
+        unknown.sort_unstable();
+        unknown
+    }
+
     /// Write the package into `dir`.
     ///
     /// The directory must be absent or empty: writing over a non-empty package
     /// could leave scene files from the previous version behind, and a manifest
     /// that no longer mentions them is worse than a failed save.
+    ///
+    /// The write is staged in a sibling temporary directory and renamed into
+    /// place only after every scene and the manifest are complete. A failure
+    /// therefore leaves the target untouched instead of a half-written package.
     pub fn save(&self, dir: impl AsRef<Path>) -> Result<(), PackError> {
         let root = dir.as_ref();
-        if root.exists() {
-            let mut entries = std::fs::read_dir(root)?;
-            if entries.next().is_some() {
-                return Err(PackError::NotEmpty(root.display().to_string()));
-            }
-        } else {
-            std::fs::create_dir_all(root)?;
+        if let Some(id) = self.unknown_asset_refs().first() {
+            return Err(PackError::UnknownAsset(*id));
         }
-
         let manifest = self.manifest_text()?;
         if self.scene_files.len() != self.worlds.len() {
             return Err(PackError::Io(
                 "scene file list and world count disagree".to_string(),
             ));
         }
-        for (path, world) in self.scene_files.iter().zip(self.worlds.worlds()) {
-            let target = root.join(path);
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
+        if root.exists() {
+            if !root.is_dir() {
+                return Err(PackError::NotEmpty(root.display().to_string()));
             }
-            std::fs::write(target, world.to_scene_text())?;
+            let mut entries = std::fs::read_dir(root)?;
+            if entries.next().is_some() {
+                return Err(PackError::NotEmpty(root.display().to_string()));
+            }
         }
-        std::fs::write(root.join(MANIFEST), manifest)?;
+
+        let parent = root
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let leaf = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("package");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp = parent.join(format!(".{leaf}.tmp-{}-{nanos}", std::process::id()));
+        if temp.exists() {
+            std::fs::remove_dir_all(&temp)?;
+        }
+        std::fs::create_dir_all(&temp)?;
+
+        let staged = (|| -> Result<(), PackError> {
+            for (path, world) in self.scene_files.iter().zip(self.worlds.worlds()) {
+                let target = temp.join(path);
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(target, world.to_scene_text())?;
+            }
+            std::fs::write(temp.join(MANIFEST), &manifest)?;
+            Ok(())
+        })();
+        if let Err(error) = staged {
+            let _ = std::fs::remove_dir_all(&temp);
+            return Err(error);
+        }
+
+        if root.exists() {
+            std::fs::remove_dir(root)?;
+        }
+        if let Err(error) = std::fs::rename(&temp, root) {
+            let _ = std::fs::remove_dir_all(&temp);
+            return Err(error.into());
+        }
         Ok(())
     }
 
@@ -251,6 +333,9 @@ impl LevelPack {
         for path in &package.scene_files {
             let world = World::load_scene(root.join(path))?;
             package.worlds.add(world);
+        }
+        if let Some(id) = package.unknown_asset_refs().first() {
+            return Err(PackError::UnknownAsset(*id));
         }
         Ok(package)
     }
@@ -310,8 +395,12 @@ fn parse_manifest(text: &str) -> Result<LevelPack, PackError> {
     let (line, header) = lines
         .next()
         .ok_or_else(|| parse_error(1, "empty manifest"))?;
-    if header != PACK_HEADER {
-        return Err(parse_error(line, format!("expected `{PACK_HEADER}`")));
+    let v1 = header == PACK_HEADER_V1;
+    if !v1 && header != PACK_HEADER_V2 {
+        return Err(parse_error(
+            line,
+            format!("expected `{PACK_HEADER_V1}` or `{PACK_HEADER_V2}`"),
+        ));
     }
 
     let mut name = None;
@@ -319,6 +408,8 @@ fn parse_manifest(text: &str) -> Result<LevelPack, PackError> {
     let mut assets = Vec::new();
     let mut scene_files = Vec::new();
     let mut asset_names = HashSet::new();
+    let mut asset_ids = HashSet::new();
+    let mut next_asset = 1u64;
     let mut scene_paths = HashSet::new();
 
     loop {
@@ -349,20 +440,36 @@ fn parse_manifest(text: &str) -> Result<LevelPack, PackError> {
                 })?);
             }
             "asset" => {
-                if fields.len() != 3 {
-                    return Err(parse_error(line, "expected `asset <name> <path>`"));
+                let (id, name, path) = if v1 {
+                    if fields.len() != 3 {
+                        return Err(parse_error(line, "expected `asset <name> <path>`"));
+                    }
+                    (next_asset, fields[1], fields[2])
+                } else {
+                    if fields.len() != 4 {
+                        return Err(parse_error(line, "expected `asset <id> <name> <path>`"));
+                    }
+                    let id = fields[1].parse::<u64>().map_err(|_| {
+                        parse_error(line, format!("asset id `{}` is not a number", fields[1]))
+                    })?;
+                    if id == 0 {
+                        return Err(parse_error(line, "asset id starts at 1"));
+                    }
+                    (id, fields[2], fields[3])
+                };
+                validate_token(name, "asset name", line)?;
+                validate_relative(path, line)?;
+                if !asset_names.insert(name.to_string()) {
+                    return Err(parse_error(line, format!("duplicate asset name `{name}`")));
                 }
-                validate_token(fields[1], "asset name", line)?;
-                validate_relative(fields[2], line)?;
-                if !asset_names.insert(fields[1].to_string()) {
-                    return Err(parse_error(
-                        line,
-                        format!("duplicate asset name `{}`", fields[1]),
-                    ));
+                if !asset_ids.insert(id) {
+                    return Err(parse_error(line, format!("duplicate asset id `{id}`")));
                 }
+                next_asset = next_asset.max(id.saturating_add(1));
                 assets.push(Asset {
-                    name: fields[1].to_string(),
-                    path: fields[2].to_string(),
+                    id,
+                    name: name.to_string(),
+                    path: path.to_string(),
                 });
             }
             "scene" => {
@@ -405,5 +512,6 @@ fn parse_manifest(text: &str) -> Result<LevelPack, PackError> {
         assets,
         scene_files,
         worlds,
+        next_asset,
     })
 }

@@ -345,6 +345,30 @@ Boot ──► Running ──► Paused
 - **分层没破**：`trit-game` 只依赖 `spatial · world`；`Runtime` 不认识玩家，`World` 不认识输入，渲染器更不知道有玩家这回事。demo 里渲染关掉后玩家照走、相机照跟，submits 不变。
 - **代价**：玩家是普通 AABB，没有胶囊/台阶自动上台/斜坡；输入映射（按键→`PlayerInput`）仍在调用方，`InputFrame` 没有“按住”语义。
 
+## 7.27 M1.91 实际动了什么：状态在玩法层，几何在世界层
+
+- **`PlayerMotion` 属于 L3 玩法**：它由输入与落地查询推导，`Runtime` 不认识它，`trit-world` 也不存它。渲染若要用，只读这个值；状态机不反向依赖渲染。
+- **蹲伏是世界的矩形，不是玩法的标志**：`PlayerController` 通过 `World::set_body_half_keep_feet` 改的是 body 的半长与中心，脚底不动；能否站起由 `overlaps_filtered` 回答。玩法不复制一份碰撞盒，世界也不会替玩法决定"该不该蹲"。
+- **step-up 是玩法写位置，但写在世界 API 上**：`try_step_up` 先用 `overlaps_filtered` 找唇口，再 `teleport_body` 同时改 body 与 `prev`。这是玩法唯一直接改位置的地方，时机仍在 `World::tick` 之前；不能让求解器事后把玩家推上去，那会变成一帧迟的修正。
+- **斜坡是关卡几何**：`add_stair_ramp` 只加静态盒，不新增求解器形状。平台/Slope 的"斜"由关卡作者表达成台阶，碰撞层仍是纯 AABB；这条边让 `trit-sim` 不必为玩法长一个斜面。
+- **没动的层**：`trit-sim` 的扫掠、穿透、接触一行未改；`trit-check` 仍只认 AABB；`Runtime` 仍不依赖 `trit-game`。
+
+## 7.28 M1.92 实际动了什么：held 在 L1，跟随在 L3
+
+- **held 是输入层的值**：`InputFrame.held` 与 `events` 并列，`QueueInput` 只维护"当前按下的键集合"，不知道 W 是前进还是开火。键位映射在 `PlayerKeyMap`，再往上是玩法。
+- **`Step` 是边界，不是全局**：`Step::held` 每个固定步都给，`Step::events` 只给第一步。循环不需要知道按键语义，只需要把同一份状态交给每个 step。
+- **`CameraFollow` 是运行时的策略，不是渲染的**：它读 `trit-world::Body` 的 `center/half`，写 `WorldPos`，不碰 `SceneFrame`，也不依赖 `trit-view-adapter` 的具体后端。渲染只收到已经跟随好的相机。
+- **两条帧路共用一次跟随**：`frame_owned_dt_with` 与 `advance_owned_dt` 都调用 `apply_camera_follow`，所以"关渲染"不是另一套相机逻辑。跟随目标消失时保持原位，避免跨场景瞬移。
+- **没破的边**：`trit-input` 仍不依赖 `trit-world`；`trit-runtime` 仍不依赖 `trit-check`/`trit-game`；`trit-game` 仍只依赖 `spatial · world`。
+
+## 7.29 M1.93 实际动了什么：asset 是数据，包是目录，事务在包层
+
+- **世界存 id，不存路径**：`Body.asset: u64` 只是渲染身份；`LevelPack` 拥有 `id -> name/path` 表。这样世界文件可以独立加载，不需要知道包目录在哪。
+- **版本在解析器里**：`trit-world 1/2/3` 都由 `World::from_scene_text` 读，v1/v2 补 asset=0，保存统一写 v3；`trit-pack 1/2` 都由 `parse_manifest` 读，v1 按顺序补 id。上层 API 不需要版本分支。
+- **Runtime 只做一次替换**：`owned_instances` 在组 `InstanceSpec` 时把 `body.asset == 0` 换成帧默认，别处不知道 asset 表存在。渲染器拿到的仍是 `InstanceSpec`，不是 manifest。
+- **事务属于包层**：临时目录、`rename`、失败清理都在 `LevelPack::save`，`World` 不知道"包"这回事。非空目录拒绝是包的产品规则，不是文件系统事务的替代。
+- **没破的边**：`trit-world` 仍不依赖 `trit-runtime`；`LevelPack` 不解析场景内容之外的资源字节；`trit-check` 完全不知道 asset。
+
 ## 8. 新增一个 crate 的清单
 
 1. 在 `crates/trit-runtime/tests/layers.rs` 的 `ALLOWED` 里加一行（写清它允许依赖谁）。

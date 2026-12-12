@@ -20,13 +20,16 @@ use crate::{Body, Platform, StaticBox, Trigger, World, WorldSet};
 
 const WORLD_HEADER_V1: &str = "trit-world 1";
 const WORLD_HEADER_V2: &str = "trit-world 2";
+const WORLD_HEADER_V3: &str = "trit-world 3";
 
 /// Current world scene-text version written by [`World::to_scene_text`].
 ///
 /// Version 2 adds explicit `zone` records, so an empty zone (one with only a
-/// trigger or only a bounds rule) survives a save. Version 1 files still load;
-/// the next save writes version 2.
-pub const SCENE_VERSION: u32 = 2;
+/// trigger or only a bounds rule) survives a save. Version 3 adds a per-body
+/// `asset` id (the last body field), so a level package can point one body at
+/// one asset. Versions 1 and 2 still load; bodies from those files get asset 0,
+/// and the next save writes version 3.
+pub const SCENE_VERSION: u32 = 3;
 const SET_HEADER: &str = "trit-scenes 1";
 
 /// Why a scene file could not be read or written.
@@ -216,7 +219,7 @@ impl World {
     /// body after a load cannot reuse a live id.
     pub fn to_scene_text(&self) -> String {
         let mut out = String::new();
-        let _ = writeln!(out, "{WORLD_HEADER_V2}");
+        let _ = writeln!(out, "{WORLD_HEADER_V3}");
         write_world_lines(self, &mut out);
         out
     }
@@ -227,10 +230,10 @@ impl World {
         let (line, header) = reader
             .next()
             .ok_or_else(|| parse_error(1, "empty scene file"))?;
-        if header != WORLD_HEADER_V1 && header != WORLD_HEADER_V2 {
+        if header != WORLD_HEADER_V1 && header != WORLD_HEADER_V2 && header != WORLD_HEADER_V3 {
             return Err(parse_error(
                 line,
-                format!("expected `{WORLD_HEADER_V1}` or `{WORLD_HEADER_V2}`"),
+                format!("expected `{WORLD_HEADER_V1}`, `{WORLD_HEADER_V2}` or `{WORLD_HEADER_V3}`"),
             ));
         }
         let world = parse_world(&mut reader, line)?;
@@ -354,7 +357,7 @@ fn write_world_lines(world: &World, out: &mut String) {
     for (zone, body) in bodies {
         let _ = writeln!(
             out,
-            "body {zone} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+            "body {zone} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
             body.id,
             body.half_mm[0],
             body.half_mm[1],
@@ -371,7 +374,8 @@ fn write_world_lines(world: &World, out: &mut String) {
             body.mass,
             body.layer,
             body.mask,
-            body.stuck_ticks
+            body.stuck_ticks,
+            body.asset
         );
     }
 
@@ -504,7 +508,12 @@ fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World, SceneErro
                 world.zone_mut(id);
             }
             "body" => {
-                expect(&fields, 19, line)?;
+                if fields.len() != 19 && fields.len() != 20 {
+                    return Err(parse_error(
+                        line,
+                        format!("expected 19 or 20 fields on `body`, found {}", fields.len()),
+                    ));
+                }
                 let zone = u64_at(&fields, 1, line, "zone")?;
                 let id = u64_at(&fields, 2, line, "body id")?;
                 if zone == 0 || id == 0 {
@@ -543,6 +552,11 @@ fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World, SceneErro
                     layer: u16_at(&fields, 16, line, "layer")?,
                     mask: u16_at(&fields, 17, line, "mask")?,
                     stuck_ticks: u32_at(&fields, 18, line, "stuck ticks")?,
+                    asset: if fields.len() == 20 {
+                        u64_at(&fields, 19, line, "asset")?
+                    } else {
+                        0
+                    },
                 };
                 // Validate the box before mutating the world.
                 box_from_center(center, half, line)?;

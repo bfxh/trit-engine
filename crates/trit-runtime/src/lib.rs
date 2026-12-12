@@ -96,6 +96,12 @@ pub struct Step<'a> {
     /// not once per step. Pointer deltas are not here — they are late-latched
     /// through [`ViewBackend::latest_pointer`] after the tick.
     pub events: &'a [InputEvent],
+    /// Keys held when this frame's input was polled, sorted.
+    ///
+    /// Unlike `events`, this is state and is handed to **every** step of the
+    /// frame: a player walking while W is down must keep walking on the second
+    /// fixed step, not just the step that happened to receive a key event.
+    pub held: &'a [u32],
 }
 
 /// What one [`Runtime::run_frame`] produced.
@@ -217,6 +223,24 @@ impl SceneId {
     }
 }
 
+/// A camera position that follows one body after every tick.
+///
+/// This is deliberately generic: the loop knows a scene, a body and an eye
+/// height, not "the player". A game builds it from its own controller; a
+/// cutscene can drive the same body with a different eye height, and a death
+/// camera can clear it with [`Runtime::set_camera_follow`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CameraFollow {
+    /// Scene the body lives in.
+    pub scene: SceneId,
+    /// Zone inside that scene.
+    pub zone: u64,
+    /// World-wide body id.
+    pub body: u64,
+    /// Eye height above the body's feet, millimetres.
+    pub eye_mm: i64,
+}
+
 /// What the render path remembers per scene: where its camera was.
 ///
 /// Orientation is input state (one player, one look direction); position is
@@ -277,6 +301,10 @@ pub struct Runtime {
     supplied: Option<InputFrame>,
     /// Pointer sample of that frame, held until the late latch after the tick.
     supplied_pointer: Option<PointerSample>,
+    /// Keys held by the most recent supplied frame, handed to every step.
+    held: Vec<u32>,
+    /// Optional built-in camera follow, applied after the tick.
+    camera_follow: Option<CameraFollow>,
 }
 
 impl Runtime {
@@ -323,6 +351,8 @@ impl Runtime {
             active_scene: 0,
             supplied: None,
             supplied_pointer: None,
+            held: Vec::new(),
+            camera_follow: None,
         }
     }
 
@@ -696,6 +726,27 @@ impl Runtime {
         self.with_scenes(scenes)
     }
 
+    /// Follow a body with the camera after every owned-world tick.
+    ///
+    /// The loop looks the body up in the scene, keeps the frame of the current
+    /// camera, and puts the eye at `body.center + eye_mm - body.half_y`. If the
+    /// scene or body disappears the camera simply stays where it was; the next
+    /// `after_tick` callback can still override it.
+    pub fn with_camera_follow(mut self, follow: CameraFollow) -> Self {
+        self.camera_follow = Some(follow);
+        self
+    }
+
+    /// Replace or clear the built-in camera follow.
+    pub fn set_camera_follow(&mut self, follow: Option<CameraFollow>) {
+        self.camera_follow = follow;
+    }
+
+    /// The built-in follow, if one is set.
+    pub fn camera_follow(&self) -> Option<CameraFollow> {
+        self.camera_follow
+    }
+
     /// Give the loop several scenes, ticked together.
     ///
     /// Every scene is ticked once per fixed step, in load order, before the frame
@@ -942,14 +993,42 @@ impl Runtime {
             return Err(RuntimeError::NoWorld);
         }
         let instances = self.owned_instances(asset);
+        let follow = self
+            .camera_follow
+            .and_then(|follow| self.scene_index(follow.scene).map(|index| (index, follow)));
         let mut scenes = std::mem::take(&mut self.scenes);
         let result = self.frame_with_dt(backend, &instances, clear_rgba, dt_ns, |camera, step| {
             before_tick(&mut scenes, step);
             scenes.tick(step.dt_ns);
+            apply_camera_follow(camera, &scenes, follow);
             after_tick(camera, &scenes, step);
         });
         self.scenes = scenes;
         result
+    }
+
+    /// Owned-world frame whose input comes from `input` instead of the backend.
+    ///
+    /// This is the held-key counterpart of [`Runtime::frame_owned_dt_with`]:
+    /// [`Step::held`] carries the supplied set to every fixed step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn frame_owned_with_input_dt<B, Before, After>(
+        &mut self,
+        backend: &mut B,
+        input: InputFrame,
+        clear_rgba: [f32; 4],
+        asset: u64,
+        dt_ns: u64,
+        before_tick: Before,
+        after_tick: After,
+    ) -> Result<Option<FrameOutcome>, RuntimeError>
+    where
+        B: ViewBackend,
+        Before: FnMut(&mut WorldSet, Step<'_>),
+        After: FnMut(&mut WorldPos, &WorldSet, Step<'_>),
+    {
+        self.supply(input);
+        self.frame_owned_dt_with(backend, clear_rgba, asset, dt_ns, before_tick, after_tick)
     }
 
     /// Logic-only frame over the owned world (no submission).
@@ -961,9 +1040,13 @@ impl Runtime {
         if self.scenes.is_empty() {
             return Err(RuntimeError::NoWorld);
         }
+        let follow = self
+            .camera_follow
+            .and_then(|follow| self.scene_index(follow.scene).map(|index| (index, follow)));
         let mut scenes = std::mem::take(&mut self.scenes);
-        let outcome = self.advance_with_dt(backend, dt_ns, |_, step| {
+        let outcome = self.advance_with_dt(backend, dt_ns, |camera, step| {
             scenes.tick(step.dt_ns);
+            apply_camera_follow(camera, &scenes, follow);
         });
         self.scenes = scenes;
         Ok(outcome)
@@ -989,7 +1072,8 @@ impl Runtime {
             );
             instances.push(InstanceSpec {
                 id: body.id,
-                asset,
+                // A body's package asset wins; 0 means the frame default.
+                asset: if body.asset == 0 { asset } else { body.asset },
                 position: WorldPos::new(frame, at),
                 prev_position: Some(WorldPos::new(frame, was)),
                 flags: 0,
@@ -1128,6 +1212,7 @@ impl Runtime {
         let drained = match self.supplied.take() {
             Some(frame) => {
                 self.supplied_pointer = frame.pointer;
+                self.held = frame.held;
                 frame.events
             }
             None => self.adapter.drain_input(backend),
@@ -1155,6 +1240,7 @@ impl Runtime {
                         tick: Tick(tick),
                         dt_ns,
                         events: &self.pending_events,
+                        held: &self.held,
                     },
                 );
                 steps = 1;
@@ -1176,6 +1262,7 @@ impl Runtime {
                             } else {
                                 &[]
                             },
+                            held: &self.held,
                         },
                     );
                     steps += 1;
@@ -1282,6 +1369,11 @@ impl Runtime {
         self.pending_events.len()
     }
 
+    /// Keys held by the most recent consumed input frame.
+    pub fn held_keys(&self) -> &[u32] {
+        &self.held
+    }
+
     /// Steps run so far (equals frames in variable-step mode).
     pub fn tick_count(&self) -> u64 {
         self.next_tick
@@ -1377,6 +1469,32 @@ impl Runtime {
     pub(crate) fn clock_host_ns_for_test(&self) -> u64 {
         self.clock.host_ns_now()
     }
+}
+
+/// Apply an already-resolved camera follow to the frame camera.
+fn apply_camera_follow(
+    camera: &mut WorldPos,
+    scenes: &WorldSet,
+    follow: Option<(usize, CameraFollow)>,
+) {
+    let Some((index, follow)) = follow else {
+        return;
+    };
+    let Some(body) = scenes
+        .get(index)
+        .and_then(|world| world.zone(follow.zone))
+        .and_then(|zone| zone.body(follow.body))
+    else {
+        return;
+    };
+    *camera = WorldPos::new(
+        camera.frame,
+        Vec3Mm::new(
+            body.center_mm[0],
+            body.center_mm[1] + (follow.eye_mm - body.half_mm[1]),
+            body.center_mm[2],
+        ),
+    );
 }
 
 #[cfg(test)]

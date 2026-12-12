@@ -79,7 +79,7 @@ body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0\nend\n",
     assert_eq!(world.ticks(), 3);
     assert_eq!(world.body_count(), 1);
     let upgraded = world.to_scene_text();
-    assert!(upgraded.starts_with("trit-world 2\n"), "{upgraded}");
+    assert!(upgraded.starts_with("trit-world 3\n"), "{upgraded}");
     assert!(upgraded.contains("zone 1\n"), "{upgraded}");
 }
 
@@ -130,4 +130,97 @@ fn adding_bad_paths_is_rejected_before_they_reach_a_file() {
     assert!(pack
         .add_scene_file(World::new(2_000), "scenes/../x.trit")
         .is_err());
+}
+
+#[test]
+fn per_body_asset_ids_survive_the_pack_and_manifest_v2() {
+    let mut pack = LevelPack::new("assets");
+    let crate_id = pack.add_asset("crate", "assets/crate.glb").expect("asset");
+    let lamp_id = pack.add_asset("lamp", "assets/lamp.glb").expect("asset");
+    assert_ne!(crate_id, lamp_id);
+    let mut world = World::new(2_000);
+    let body = world.spawn(1, cube([0, 100, 0], 100), [0, 0, 0], 1);
+    assert!(world.set_body_asset(1, body, lamp_id));
+    pack.add_world(world).expect("scene");
+
+    let dir = temp_dir("assets");
+    pack.save(&dir).expect("save");
+    let manifest = std::fs::read_to_string(dir.join("level.manifest")).expect("manifest");
+    assert!(
+        manifest.starts_with("trit-pack 2\n"),
+        "manifest writes v2: {manifest}"
+    );
+    assert!(manifest.contains(&format!("asset {lamp_id} lamp assets/lamp.glb")));
+
+    let loaded = LevelPack::load(&dir).expect("load");
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(loaded.assets(), pack.assets());
+    assert_eq!(loaded.unknown_asset_refs(), Vec::<u64>::new());
+    let body = loaded
+        .worlds()
+        .get(0)
+        .expect("scene")
+        .zone(1)
+        .expect("zone")
+        .body(body)
+        .expect("body");
+    assert_eq!(body.asset, lamp_id);
+    assert!(loaded
+        .asset_path_by_id(temp_dir("unused"), lamp_id)
+        .is_some());
+}
+
+#[test]
+fn an_unknown_body_asset_is_refused_before_a_file_is_written() {
+    let mut pack = LevelPack::new("unknown");
+    let mut world = World::new(2_000);
+    let body = world.spawn(1, cube([0, 100, 0], 100), [0, 0, 0], 1);
+    assert!(world.set_body_asset(1, body, 99));
+    pack.add_world(world).expect("scene");
+
+    let dir = temp_dir("unknown");
+    let error = pack.save(&dir).expect_err("unknown asset");
+    assert!(matches!(error, PackError::UnknownAsset(99)), "{error}");
+    assert!(!dir.exists(), "a refused save creates nothing");
+}
+
+#[test]
+fn save_stages_and_leaves_no_temporary_directory() {
+    let mut pack = LevelPack::new("staged");
+    pack.add_world(World::new(2_000)).expect("scene");
+    let dir = temp_dir("staged");
+    pack.save(&dir).expect("save");
+
+    let parent = dir.parent().expect("parent");
+    let prefix = format!(".{}.tmp-", dir.file_name().unwrap().to_string_lossy());
+    let leftovers: Vec<_> = std::fs::read_dir(parent)
+        .expect("read parent")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .collect();
+    assert!(leftovers.is_empty(), "temporary package left behind");
+
+    // An existing empty directory is a legal target and is replaced atomically.
+    std::fs::remove_dir_all(&dir).expect("clear first save");
+    std::fs::create_dir_all(&dir).expect("empty target");
+    pack.save(&dir).expect("save over empty");
+    assert!(dir.join("level.manifest").is_file());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_version_one_manifest_gets_asset_ids_on_load() {
+    let dir = temp_dir("manifest-v1");
+    write(
+        dir.join("level.manifest"),
+        "trit-pack 1\nname legacy\nticks 0\nasset crate assets/crate.glb\nscene scenes/a.trit\nend\n",
+    );
+    write(
+        dir.join("scenes/a.trit"),
+        "trit-world 1\ncell_mm 2000\nticks 0\nnext 1 1 1\nend\n",
+    );
+    let pack = LevelPack::load(&dir).expect("load");
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(pack.assets()[0].id, 1);
+    assert!(pack.manifest_text().unwrap().contains("asset 1 crate"));
 }

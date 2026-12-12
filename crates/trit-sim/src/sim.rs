@@ -444,6 +444,22 @@ impl SpaceSim {
         }
     }
 
+    /// Put a mover's box somewhere else and forget the old box.
+    ///
+    /// Unlike [`SpaceSim::place_body`], the next step starts from the new box:
+    /// this is a teleport/resize, not a carry. A character controller uses it for
+    /// a step-up or a crouch, where the body really is at the new place and
+    /// sweeping from the old one would collide with the obstacle it stepped over.
+    pub fn teleport_body(&mut self, id: u64, body: Aabb) -> bool {
+        if let Some(mover) = self.movers.iter_mut().find(|mover| mover.id == id) {
+            mover.body = body;
+            mover.prev = body;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Change a mover's mass.
     pub fn set_mass(&mut self, id: u64, mass: u32) -> bool {
         if let Some(mover) = self.movers.iter_mut().find(|mover| mover.id == id) {
