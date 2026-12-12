@@ -2,8 +2,9 @@
 //!
 //! M1.113 gave static bodies a real shape but kept `move_static` and platforms
 //! box-only. These tests pin the next step: a capsule static may translate while
-//! keeping its shape, a capsule platform carries riders on its top disc, and a
-//! moving capsule records the same one-tick sweep history a moving box does.
+//! keeping its shape, a capsule platform carries riders on its spherical cap,
+//! and a moving capsule records the same one-tick sweep history a moving box
+//! does.
 
 use trit_spatial::{Aabb, Capsule, Shape};
 use trit_world::World;
@@ -80,6 +81,87 @@ fn a_capsule_platform_carries_a_capsule_rider() {
             .support_velocity_mm_s,
         [0, 1_000, 0],
         "the capsule rider records the platform velocity"
+    );
+}
+
+#[test]
+fn a_capsule_platform_carries_an_off_center_capsule_on_its_curved_top() {
+    let mut world = World::new(1_000);
+    world.add_capsule_platform(
+        7,
+        [0, 500, 0],
+        Capsule::new(200, 100),
+        [0, 1_000, 0],
+        1,
+        u16::MAX,
+    );
+    // Top sphere centre y = 600. With radii 200 + 100 and centres 200 apart,
+    // the vertical centre gap is sqrt(300^2 - 200^2) = 223, so the rider's
+    // bottom is at 723, not at the envelope top 800.
+    let capsule = world.spawn_capsule_filtered(
+        7,
+        [200, 923, 0],
+        Capsule::new(100, 100),
+        [0, 0, 0],
+        1,
+        1,
+        u16::MAX,
+    );
+
+    world.tick(DT);
+
+    let aabb = body_aabb(&world, capsule);
+    assert!(
+        (200..=202).contains(&aabb.center()[0]),
+        "the vertical lift keeps x: {aabb:?}"
+    );
+    assert!(
+        (1_022..=1_024).contains(&aabb.center()[1]),
+        "the rider follows the curved cap, not the flat envelope top: {aabb:?}"
+    );
+    assert_eq!(
+        world
+            .zone(7)
+            .unwrap()
+            .body(capsule)
+            .unwrap()
+            .support_velocity_mm_s,
+        [0, 1_000, 0],
+        "the off-centre capsule records the platform velocity"
+    );
+}
+
+#[test]
+fn a_capsule_platform_carries_an_off_center_box_on_its_curved_top() {
+    let mut world = World::new(1_000);
+    world.add_capsule_platform(
+        7,
+        [0, 500, 0],
+        Capsule::new(200, 100),
+        [0, 1_000, 0],
+        1,
+        u16::MAX,
+    );
+    // The box footprint reaches x = 100, so its highest support under the cap
+    // is sqrt(200^2 - 100^2) = 173 below the top: bottom = 773.
+    let box_rider = world.spawn(7, cube([150, 823, 0], 50), [0, 0, 0], 1);
+
+    world.tick(DT);
+
+    let aabb = body_aabb(&world, box_rider);
+    assert!(
+        (922..=924).contains(&aabb.center()[1]),
+        "the box follows the cap at its nearest footprint point: {aabb:?}"
+    );
+    assert_eq!(
+        world
+            .zone(7)
+            .unwrap()
+            .body(box_rider)
+            .unwrap()
+            .support_velocity_mm_s,
+        [0, 1_000, 0],
+        "the off-centre box records the platform velocity"
     );
 }
 

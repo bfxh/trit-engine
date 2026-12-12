@@ -576,3 +576,10 @@ Boot ──► Running ──► Paused
 - **三条探针的分工**：站起用站立胶囊整体查天花板；地面用半径内缩 1 mm 的零半高胶囊（球）查脚底 2 mm；step-up 用当前 body 胶囊在 x/z 各探 2 mm，再按 10 mm 抬到 `step_height_mm`。它们仍只认 `PLAYER_LAYER` / `WORLD_LAYER`，自己的 body 被 mask 排除。
 - **行为变化**：AABB 顶角外的天花板不再阻止站起；AABB 角下但圆形足底外的几何不再报 grounded；台阶前探从包络收缩到真实胶囊，300 mm 台阶与楼梯坡道仍通过。没有改 solver、没有改重力/速度/跳跃参数。
 - **契约仍不动**：场景格式 `trit-world 6`、`trit-pack 2`、LSSMJ `view-api/1`、`SceneFrame` / `InstanceView` 都没有新字段；`trit-check` 和 `trit-runtime` 仍未用 `overlaps_capsule`，体检与帧循环的边界没变。
+
+## 7.55 M1.119 实际动了什么：胶囊平台的支撑面归世界规则，几何仍归 L1
+
+- **规则归 `trit-world`**：`rides_platform` 知道“谁算站在平台上”，所以球冠高度、box footprint 最近点、胶囊底部球与平台顶部球的距离都在这里组合；它只调用整数平方根，不往 `trit-spatial` 加平台概念。
+- **两种乘员两种判据**：盒乘员是平底，支撑点是 footprint 离平台轴最近处的球冠高度；胶囊乘员是圆底，支撑点是两球中心距减半径。盒中心必须在盘内，胶囊中心可以到 `rp + rb`，因为圆底还能碰到球冠。
+- **不动的层**：`StaticBody` 仍只保存形状与 AABB，`advance_platforms` 仍按平台 delta 搬运，求解器仍用同一套胶囊窄相位；没有新增平台速度、摩擦或旋转。场景格式和渲染契约不变。
+- **边界**：球冠采用向下取整的整数高度，`RIDE_SKIN_MM` 吸收 1 mm 误差；平台水平移动时乘员随 delta 平移，球冠上的横向滚动没有建模；`trit-check` 仍只把平台当静态几何，不知道“乘员”概念。

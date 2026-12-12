@@ -1947,43 +1947,82 @@ impl World {
         ]
     }
 
-    /// Whether a body is standing on a platform's top face.
+    /// Whether a body is standing on a platform's top surface.
     ///
     /// A box platform uses its rectangular top: a box rides when its envelope
     /// overlaps the footprint, and a capsule rides when its bottom point — the
-    /// centre in x/z — is over that footprint. A capsule platform has a rounded
-    /// top, so its rideable footprint is the disc at the envelope's top; the
-    /// body's centre in x/z must fall inside the capsule radius. The vertical
-    /// test is still the envelope's top face, which is the highest point of the
-    /// capsule.
+    /// centre in x/z — is over that footprint. A capsule platform's top is a
+    /// spherical cap, not the envelope's flat top: at horizontal distance `d`
+    /// from its axis the surface is `centre_y + half_height + sqrt(r² - d²)`.
+    /// A box rider touches the highest point under its footprint; a capsule
+    /// rider touches the platform's top sphere with its own bottom sphere. A
+    /// box rider's centre must stay over the disc so it cannot overhang; a
+    /// capsule rider's centre may sit outside the disc because its bottom sphere
+    /// still reaches the cap.
     fn rides_platform(body: &Body, platform: &StaticBox) -> bool {
         let top = platform.aabb();
         let aabb = body.aabb();
-        let vertical = (aabb.min[1] - top.max[1]).abs() <= RIDE_SKIN_MM;
-        if !vertical {
-            return false;
-        }
         match platform.shape() {
-            Shape::Box => match body.shape {
-                Shape::Box => {
-                    aabb.max[0] > top.min[0]
-                        && aabb.min[0] < top.max[0]
-                        && aabb.max[2] > top.min[2]
-                        && aabb.min[2] < top.max[2]
+            Shape::Box => {
+                let vertical = (aabb.min[1] - top.max[1]).abs() <= RIDE_SKIN_MM;
+                if !vertical {
+                    return false;
                 }
-                Shape::Capsule(_) => {
-                    body.center_mm[0] >= top.min[0]
-                        && body.center_mm[0] <= top.max[0]
-                        && body.center_mm[2] >= top.min[2]
-                        && body.center_mm[2] <= top.max[2]
+                match body.shape {
+                    Shape::Box => {
+                        aabb.max[0] > top.min[0]
+                            && aabb.min[0] < top.max[0]
+                            && aabb.max[2] > top.min[2]
+                            && aabb.min[2] < top.max[2]
+                    }
+                    Shape::Capsule(_) => {
+                        body.center_mm[0] >= top.min[0]
+                            && body.center_mm[0] <= top.max[0]
+                            && body.center_mm[2] >= top.min[2]
+                            && body.center_mm[2] <= top.max[2]
+                    }
                 }
-            },
+            }
             Shape::Capsule(capsule) => {
                 let center = top.center();
                 let dx = body.center_mm[0] as i128 - center[0] as i128;
                 let dz = body.center_mm[2] as i128 - center[2] as i128;
                 let radius = capsule.radius_mm as i128;
-                dx * dx + dz * dz <= radius * radius
+                let distance_sq = dx * dx + dz * dz;
+                // A box may overhang, so its centre must stay over the disc. A
+                // capsule's bottom sphere can touch the cap from outside the
+                // disc; its reach is the two radii together.
+                let limit = match body.shape {
+                    Shape::Box => radius,
+                    Shape::Capsule(body_capsule) => radius + body_capsule.radius_mm as i128,
+                };
+                if distance_sq > limit * limit {
+                    return false;
+                }
+                let surface_y = match body.shape {
+                    Shape::Box => {
+                        // The cap is highest where it is closest to the axis;
+                        // a flat box bottom rests on that highest point.
+                        let nearest_x = center[0].clamp(aabb.min[0], aabb.max[0]) as i128;
+                        let nearest_z = center[2].clamp(aabb.min[2], aabb.max[2]) as i128;
+                        let ndx = nearest_x - center[0] as i128;
+                        let ndz = nearest_z - center[2] as i128;
+                        let nearest_sq = ndx * ndx + ndz * ndz;
+                        center[1] as i128
+                            + capsule.half_height_mm as i128
+                            + (radius * radius - nearest_sq).max(0).isqrt()
+                    }
+                    Shape::Capsule(body_capsule) => {
+                        let body_radius = body_capsule.radius_mm as i128;
+                        let reach = radius + body_radius;
+                        let separation_sq = reach * reach - distance_sq;
+                        center[1] as i128
+                            + capsule.half_height_mm as i128
+                            + separation_sq.max(0).isqrt()
+                            - body_radius
+                    }
+                };
+                (aabb.min[1] as i128 - surface_y).abs() <= RIDE_SKIN_MM as i128
             }
         }
     }
@@ -1991,11 +2030,12 @@ impl World {
     /// Move every platform by `velocity * dt` and carry its riders.
     ///
     /// Riders are found on the *old* shape: a body whose bottom sits on the top
-    /// face and whose centre is over the rideable footprint (a rectangle for a
-    /// box, a disc for a capsule). They move by the platform's delta, not by its
-    /// velocity — the carry is positional, and the solver still integrates each
-    /// body's own velocity on top. A body the platform sweeps through without
-    /// standing on it is not carried; it becomes a [`StaticSweep`].
+    /// surface and whose centre is over the rideable footprint (a rectangle for
+    /// a box platform, a spherical cap for a capsule platform). They move by the
+    /// platform's delta, not by its velocity — the carry is positional, and the
+    /// solver still integrates each body's own velocity on top. A body the
+    /// platform sweeps through without standing on it is not carried; it becomes
+    /// a [`StaticSweep`].
     ///
     /// Returns the support map as it was at the start of the tick. The map is
     /// fed to [`World::rebuild_support`] after the solver has run, which is the
