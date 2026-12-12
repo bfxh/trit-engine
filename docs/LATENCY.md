@@ -3712,3 +3712,12 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
 - **入口收成纯函数**：`verdict_for(zone, &Report, pushed)` 只做台账映射，`judge_source` 只负责逐区收集报告与更新 worst。新增 2 条单元：同一报告里 30 mm `Interpenetration` + 340 mm `PassThrough` + 420 mm `StaticPassThrough` → `Crossed { crossings: 2, travel_mm: 420 }`；再加 12 mm `OutOfBounds` → 仍是 `OutOfBounds`。
 - **测试账**：check 87 → 89，默认 **539 → 541**、SQLite **544 → 546**、`crc-soft` **539 → 541**；`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - **边界**：只改 Gate 的台账，不改 `check_bounded` 的穿越判定；`Gate` 仍逐区调用 `check_bounded`，所以 `StaticSweep` 仍不在这场账里（它由世界桥接单独折进报告）。穿越只是“报告里已有 finding”的聚合，不新增几何检测。
+
+#### 5.80 M1.102：Gate 也读静态扫掠，移动的墙不能靠“终点干净”溜过去
+
+- **旧盲区**：M1.77 把 `StaticSweep` 留给世界桥接，`Gate` 有意不覆盖；M1.101 的 `Crossed` 也只收 `PassThrough` / `StaticPassThrough`。于是一个平台从身体里穿过去、最后两端都不重叠，Gate 仍可能判 `clean`。
+- **逐区折进同一份报告**：`judge_source` 在 `check_bounded` 之后调用已有的 `record_sweeps(world, Some(zone.id()), &self.config, &mut report)`。sweep 本来就由编辑记录、只活一 tick；这里只是把它放进本区的报告，和 M1.76 的 `check_world` / `Checker` 用同一个桥接。
+- **`StaticSweep` 进 `Crossed`**：`verdict_for` 的穿越分支从两类 pass-through 扩成 `PassThrough | StaticPassThrough | StaticSweep`；`crossings` 是条数，`travel_mm` 是最大位移，`zone` 是本区。它不新增几何算法，也不改变世界里的 sweep 记录。
+- **实测**（`cargo test -p trit-check --test gate`，新增 1 条集成）：40 mm 平台在 250 ms 内上移 500 mm，穿过 200..400 的 200 mm 身体；世界记录 1 条 sweep，Gate 返回 `Crossed { crossings: 1, travel_mm: sweep.travelled_mm, zone: Some(1) }`，`crossed()` / `worst_crossed_mm()` / `worst_crossed_zone()` 同步，`is_ok()` 为 false。
+- **测试账**：check 89 → 90，默认 **541 → 542**、SQLite **546 → 547**、`crc-soft` **541 → 542**；fmt 与 clippy 通过。
+- **构建目录**：Windows 本地 `target-dir` 从已写满的 D: 换到 E:（`E:/cargo-target/trit-engine`），已有 2.83 GB 构建缓存已拷入；`scripts/dev-env.ps1` 的候选盘顺序改为 E > D > C。CI 仍用 `CARGO_TARGET_DIR=target` 覆盖。

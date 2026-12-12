@@ -115,8 +115,8 @@ if (-not $targetDir) {
         if ($freeGb -lt 5) { Write-Warn2 "剩余空间不足 5 GB，bundled duckdb 构建容易撑爆。" }
     } else {
         Write-Bad "target-dir = $targetDir，但本机没有 $drive 盘"
-        # 候选盘：D > E > C > 其它（跳过常见的机械盘 F，可用 -KeepLetter 调整）
-        $cands = @('D:', 'E:', 'C:') + (Get-PSDrive -PSProvider FileSystem |
+        # 候选盘：E > D > C > 其它（跳过常见的机械盘 F，可用 -KeepLetter 调整）
+        $cands = @('E:', 'D:', 'C:') + (Get-PSDrive -PSProvider FileSystem |
             Where-Object { $_.Name -match '^[A-Z]$' -and $_.Name -notin @('D', 'E', 'C') } |
             ForEach-Object { "$($_.Name):" })
         $pick = $null

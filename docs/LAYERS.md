@@ -437,3 +437,10 @@ Boot ──► Running ──► Paused
 - **优先级是语义，不是数值**：越界高于穿越，穿越高于重叠四态。终点干净是穿越最容易骗过 Gate 的形态；把它排在 residual / unexplained 之前，避免一个同时存在的 30 mm 重叠把“穿墙”说成普通残留。
 - **计数器与 verdict 同源**：`crossed` 只在整体 verdict 为 `Crossed` 时加一；`worst_crossed_mm` / `worst_crossed_zone` 也只由该 verdict 更新。一个区穿墙、另一个区残留时，整体仍是穿越，逐区行仍各自保留。
 - **没破的边**：`trit-check` 不依赖 `trit-sim` / `trit-game`；`trit-world` 不依赖 `trit-check`；`Gate` 仍不读 `StaticSweep`；`SceneFrame` 契约未改。
+
+## 7.38 M1.102 实际动了什么：`StaticSweep` 属于 Gate 的穿越账
+
+- **同一份报告，不同的历史来源**：`check_bounded` 只看一帧，看不到移动的墙；`world.static_sweeps()` 是编辑留下的旧盒子。`record_sweeps` 把后者折进前者的 `Report`，Gate 再按区裁决。没有新增第二套 sweep 检测。
+- **`Crossed` 是事件类，不是重叠类**：`StaticSweep` 与 `PassThrough` / `StaticPassThrough` 都表示“这一 tick 穿过去了”，终点是否重叠不影响它。`travel_mm` 对 sweep 是几何走的距离，对 body sweep 是首次接触前的位移；读法写在 §5.80。
+- **逐区过滤**：`record_sweeps` 接受 `only_zone`，所以 zone 1 的 sweep 不会把 zone 2 判脏；`Gate` 的逐区 `ZoneGate` 仍各自保留。
+- **构建配置不是引擎层**：`.cargo/config.toml` 的 E: 只影响 Windows 本地编译输出；CI 用环境变量覆盖，Linux 不受影响。`trit-check` 仍不依赖 `trit-sim` / `trit-game`，`trit-world` 不依赖 `trit-check`。

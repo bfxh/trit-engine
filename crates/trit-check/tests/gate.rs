@@ -283,3 +283,39 @@ fn a_world_with_no_zones_is_clean() {
     assert!(gate.zones().is_empty());
     assert_eq!(gate.ticks(), 1);
 }
+
+#[test]
+fn a_platform_that_runs_a_body_over_is_crossed_not_clean() {
+    let mut world = World::new(2_000);
+    let body = world.spawn(1, cube([0, 300, 0], 100), [0, 0, 0], 1);
+    // A 40 mm slab starts at y 0..40 and moves up 500 mm through the body's
+    // 200..400. The body is not standing on it, so it is run over, not carried.
+    world.add_platform(
+        1,
+        Aabb::new([-100, 0, -100], [100, 40, 100]),
+        [0, 2_000, 0],
+        1,
+        u16::MAX,
+    );
+    world.tick(250_000_000);
+    let sweep = world.static_sweeps()[0];
+    assert_eq!(sweep.body, body);
+
+    let mut gate = Gate::default();
+    let verdict = gate.judge(&world);
+    let GateVerdict::Crossed {
+        crossings,
+        travel_mm,
+        zone,
+    } = verdict
+    else {
+        panic!("expected crossed, got {verdict:?}");
+    };
+    assert_eq!(crossings, 1);
+    assert_eq!(travel_mm, sweep.travelled_mm);
+    assert_eq!(zone, Some(1));
+    assert_eq!(gate.crossed(), 1);
+    assert_eq!(gate.worst_crossed_mm(), travel_mm);
+    assert_eq!(gate.worst_crossed_zone(), Some(1));
+    assert!(!gate.is_ok(), "{}", gate.summary());
+}

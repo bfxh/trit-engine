@@ -502,10 +502,10 @@ pub enum GateVerdict {
         /// Zone holding the deepest unaccounted overlap.
         zone: Option<u64>,
     },
-    /// A body crossed geometry in one tick. The end state can be clean because
-    /// the body is now on the other side, so overlap counts alone cannot see it.
+    /// A body and geometry crossed paths in one tick. The end state can be clean
+    /// because they are now on opposite sides, so overlap counts alone cannot see it.
     Crossed {
-        /// Pass-through findings (body-body and body-static).
+        /// Pass-through findings (body-body, body-static, or a geometry sweep).
         crossings: u64,
         /// Longest single crossing, millimetres.
         travel_mm: i64,
@@ -735,13 +735,17 @@ impl Gate {
                 if let Some(aabb) = world.bounds(zone.id()) {
                     self.bounds.push(Bounds::new(zone.id(), aabb));
                 }
-                let report = check_bounded(
+                let mut report = check_bounded(
                     &self.scratch,
                     &self.geometry,
                     &self.bounds,
                     None,
                     &self.config,
                 );
+                // A moving piece of geometry keeps its old box only in the edit;
+                // without this fold the gate would see a clean end state and miss
+                // that the platform ran through a body.
+                record_sweeps(world, Some(zone.id()), &self.config, &mut report);
                 let solve = world.zone_solve(zone.id()).unwrap_or_default();
                 let pushed = solve.pushed > 0;
                 let verdict = verdict_for(zone.id(), &report, pushed);
@@ -969,8 +973,9 @@ impl Gate {
 /// Judge one zone's report against the solver's own push count.
 ///
 /// The order is deliberate: leaving the level beats crossing geometry, and
-/// crossing beats every overlap story. A body can cross a wall and end the tick
-/// outside it — the end state is clean, so overlap counts alone cannot see it.
+/// crossing beats every overlap story. A body can cross a wall, or a moving wall
+/// can cross a body, and end the tick with no overlap — the end state is clean,
+/// so overlap counts alone cannot see it.
 fn verdict_for(zone: u64, report: &Report, pushed: bool) -> GateVerdict {
     let mut pairs = 0u64;
     let mut depth_mm = 0i64;
@@ -987,7 +992,7 @@ fn verdict_for(zone: u64, report: &Report, pushed: bool) -> GateVerdict {
                 pairs += 1;
                 depth_mm = depth_mm.max(finding.amount_mm);
             }
-            Kind::PassThrough | Kind::StaticPassThrough => {
+            Kind::PassThrough | Kind::StaticPassThrough | Kind::StaticSweep => {
                 crossings += 1;
                 travel_mm = travel_mm.max(finding.amount_mm);
             }
