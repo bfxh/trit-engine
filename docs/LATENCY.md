@@ -3738,3 +3738,17 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
 - **测试账**：check 90 → 93，默认 **542 → 545**、SQLite **547 → 550**、`crc-soft` **542 → 545**；`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - **没破的边**：仍只支持轴对齐盒和竖直胶囊，没有旋转/OBB；`trit-check` 仍不依赖 `trit-sim` / `trit-game`；`trit-world` 不依赖 `trit-check`；`Gate` 的入口与 `Crossed` 语义未改；场景存档里的 body `half_mm` 本来就是三轴，格式不需要升级。
 - **历史更正**：§5.42.2 / §5.44.5 / §5.75 里“检查体只有立方体半长”“world 桥接取最小轴”的描述，自本节起不再成立；那几节保留原文作为当时记录，缺口已在本节闭合。
+
+
+#### 5.82 M1.104：静态扫掠也按形状算，胶囊的圆角不再被包络代替
+
+- **旧近似**：`collect_sweeps` 把 `body.aabb()` 同时用于两件事——判断起点/终点是否已经重叠，以及作为 `sweep_toi` 的靶。对盒子这是精确的；对胶囊，`aabb()` 是 300×900 的包络，圆角外的空间也被算进去。结果是双向错：擦过圆角会多记一条扫掠；终点只在圆角外、包络却叠了 10 mm 时，整条路径会被“已经重叠”跳过，真穿越反而丢失。
+- **端点改形状判**：新增 `body_overlaps_box`：盒子用 `body.aabb().overlaps(boxed)`，胶囊用 `capsule_box_gap(...) < 0`。起点或终点真的叠了才跳过，包络不再有投票权。
+- **扫掠按形状分派**：`body_sweep_toi` 对盒子保持 `sweep_toi(old, delta, &body.aabb())`，数值与旧实现逐位一致；对胶囊把墙固定在 `old`，让胶囊走反向位移 `-delta`，用 `capsule_box_gap` 沿路径求首次过零。胶囊到盒的距离沿直线路径是凸函数，所以先 80 步三分找最小值，最小值仍大于 0 就判无接触，否则在 `[0, t_min]` 上 60 步二分找第一个根。
+- **两条入口共用**：`World::move_static` 和 `World::advance_platforms` 都调用 `collect_sweeps`，所以滑门、电梯、移动平台三条历史记录同时改口径；`StaticSweep.travelled_mm` 仍是“路径长度 × 首次接触比例”，没有换单位。
+- **实测**（`cargo test -p trit-world --test static_sweeps`，新增 2 条集成）：
+  - 100 mm 盒子沿 x 从 −500 走到 +500，y = −50..50、z = 130..230；胶囊包络在 y/z 都与它叠，但真实最近距离是 **164 mm**（半径 150），旧包络扫掠会记一条，新实现 0 条。
+  - 160 mm 盒子从 x = −500 走到 +220，y = 0..160、z = 140..300；终点包络与胶囊在 x/z 各叠 10 mm，真实间隙 **198 mm**。旧代码因终点包络重叠直接跳过整条路径；新实现记录 1 条扫掠，首次接触在 **366 mm**（盒子右沿碰到胶囊圆角）。
+- **测试账**：默认 **545 → 547**、SQLite **550 → 552**、`crc-soft` **545 → 547**；`trit-check` 仍是 93 项（这次只动 L2 的历史记录，不动体检）；`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- **代价**：每个胶囊候选在通过端点判后最多做 140 次 `f64` 距离求值；只发生在一次几何编辑/平台移动的路径上，不是每 tick 的宽相位。盒子候选仍只做一次 slab 扫掠。
+- **缺口**：只支持竖直胶囊，没有旋转/OBB；`capsule_box_gap` 在段完全进入盒子时只返回一个负数，不提供分离法线（历史记录只需要符号和过零点）；平台的“乘客搬运”仍按包络 footprint 判定，不在这次口径里；`trit-check` 仍保留自己的独立胶囊距离实现，不调 L2 的这份。

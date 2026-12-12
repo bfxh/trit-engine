@@ -403,19 +403,21 @@ fn collect_sweeps(edit: SweepEdit, bodies: &[Body], except: &[u64], out: &mut Ve
         if except.contains(&body.id) || !interacts(layer, mask, body.layer, body.mask) {
             continue;
         }
-        let target = body.aabb();
-        if target.overlaps(&old) || target.overlaps(&new) {
+        // The envelope is not the shape. A capsule's rounded corner can be
+        // inside the box's envelope and outside the capsule; using the envelope
+        // here both invents crossings that never happened and lets an
+        // envelope-only overlap at the destination hide a crossing that did.
+        if body_overlaps_box(body, &old) || body_overlaps_box(body, &new) {
             continue;
         }
-        let Some(toi) = sweep_toi(&old, delta, &target) else {
+        let Some(toi) = body_sweep_toi(&old, delta, body) else {
             continue;
         };
         if toi <= 0.0 {
             continue;
         }
-        let travelled = ((delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]) as f64)
-            .sqrt()
-            * toi as f64;
+        let travelled =
+            ((delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]) as f64).sqrt() * toi;
         out.push(StaticSweep {
             zone,
             geometry,
@@ -423,6 +425,126 @@ fn collect_sweeps(edit: SweepEdit, bodies: &[Body], except: &[u64], out: &mut Ve
             travelled_mm: travelled as i64,
         });
     }
+}
+
+/// Whether a body's real shape shares volume with a static box.
+fn body_overlaps_box(body: &Body, boxed: &Aabb) -> bool {
+    match body.shape {
+        Shape::Box => body.aabb().overlaps(boxed),
+        Shape::Capsule(capsule) => {
+            capsule_box_gap(
+                [
+                    body.center_mm[0] as f64,
+                    body.center_mm[1] as f64,
+                    body.center_mm[2] as f64,
+                ],
+                capsule,
+                boxed,
+            ) < 0.0
+        }
+    }
+}
+
+/// Earliest fraction of a box edit's path that reaches a body's real shape.
+///
+/// A box keeps the exact slab sweep. A capsule is swept in the box's frame:
+/// the box is fixed at `old`, so the capsule travels the opposite delta. The
+/// capsule's signed gap to the box is convex along a straight path, which is
+/// what makes the ternary minimum plus binary root below safe.
+fn body_sweep_toi(old: &Aabb, delta: [i64; 3], body: &Body) -> Option<f64> {
+    match body.shape {
+        Shape::Box => sweep_toi(old, delta, &body.aabb()).map(f64::from),
+        Shape::Capsule(capsule) => {
+            let start = [
+                body.center_mm[0] as f64,
+                body.center_mm[1] as f64,
+                body.center_mm[2] as f64,
+            ];
+            let relative = [-delta[0] as f64, -delta[1] as f64, -delta[2] as f64];
+            swept_capsule_box_toi(start, capsule, relative, old)
+        }
+    }
+}
+
+/// Signed gap from a vertical capsule's segment to a box, in millimetres.
+///
+/// Negative means overlap. When the segment is inside the box the closest
+/// point is ambiguous, so the result is simply negative; callers only need the
+/// sign at the ends and a root along a path, not a depenetration normal.
+fn capsule_box_gap(center: [f64; 3], capsule: Capsule, boxed: &Aabb) -> f64 {
+    let half_h = capsule.half_height_mm as f64;
+    let radius = capsule.radius_mm as f64;
+    let segment_min = center[1] - half_h;
+    let segment_max = center[1] + half_h;
+    let cy = if (boxed.max[1] as f64) < segment_min {
+        segment_min
+    } else if (boxed.min[1] as f64) > segment_max {
+        segment_max
+    } else {
+        center[1].clamp(boxed.min[1] as f64, boxed.max[1] as f64)
+    };
+    let qx = center[0].clamp(boxed.min[0] as f64, boxed.max[0] as f64);
+    let qy = cy.clamp(boxed.min[1] as f64, boxed.max[1] as f64);
+    let qz = center[2].clamp(boxed.min[2] as f64, boxed.max[2] as f64);
+    let dx = center[0] - qx;
+    let dy = cy - qy;
+    let dz = center[2] - qz;
+    let len = (dx * dx + dy * dy + dz * dz).sqrt();
+    if len > 1.0e-9 {
+        len - radius
+    } else {
+        -1.0
+    }
+}
+
+fn swept_capsule_box_toi(
+    start: [f64; 3],
+    capsule: Capsule,
+    delta: [f64; 3],
+    boxed: &Aabb,
+) -> Option<f64> {
+    if delta == [0.0, 0.0, 0.0] {
+        return None;
+    }
+    let gap = |t: f64| {
+        capsule_box_gap(
+            [
+                start[0] + delta[0] * t,
+                start[1] + delta[1] * t,
+                start[2] + delta[2] * t,
+            ],
+            capsule,
+            boxed,
+        )
+    };
+    if gap(0.0) <= 0.0 {
+        return Some(0.0);
+    }
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..80 {
+        let third = (high - low) / 3.0;
+        let a = low + third;
+        let b = high - third;
+        if gap(a) < gap(b) {
+            high = b;
+        } else {
+            low = a;
+        }
+    }
+    let closest = (low + high) / 2.0;
+    if gap(closest) > 0.0 {
+        return None;
+    }
+    let (mut low, mut high) = (0.0, closest);
+    for _ in 0..60 {
+        let mid = (low + high) / 2.0;
+        if gap(mid) <= 0.0 {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    Some(high)
 }
 
 /// How close a body's bottom has to be to a platform's top face to ride it.

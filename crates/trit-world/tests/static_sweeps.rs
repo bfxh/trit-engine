@@ -13,7 +13,7 @@
 //! 4. the record lasts one tick: a tick with no edits reports none;
 //! 5. geometry only sweeps the bodies of its own zone.
 
-use trit_spatial::Aabb;
+use trit_spatial::{Aabb, Capsule};
 use trit_world::World;
 
 fn cube(center: [i64; 3], half: i64) -> Aabb {
@@ -114,5 +114,66 @@ fn geometry_only_sweeps_its_own_zone() {
         world.static_sweeps().is_empty(),
         "{:?}",
         world.static_sweeps()
+    );
+}
+
+#[test]
+fn a_box_grazing_a_capsule_envelope_but_not_the_capsule_records_nothing() {
+    let mut world = World::new(2_000);
+    // 300 mm wide, 900 mm tall: envelope x/z = +/-150, y = 0..900.
+    world.spawn_capsule_filtered(
+        1,
+        [0, 450, 0],
+        Capsule::new(150, 300),
+        [0, 0, 0],
+        1,
+        1,
+        u16::MAX,
+    );
+    // The 100 mm box passes at y = -50..50, z = 130..230. Its envelope overlaps
+    // the capsule's envelope in y (0..50) and z (130..150) along the whole path,
+    // but the closest real gap is 164 mm — more than the 150 mm radius.
+    let start = Aabb::new([-550, -50, 130], [-450, 50, 230]);
+    let id = world.add_static(1, start);
+    let end = Aabb::new([450, -50, 130], [550, 50, 230]);
+    assert!(world.move_static(1, id, end));
+    world.tick(DT);
+
+    assert!(
+        world.static_sweeps().is_empty(),
+        "the envelope grazed, the capsule did not: {:?}",
+        world.static_sweeps()
+    );
+}
+
+#[test]
+fn a_capsule_corner_does_not_hide_a_real_crossing() {
+    let mut world = World::new(2_000);
+    world.spawn_capsule_filtered(
+        1,
+        [0, 450, 0],
+        Capsule::new(150, 300),
+        [0, 0, 0],
+        1,
+        1,
+        u16::MAX,
+    );
+    // A 160 mm box at y = 0..160, z = 140..300 travels from x = -500 to +220.
+    // The destination's envelope overlaps the capsule by 10 mm in x and z, so
+    // the old endpoint test skipped the whole edit. The real closest gap at the
+    // destination is 198 mm; the path crossed the capsule at x = -134.
+    let start = Aabb::new([-580, 0, 140], [-420, 160, 300]);
+    let id = world.add_static(1, start);
+    let end = Aabb::new([140, 0, 140], [300, 160, 300]);
+    assert!(world.move_static(1, id, end));
+    world.tick(DT);
+
+    let sweeps = world.static_sweeps();
+    assert_eq!(sweeps.len(), 1, "{sweeps:?}");
+    assert_eq!(sweeps[0].geometry, id);
+    assert!(
+        (360..=372).contains(&sweeps[0].travelled_mm),
+        "first contact is near 366 mm, got {}",
+        sweeps[0].travelled_mm
     );
 }

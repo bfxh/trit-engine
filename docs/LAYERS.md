@@ -453,3 +453,12 @@ Boot ──► Running ──► Paused
 - **几何集中在 L1**：三轴包络仍由 `trit-spatial::Aabb` 表达，box-box 重叠仍用 `Aabb::penetration`，盒-胶囊扫掠仍用 L3 自己的距离函数；没有把 `trit-sim` 的窄相位搬进检查器。`trit-check` 仍只依赖 `trit-spatial` 和 `trit-world` 的只读数据。
 - **诊断尺度随形状走**：`tunneling_half_mm` 对盒子取三轴最小值，对胶囊取半径；`widest_half_mm` 仍取包络最大半长服务宽相位。两个数继续各管一件事，没有合成一个“平均半长”。
 - **没破的边**：`trit-world` 不依赖 `trit-check`；`trit-runtime` 的帧循环不调用体检；`trit-check` 不依赖 `trit-sim` / `trit-game`；场景格式、`SceneFrame` 契约、LSSMJ 的 flags hint 都未改。
+
+
+## 7.40 M1.104 实际动了什么：历史记录属于 L2，形状判也留在 L2
+
+- **不是把 L3 的扫掠搬下来**：`collect_sweeps` 新增的 `capsule_box_gap` / `swept_capsule_box_toi` 是 `trit-world` 自己的实现，不依赖 `trit-check`，也不调用 `trit-sim` 的私有推进器。检查器仍保留自己那份独立距离函数，求解器仍是第三份；三份实现继续互为对照。
+- **盒-盒路径不变**：`Shape::Box` 仍直接调 L1 的 `sweep_toi`，端点仍用 `Aabb::overlaps`，所以旧盒子场景的 `travelled_mm` 逐位不变。只有胶囊分支换了算法。
+- **“重叠不是穿越”改成形状语义**：起点/终点是否已经重叠，原来问包络，现在问真实形状。这是 M1.77 就写下的规则（停在身体里是 overlap，不是 sweep），只是当时胶囊还没有形状，规则只能落在包络上。
+- **两条编辑路径共用一次修正**：`move_static` 和 `advance_platforms` 都走 `collect_sweeps`，所以滑门与平台不会各自维护一套扫掠口径；Gate 在 M1.102 起读的就是这条记录，因此它看到的 `Crossed` 也跟着从包络语义变成形状语义。
+- **没破的边**：`trit-world` 仍不依赖 `trit-check`；`trit-runtime` 的帧循环不调用体检；`trit-check` 不依赖 `trit-sim` / `trit-game`；场景格式、`SceneFrame` 契约、平台乘客规则都未改。
