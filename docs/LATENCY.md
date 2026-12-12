@@ -3857,3 +3857,20 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
   - 既有的 manifest 7 / 场景 3 的 v1 升级测试仍通过：包时钟领先是合法的，不强行改成相等。
 - **测试账**：默认 **571 → 575**、SQLite **576 → 580**、`crc-soft` **571 → 575**；world 95 → 99（关卡包 14 → 18），runtime 仍 77、view-adapter 仍 68、swrast 仍 24、check 仍 93。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - **边界**：包格式仍是 `trit-pack 2` / `trit-world 5`，不记录逐场景 tick，也不新增 manifest v3；规则只查“场景是否跑到包前面”，不证明场景与包从同一 tick 开始。`WorldSet::get_mut` 仍允许调用方直接 tick 一个场景，保存/`manifest_text` 会拒绝这种不一致，但读取方在内存里仍能看见集合落后于场景的瞬时状态。
+
+#### 5.91 M1.113：静态几何也拥有真实形状
+
+- **旧缺口**：求解器从 M1.94 起就有竖直胶囊，但那只属于 mover。`trit-sim::StaticBox` 只有盒，`add_static` / `add_static_filtered` 只收 `Aabb`；关卡场景 v5 的 `static` 行没有形状 token；`Runtime::owned_instances` 给每个静态实例填 `ShapeSpec::Box`；`World::overlaps` / `raycast` 只读 `static_grid` 的包络；`trit-check::StaticBody` 也只有 `aabb`。于是一个胶囊形的柱子可以在碰撞里是圆的、在画面里是方的、在体检里是方的。
+- **静态体双形状**：`StaticBox` 变成 `StaticBody { id, aabb, shape: Shape, layer, mask }`，`StaticBox` 保留为别名，`StaticBox::new` 仍建盒。新增 `new_capsule` / `new_capsule_filtered` / `shape()` / `capsule()`；`aabb` 明确是包络，`shape` 是权威碰撞形状。`SpaceSim` 新增 `add_static_capsule_id[_filtered]`，`set_static_aabb` 遇到胶囊返回 `false`，不再允许把胶囊偷偷改成盒。`World::add_static_capsule_asset` / `_filtered_asset` 分配世界级 id、写入 `zone.statics`、把包络插进 `static_grid`、记录 asset，并调用求解器；`move_static` 对胶囊返回 `false`，静态胶囊仍是只读关卡几何，不是平台。
+- **四种窄相位组合**：`slide.rs` 的 `LayerFilter` 改持 `&[StaticBody]` 并新增 `shape_at`；`static_gap` 覆盖 Box/Box、Box/Capsule、Capsule/Box、Capsule/Capsule，盒-盒有重叠时取最小重叠轴，分离时取最近轴负 gap；`static_toi` 对盒-盒走精确 `sweep_toi`，胶囊-盒走 `capsule_toi`，胶囊-胶囊走 `capsule_capsule_toi`，盒-胶囊走 24 次保守推进。盒 mover 只在空间含胶囊静态时改走 `slide_filtered_shapes` / `box_shape_slide_with`，全盒场景仍走原路径，行为不变；胶囊 mover 的滑墙、去穿透、接触法线都读 `static_gap`。
+- **场景 v6**：`SCENE_VERSION` 从 5 升到 6，`to_scene_text` 写 `trit-world 6`，static 行从 12 字段扩到 13：`static zone id minx miny minz maxx maxy maxz layer mask asset shape`，`shape` 是 `box` 或 `capsule:<radius>:<half-height>`。解析接受 11–13 字段：11 字段是 v1–v4 的盒，12 字段是 v5 的盒 + asset，13 字段才读形状；胶囊 token 必须与 AABB 的三轴半长和中心一致，否则报 `static capsule does not match its box`。v1–v5 仍读成盒，下次保存写成 v6。
+- **查询不再只看包络**：`trit-spatial` 新增 `Capsule::overlaps_aabb(center, &Aabb)`（竖直线段到盒的距离）与 `Capsule::ray_hit(center, &Ray)`（圆柱侧面 + 两端半球解析求根，起点在内报 0）。`World::overlaps_inner` 对静态胶囊用 `overlaps_aabb` 复查；`raycast_filtered` 对静态与 body 都按形状求交；`raycast` 在 zone 含胶囊静态时退回线性扫墙，因为网格只能返回一个候选，无法在“包络命中、形状未命中”后继续。盒-only 的 zone 仍走原 DDA。
+- **画面与体检**：`Runtime::owned_instances` 从 `wall.shape()` 生成 `ShapeSpec::Box` 或 `ShapeSpec::Capsule`，旧 `flags` hint 同步写胶囊编码，`trit-swrast` 已有的形状槽路径直接画出圆柱 + 半球。`trit-check::StaticBody` 新增 `shape`，`new_capsule` / `with_shape`；`body_static_depth` 覆盖四种组合，静态重叠和“起点已在几何里”都用它；静态穿越对盒-盒走 `sweep_toi`、胶囊-盒走 `swept_capsule_box_toi`、其余走 80 步采样 + 40 步二分。
+- **实测**：
+  - sim：静态胶囊中心 x=3 000、半径 200、半高 300，mover 胶囊半径 150 从 x=0 以 60 m/s 前进，90 tick 后 AABB `max[0]` 停在 2 800 附近；盒 mover 半长 100 同样停在 2 800。
+  - world：场景 v6 往返保留 `capsule:200:300` 与 asset 7；圆角包络内的查询盒 `[65,180]..[95,210]` 不再算重叠；射线 `x+y=250` 包络命中而胶囊不命中；盒 body 在静态胶囊前停住；胶囊静态 `move_static` 返回 `false`；关卡包保存/加载保留胶囊。
+  - runtime：静态胶囊实例的 `InstanceSpec.shape` 是 `Capsule(1_500, 2_500)`，asset 10；静态盒仍是 `Box([20_000, 500, 500])`，asset 9。
+  - check：圆角外盒体不报 `static-overlap`，贴圆柱的盒报 30 mm；穿过静态胶囊的盒报 `static-pass-through`；胶囊 body 在胶囊墙里报 30 mm。
+  - 画面：`cargo run --release -p trit-swrast --example static_capsule_demo` 输出 640×360，972 三角形、36 514 covered px，像素哈希 `c4483cfe70169ee6`；左侧 body 胶囊与右侧静态胶囊都走 `ShapeSpec::Capsule`，圆角上下端不再是盒子直角，地面仍是盒。
+- **测试账**：默认 **575 → 589**、SQLite **580 → 594**、`crc-soft` **575 → 589**；sim 47 → 49（胶囊 10 → 12），spatial 14 → 17（新增 3 条胶囊形状），world 99 → 103（新增 3 条静态胶囊 + 1 条关卡包），check 93 → 98（新增 5 条静态胶囊），runtime 仍 77（改 1 条既有形状测试），view-adapter 68、swrast 24、game 15、input 15 不变。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- **边界**：仍是轴对齐盒 + 竖直胶囊，没有旋转/OBB、角速度或斜面；静态胶囊不能 `move_static`、不能当平台，平台仍只搬盒；`raycast` 的线性回退只在含胶囊静态的 zone 生效，没有为它重建第二套网格；体检的 Box/Capsule 与 Capsule/Capsule 静态穿越是 80+40 采样，极快/极薄的路径仍可能漏；胶囊静态没有逐 tick 上一姿态，画面插值只对平台盒有效；场景是 `trit-world 6`，包仍是 `trit-pack 2`，没有 manifest v3。

@@ -181,12 +181,18 @@ pub struct Contact {
 /// queries translate those back to this id, so removing one wall does not
 /// rename every wall after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StaticBox {
+pub struct StaticBody {
     id: u64,
     aabb: Aabb,
+    shape: Shape,
     layer: u16,
     mask: u16,
 }
+
+/// The historical name for [`StaticBody`], when every static was a box.
+///
+/// Kept as an alias so callers that only build boxes do not need to change.
+pub type StaticBox = StaticBody;
 
 /// The default layer: everything with no filter reacts to it.
 pub const LAYER_DEFAULT: u16 = 1;
@@ -201,12 +207,13 @@ pub fn interacts(a_layer: u16, a_mask: u16, b_layer: u16, b_mask: u16) -> bool {
     (a_layer & b_mask) != 0 && (b_layer & a_mask) != 0
 }
 
-impl StaticBox {
+impl StaticBody {
     /// A box with the caller's id, reacting to everything.
     pub fn new(id: u64, aabb: Aabb) -> Self {
         Self {
             id,
             aabb,
+            shape: Shape::Box,
             layer: LAYER_DEFAULT,
             mask: u16::MAX,
         }
@@ -217,9 +224,47 @@ impl StaticBox {
         Self {
             id,
             aabb,
+            shape: Shape::Box,
             layer,
             mask,
         }
+    }
+
+    /// A vertical capsule with the caller's id, reacting to everything.
+    pub fn new_capsule(id: u64, center: [i64; 3], capsule: Capsule) -> Self {
+        Self::new_capsule_filtered(id, center, capsule, LAYER_DEFAULT, u16::MAX)
+    }
+
+    /// A vertical capsule with an explicit layer and mask.
+    pub fn new_capsule_filtered(
+        id: u64,
+        center: [i64; 3],
+        capsule: Capsule,
+        layer: u16,
+        mask: u16,
+    ) -> Self {
+        Self {
+            id,
+            aabb: capsule.aabb(center),
+            shape: Shape::Capsule(capsule),
+            layer,
+            mask,
+        }
+    }
+
+    /// The collision shape.
+    pub fn shape(&self) -> Shape {
+        self.shape
+    }
+
+    /// The capsule, if this is one.
+    pub fn capsule(&self) -> Option<Capsule> {
+        self.shape.capsule()
+    }
+
+    /// The envelope the broad phase indexes.
+    pub fn aabb(&self) -> Aabb {
+        self.aabb
     }
 
     /// Collision category bits.
@@ -241,11 +286,6 @@ impl StaticBox {
     pub fn id(&self) -> u64 {
         self.id
     }
-
-    /// The box, in the space's millimetres.
-    pub fn aabb(&self) -> Aabb {
-        self.aabb
-    }
 }
 
 /// Per-step switches, passed through `Sim` so `SpaceSim` does not take eight
@@ -264,7 +304,7 @@ struct StepOptions {
 #[derive(Debug)]
 pub struct SpaceSim {
     space: u64,
-    statics: Vec<StaticBox>,
+    statics: Vec<StaticBody>,
     next_static: u64,
     grid: Grid,
     dirty: bool,
@@ -303,7 +343,7 @@ impl SpaceSim {
     }
 
     /// Static obstacles, in this space's millimetres.
-    pub fn statics(&self) -> &[StaticBox] {
+    pub fn statics(&self) -> &[StaticBody] {
         &self.statics
     }
 
@@ -356,6 +396,37 @@ impl SpaceSim {
         self
     }
 
+    /// Add a vertical capsule with a caller-supplied id.
+    pub fn add_static_capsule_id(
+        &mut self,
+        id: u64,
+        center: [i64; 3],
+        capsule: Capsule,
+    ) -> &mut Self {
+        self.next_static = self.next_static.max(id.saturating_add(1));
+        self.statics
+            .push(StaticBody::new_capsule(id, center, capsule));
+        self.dirty = true;
+        self
+    }
+
+    /// Add a vertical capsule with an explicit layer and mask.
+    pub fn add_static_capsule_id_filtered(
+        &mut self,
+        id: u64,
+        center: [i64; 3],
+        capsule: Capsule,
+        layer: u16,
+        mask: u16,
+    ) -> &mut Self {
+        self.next_static = self.next_static.max(id.saturating_add(1));
+        self.statics.push(StaticBody::new_capsule_filtered(
+            id, center, capsule, layer, mask,
+        ));
+        self.dirty = true;
+        self
+    }
+
     /// Move one static box by id, keeping its id; true if it was there.
     ///
     /// This is a teleport, not a kinematic body: the box gets no velocity and
@@ -365,6 +436,9 @@ impl SpaceSim {
         let Some(wall) = self.statics.iter_mut().find(|wall| wall.id() == id) else {
             return false;
         };
+        if wall.shape().is_capsule() {
+            return false;
+        }
         wall.aabb = aabb;
         self.dirty = true;
         true
@@ -626,9 +700,13 @@ impl SpaceSim {
             statics,
             ..
         } = self;
+        let shaped_statics = statics.iter().any(|wall| wall.shape().is_capsule());
         for mover in movers.iter_mut() {
             let filter = LayerFilter::new(statics, mover.layer, mover.mask);
             mover.last = match mover.shape {
+                Shape::Box if shaped_statics => {
+                    slider.slide_filtered_shapes(grid, mover.prev, mover.plan, max_slides, filter)
+                }
                 Shape::Box => {
                     slider.slide_filtered(grid, mover.prev, mover.plan, max_slides, filter)
                 }
@@ -766,14 +844,20 @@ impl SpaceSim {
                     continue;
                 }
                 let wall_box = wall.aabb();
-                let (depth, axis, normal) = if let Some(capsule) = mover.shape.capsule() {
-                    let (distance, normal) =
-                        capsule_box(center_f64(&mover.body), capsule, &wall_box);
-                    if distance > eps as f64 {
+                let wall_shape = wall.shape();
+                let (depth, axis, normal) = if mover.shape.is_capsule() || wall_shape.is_capsule() {
+                    let (gap, normal) = crate::slide::static_gap(
+                        mover.shape,
+                        &mover.body,
+                        center_f64(&mover.body),
+                        &wall_box,
+                        wall_shape,
+                    );
+                    if gap > eps as f64 {
                         continue;
                     }
                     (
-                        -(distance.round() as i64),
+                        -(gap.round() as i64),
                         dominant_axis(normal),
                         normal_mm(normal),
                     )
@@ -1136,6 +1220,7 @@ impl SpaceSim {
             statics,
             ..
         } = self;
+        let shaped_statics = statics.iter().any(|wall| wall.shape().is_capsule());
         let mut count = 0;
         for (index, mover) in movers.iter_mut().enumerate() {
             if !pushed[index] {
@@ -1146,6 +1231,9 @@ impl SpaceSim {
             // depenetration pass, and it must not pretend the mover moved.
             let filter = LayerFilter::new(statics, mover.layer, mover.mask);
             let clamp = match mover.shape {
+                Shape::Box if shaped_statics => {
+                    slider.slide_filtered_shapes(grid, mover.body, [0; 3], max_slides, filter)
+                }
                 Shape::Box => slider.slide_filtered(grid, mover.body, [0; 3], max_slides, filter),
                 Shape::Capsule(capsule) => slider.capsule_filtered(
                     grid,
@@ -1437,7 +1525,7 @@ fn normal_shift(normal: [f64; 3], amount: i64) -> [i64; 3] {
 /// both radii. When the segments overlap completely the closest points are
 /// ambiguous; the bounding boxes' least-penetration axis supplies a stable push
 /// direction, matching what the depenetration pass needs.
-fn capsule_capsule_distance(
+pub(crate) fn capsule_capsule_distance(
     a_center: [f64; 3],
     a: Capsule,
     b_center: [f64; 3],
@@ -1486,7 +1574,7 @@ fn capsule_capsule_distance(
     }
 }
 
-fn capsule_capsule_toi(
+pub(crate) fn capsule_capsule_toi(
     a_center: [f64; 3],
     a: Capsule,
     b_center: [f64; 3],

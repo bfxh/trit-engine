@@ -16,13 +16,14 @@ use std::path::Path;
 
 use trit_spatial::{Aabb, Capsule, Shape};
 
-use crate::{Body, Platform, StaticBox, Trigger, World, WorldSet};
+use crate::{Body, Platform, StaticBody, StaticBox, Trigger, World, WorldSet};
 
 const WORLD_HEADER_V1: &str = "trit-world 1";
 const WORLD_HEADER_V2: &str = "trit-world 2";
 const WORLD_HEADER_V3: &str = "trit-world 3";
 const WORLD_HEADER_V4: &str = "trit-world 4";
 const WORLD_HEADER_V5: &str = "trit-world 5";
+const WORLD_HEADER_V6: &str = "trit-world 6";
 
 /// Current world scene-text version written by [`World::to_scene_text`].
 ///
@@ -30,9 +31,10 @@ const WORLD_HEADER_V5: &str = "trit-world 5";
 /// trigger or only a bounds rule) survives a save. Version 3 adds a per-body
 /// `asset` id, so a level package can point one body at one asset. Version 4
 /// appends a shape token: `box` or `capsule:<radius>:<half-height>`. Version 5
-/// appends a per-static `asset` id. Versions 1-4 still load; their statics use
-/// the frame default, and the next save writes version 5.
-pub const SCENE_VERSION: u32 = 5;
+/// appends a per-static `asset` id. Version 6 appends a per-static shape token,
+/// so a level can hold a vertical capsule as well as a box. Versions 1-4 still
+/// load with box statics and the frame default; the next save writes version 6.
+pub const SCENE_VERSION: u32 = 6;
 const SET_HEADER: &str = "trit-scenes 1";
 
 /// Why a scene file could not be read or written.
@@ -254,25 +256,43 @@ fn push_body(world: &mut World, zone: u64, body: Body) {
         .set_body_filter(body.id, body.layer, body.mask);
 }
 
-fn push_static(
+#[allow(clippy::too_many_arguments)]
+fn push_static_shape(
     world: &mut World,
     zone: u64,
     id: u64,
     aabb: Aabb,
+    shape: Shape,
     layer: u16,
     mask: u16,
     asset: u64,
 ) {
     let zone_ref = world.zone_mut(zone);
-    zone_ref
-        .statics
-        .push(StaticBox::new_filtered(id, aabb, layer, mask));
+    let static_body = match shape {
+        Shape::Box => StaticBox::new_filtered(id, aabb, layer, mask),
+        Shape::Capsule(capsule) => {
+            let center = aabb.center();
+            StaticBody::new_capsule_filtered(id, center, capsule, layer, mask)
+        }
+    };
+    zone_ref.statics.push(static_body);
     zone_ref.static_grid.insert(aabb);
     if asset != 0 {
         world.static_assets.insert(id, asset);
     }
-    world.sim.space_mut(zone).add_static_id(id, aabb);
-    world.sim.space_mut(zone).set_static_filter(id, layer, mask);
+    match shape {
+        Shape::Box => {
+            world.sim.space_mut(zone).add_static_id(id, aabb);
+            world.sim.space_mut(zone).set_static_filter(id, layer, mask);
+        }
+        Shape::Capsule(capsule) => {
+            let center = aabb.center();
+            world
+                .sim
+                .space_mut(zone)
+                .add_static_capsule_id_filtered(id, center, capsule, layer, mask);
+        }
+    }
 }
 
 impl World {
@@ -283,7 +303,7 @@ impl World {
     /// body after a load cannot reuse a live id.
     pub fn to_scene_text(&self) -> String {
         let mut out = String::new();
-        let _ = writeln!(out, "{WORLD_HEADER_V5}");
+        let _ = writeln!(out, "{WORLD_HEADER_V6}");
         write_world_lines(self, &mut out);
         out
     }
@@ -299,10 +319,11 @@ impl World {
             && header != WORLD_HEADER_V3
             && header != WORLD_HEADER_V4
             && header != WORLD_HEADER_V5
+            && header != WORLD_HEADER_V6
         {
             return Err(parse_error(
                 line,
-                format!("expected `{WORLD_HEADER_V1}` to `{WORLD_HEADER_V5}`"),
+                format!("expected `{WORLD_HEADER_V1}` to `{WORLD_HEADER_V6}`"),
             ));
         }
         let world = parse_world(&mut reader, line)?;
@@ -462,9 +483,15 @@ fn write_world_lines(world: &World, out: &mut String) {
     statics.sort_unstable_by_key(|(zone, wall)| (*zone, wall.id()));
     for (zone, wall) in statics {
         let aabb = wall.aabb();
+        let shape = match wall.shape() {
+            Shape::Box => "box".to_string(),
+            Shape::Capsule(capsule) => {
+                format!("capsule:{}:{}", capsule.radius_mm, capsule.half_height_mm)
+            }
+        };
         let _ = writeln!(
             out,
-            "static {zone} {} {} {} {} {} {} {} {} {} {}",
+            "static {zone} {} {} {} {} {} {} {} {} {} {} {shape}",
             wall.id(),
             aabb.min[0],
             aabb.min[1],
@@ -646,11 +673,11 @@ fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World, SceneErro
                 push_body(&mut world, zone, body);
             }
             "static" => {
-                if !(11..=12).contains(&fields.len()) {
+                if !(11..=13).contains(&fields.len()) {
                     return Err(parse_error(
                         line,
                         format!(
-                            "expected 11 or 12 fields on `static`, found {}",
+                            "expected 11 to 13 fields on `static`, found {}",
                             fields.len()
                         ),
                     ));
@@ -666,12 +693,29 @@ fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World, SceneErro
                 let (min, max) = corners(&fields, 3, line)?;
                 let layer = u16_at(&fields, 9, line, "layer")?;
                 let mask = u16_at(&fields, 10, line, "mask")?;
-                let asset = if fields.len() == 12 {
+                let asset = if fields.len() >= 12 {
                     u64_at(&fields, 11, line, "asset")?
                 } else {
                     0
                 };
-                push_static(&mut world, zone, id, Aabb { min, max }, layer, mask, asset);
+                let aabb = Aabb { min, max };
+                let shape = if fields.len() == 13 {
+                    let half = [
+                        (max[0] - min[0]) / 2,
+                        (max[1] - min[1]) / 2,
+                        (max[2] - min[2]) / 2,
+                    ];
+                    parse_shape(fields[12], half, line)?
+                } else {
+                    Shape::Box
+                };
+                if let Shape::Capsule(capsule) = shape {
+                    let center = aabb.center();
+                    if capsule.aabb(center) != aabb {
+                        return Err(parse_error(line, "static capsule does not match its box"));
+                    }
+                }
+                push_static_shape(&mut world, zone, id, aabb, shape, layer, mask, asset);
             }
             "platform" => {
                 expect(&fields, 6, line)?;

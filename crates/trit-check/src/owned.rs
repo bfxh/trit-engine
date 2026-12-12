@@ -419,6 +419,7 @@ fn push_zone_statics(zone: &Zone, out: &mut Vec<StaticBody>) {
     for geometry in zone.statics() {
         out.push(
             StaticBody::new(geometry.id(), zone.id(), geometry.aabb())
+                .with_shape(geometry.shape())
                 .with_filter(geometry.layer(), geometry.mask()),
         );
     }

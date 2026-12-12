@@ -6,3 +6,5 @@
 
 # Windows drive-letter target dirs must never be committed (see .cargo/config.toml).
 /D:/
+/static_capsule.ppm
+/static_capsule.png

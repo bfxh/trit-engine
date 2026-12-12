@@ -223,3 +223,49 @@ fn two_capsules_stop_each_other_at_their_rounded_surfaces() {
     assert_eq!(space.mover(1).unwrap().velocity()[0], 0);
     assert_eq!(space.mover(2).unwrap().velocity()[0], 0);
 }
+
+#[test]
+fn a_capsule_stops_at_a_static_capsule_by_both_radii() {
+    let mut sim = Sim::new(2_000);
+    sim.space_mut(7)
+        .add_static_capsule_id(1, [3_000, 450, 0], Capsule::new(200, 300));
+    sim.space_mut(7)
+        .add_capsule_mass(1, [0, 450, 0], Capsule::new(150, 300), [60_000, 0, 0], 1);
+    for _ in 0..90 {
+        sim.step(DT);
+    }
+    let body = sim.space(7).unwrap().mover(1).unwrap().body();
+    assert!(
+        body.max[0] <= 2_800,
+        "capsule entered the static capsule: {body:?}"
+    );
+    assert!(
+        body.max[0] >= 2_798,
+        "capsule stopped short of the static capsule: {body:?}"
+    );
+}
+
+#[test]
+fn a_box_stops_at_a_static_capsule_by_its_radius() {
+    let mut sim = Sim::new(2_000);
+    sim.space_mut(7)
+        .add_static_capsule_id(1, [3_000, 450, 0], Capsule::new(200, 300));
+    sim.space_mut(7).add_body_mass(
+        1,
+        Aabb::new([-100, 0, -100], [100, 900, 100]),
+        [60_000, 0, 0],
+        1,
+    );
+    for _ in 0..90 {
+        sim.step(DT);
+    }
+    let body = sim.space(7).unwrap().mover(1).unwrap().body();
+    assert!(
+        body.max[0] <= 2_800,
+        "box entered the static capsule: {body:?}"
+    );
+    assert!(
+        body.max[0] >= 2_798,
+        "box stopped short of the static capsule: {body:?}"
+    );
+}

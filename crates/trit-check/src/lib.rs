@@ -258,8 +258,10 @@ pub struct StaticBody {
     pub id: u64,
     /// Reference space the box is measured in; compared only inside it.
     pub space: u64,
-    /// The box, millimetres.
+    /// The envelope, millimetres.
     pub aabb: Aabb,
+    /// Collision shape. Defaults to the original box.
+    pub shape: Shape,
     /// Collision category bits.
     pub layer: u16,
     /// Collision mask bits.
@@ -273,9 +275,28 @@ impl StaticBody {
             id,
             space,
             aabb,
+            shape: Shape::Box,
             layer: 1,
             mask: u16::MAX,
         }
+    }
+
+    /// A vertical capsule with its envelope in `space`.
+    pub fn new_capsule(id: u64, space: u64, center: Point, capsule: Capsule) -> Self {
+        Self {
+            id,
+            space,
+            aabb: capsule.aabb([center.x, center.y, center.z]),
+            shape: Shape::Capsule(capsule),
+            layer: 1,
+            mask: u16::MAX,
+        }
+    }
+
+    /// Replace the shape, keeping the envelope and filters.
+    pub fn with_shape(mut self, shape: Shape) -> Self {
+        self.shape = shape;
+        self
     }
 
     /// Geometry on an explicit collision layer and mask.
@@ -1007,7 +1028,7 @@ pub fn check_bounded(
                 continue;
             }
             report.static_pairs += 1;
-            let depth = body_aabb_depth(body, &geometry.aabb);
+            let depth = body_static_depth(body, body.center_mm, geometry);
             if depth > config.overlap_eps_mm {
                 push(
                     &mut report,
@@ -1031,7 +1052,7 @@ pub fn check_bounded(
             // Starting inside the geometry is the overlap case, not a crossing —
             // and if it was reported last tick, this tick would only repeat it.
             // Shape-aware, so a capsule grazing a rounded corner still sweeps.
-            if body_aabb_depth_at(body, prev_center, &geometry.aabb) > config.overlap_eps_mm {
+            if body_static_depth(body, prev_center, geometry) > config.overlap_eps_mm {
                 continue;
             }
             let delta = [
@@ -1042,11 +1063,12 @@ pub fn check_bounded(
             if delta == [0, 0, 0] {
                 continue;
             }
-            let toi = match body.shape {
-                Shape::Box => sweep_toi(&prev_box, delta, &geometry.aabb),
-                Shape::Capsule(capsule) => {
+            let toi = match (body.shape, geometry.shape) {
+                (Shape::Box, Shape::Box) => sweep_toi(&prev_box, delta, &geometry.aabb),
+                (Shape::Capsule(capsule), Shape::Box) => {
                     swept_capsule_box_toi(prev_center, delta, capsule, &geometry.aabb)
                 }
+                _ => swept_body_static_toi(body, prev_center, delta, geometry),
             };
             if let Some(toi) = toi {
                 if toi > 0.0 {
@@ -1130,16 +1152,64 @@ fn pair_depth_at(a: &Body, a_center: Point, b: &Body, b_center: Point) -> i64 {
     }
 }
 
-/// Overlap depth between one body and a static box.
-fn body_aabb_depth(body: &Body, boxed: &Aabb) -> i64 {
-    body_aabb_depth_at(body, body.center_mm, boxed)
+/// Overlap depth between one body and one piece of static geometry.
+fn body_static_depth(body: &Body, center: Point, geometry: &StaticBody) -> i64 {
+    let geometry_center = geometry.aabb.center();
+    let geometry_center = Point::new(geometry_center[0], geometry_center[1], geometry_center[2]);
+    match (body.shape, geometry.shape) {
+        (Shape::Box, Shape::Box) => body.aabb_at(center).penetration(&geometry.aabb),
+        (Shape::Capsule(capsule), Shape::Box) => capsule_box_depth(center, capsule, &geometry.aabb),
+        (Shape::Box, Shape::Capsule(capsule)) => {
+            capsule_box_depth(geometry_center, capsule, &body.aabb_at(center))
+        }
+        (Shape::Capsule(body_capsule), Shape::Capsule(static_capsule)) => {
+            capsule_capsule_depth(center, body_capsule, geometry_center, static_capsule)
+        }
+    }
 }
 
-fn body_aabb_depth_at(body: &Body, center: Point, boxed: &Aabb) -> i64 {
-    match body.shape {
-        Shape::Box => body.aabb_at(center).penetration(boxed),
-        Shape::Capsule(capsule) => capsule_box_depth(center, capsule, boxed),
+/// Earliest crossing of a static capsule by a moving body, for the shapes the
+/// exact capsule-box sweep does not cover. The depth is convex along the path,
+/// so eighty samples bracket the first positive sample and forty bisections
+/// land on the crossing; this is a checker, not a solver, so a conservative
+/// sample is preferable to a second narrow-phase implementation.
+fn swept_body_static_toi(
+    body: &Body,
+    start: Point,
+    delta: [i64; 3],
+    geometry: &StaticBody,
+) -> Option<f32> {
+    let depth_at = |t: f32| {
+        let at = Point::new(
+            start.x + (delta[0] as f64 * t as f64).round() as i64,
+            start.y + (delta[1] as f64 * t as f64).round() as i64,
+            start.z + (delta[2] as f64 * t as f64).round() as i64,
+        );
+        body_static_depth(body, at, geometry)
+    };
+    let end = depth_at(1.0);
+    if end > 0 {
+        return None;
     }
+    let mut previous = 0.0f32;
+    for step in 1..=80 {
+        let t = step as f32 / 80.0;
+        if depth_at(t) > 0 {
+            let mut low = previous;
+            let mut high = t;
+            for _ in 0..40 {
+                let mid = (low + high) * 0.5;
+                if depth_at(mid) > 0 {
+                    high = mid;
+                } else {
+                    low = mid;
+                }
+            }
+            return Some(high);
+        }
+        previous = t;
+    }
+    None
 }
 
 /// Distance from a vertical capsule segment to an axis-aligned box, turned into

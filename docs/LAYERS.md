@@ -520,7 +520,7 @@ Boot ──► Running ──► Paused
 - **契约归 LSSMJ，不归引擎**：`ShapeView` 与 `InstanceView::shape` 定义在 `lssmj-view`，引擎只 re-export 和使用。`trit-view-adapter` 不复制一份“引擎版形状契约”，`trit-swrast` 也只认 `lssmj-view` 的类型。形状槽从 `view-api/0` 升到 `view-api/1` 是外部仓的 major 变更，引擎两处 pin 同步到 `fe31001`（tag `lssmj-view-v1.0.0`）。
 - **权威尺寸仍是整数毫米**：`ShapeSpec` 用 `i64` 毫米，`InstanceSpec` 保持 `Eq`，适配器在 `build_snapshot` 才换算成 `f32` 米。这样求解器、场景文件、`Body.half_mm` 与画面共享同一组整数来源，不在 L4 先把尺寸量化一次。非法形状在适配器边界就被拒，不会生成一个 `SceneFrame::validate` 才发现的帧。
 - **旧 hint 降级为兼容层**：`shape_hint` 仍写 `flags` 的 8..32 位，因为可能还有只懂 view-api/0 的后端。`trit-swrast` 先读形状槽，`None` 才解码 hint；两者冲突时槽胜出。这不是“双权威”：槽是权威，hint 是回退。
-- **静态体只多一个字段**：`owned_instances` 给静态盒填 `ShapeSpec::Box`，不解算器、不改 `StaticBox`、不改场景格式。静态体仍只有盒，没有静态胶囊。
+- **静态体只多一个字段**：`owned_instances` 给静态盒填 `ShapeSpec::Box`，不解算器、不改 `StaticBox`、不改场景格式。M1.111 时静态体仍只有盒，没有静态胶囊（M1.113 才补上双形状）。
 - **没破的边**：`trit-world` 不依赖 `trit-check`；`trit-runtime` 的帧循环不调用体检；`trit-check` 不依赖 `trit-sim` / `trit-game`；`trit-swrast` 仍只认 `SceneFrame`，不知道 body、zone 或 tick。盒/胶囊仍轴对齐、胶囊仍竖直，没有旋转/OBB。
 
 ## 7.48 M1.112 实际动了什么：包时钟的规则留在 L2，运行时不参与
@@ -529,3 +529,11 @@ Boot ──► Running ──► Paused
 - **包校验归 `LevelPack`**：`TickMismatch` 与 `unknown_asset_refs` 一样，是包层对“这份 manifest 与这些场景文件是否自洽”的回答；它不读求解器、不读渲染，也不把 tick 写进 `SceneFrame`。`load` 在收养前查，`save_package` 在落盘前查，`manifest_text` 在返回文本前查，三处用同一个 `tick_mismatch` 辅助函数。
 - **为什么不是严格相等**：场景可以在循环跑过之后才挂进来，要求 manifest tick 等于每个场景 tick 会拒绝这种合法状态。包时钟是上界；只有“场景比包新”才是坏数据。格式因此不需要 v3，也不需要逐场景 tick 记录。
 - **没破的边**：`trit-world` 仍不依赖 `trit-check` / `trit-runtime` / 渲染；`trit-runtime` 的帧循环仍不调用体检；`trit-check` 仍不依赖 `trit-sim` / `trit-game`；`LevelPack` 仍只依赖 `trit-world`。`WorldSet::get_mut` 的直接 tick 逃生口保留，但保存与 manifest 文本会拒绝由此产生的不一致。
+
+## 7.49 M1.113 实际动了什么：静态形状从 L2 长到 L4，契约没有新槽
+
+- **形状归 `trit-spatial`，静态体归 L2**：`Capsule::overlaps_aabb` / `ray_hit` 是纯几何，放在 L1；`trit-sim::StaticBody` 只是把 `Shape` 和层过滤收进静态表，不依赖 `trit-world`、`trit-check` 或渲染。`trit-world` 的 `add_static_capsule_*` 负责 id、包络网格、asset 与求解器四件事，和 `add_static` 同一层。
+- **场景格式是 L2 的持久化，不是渲染契约**：v6 只在 static 行尾加形状 token，body 行、zone 行、平台行和 manifest 都没改；旧 v1–v5 仍按盒读，v6 的胶囊必须与 AABB 自洽。`LevelPack` 只调用 `World::to_scene_text` / `from_scene_text`，不知道 token 细节。
+- **运行时只做形状搬运**：`owned_instances` 从 `StaticBody.shape()` 生成 `ShapeSpec`，LSSMJ 的 `ShapeView` 契约没有新增字段——M1.111 已经给出 `Capsule`，M1.113 只是第一次让静态体用它。旧 `flags` hint 仍写，作为 view-api/0 的后备，不是第二权威。
+- **体检仍是 L3 的只读消费者**：`trit-check::StaticBody` 多一个 `shape`，`body_static_depth` 复用 L1 的形状距离；它不依赖 `trit-sim`，也不知道 `StaticBody` 的 id 分配或场景文本。世界桥接 `owned.rs` 只把 `geometry.shape()` 带过去。
+- **没有破的边**：`trit-world` 仍不依赖 `trit-check` / `trit-runtime` / 渲染；`trit-runtime` 的帧循环仍不调用体检；`trit-check` 仍不依赖 `trit-sim` / `trit-game`；`trit-swrast` 仍只认 `SceneFrame`。静态胶囊不能移动、不能当平台，平台仍是盒；没有旋转/OBB。

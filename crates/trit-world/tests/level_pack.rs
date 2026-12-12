@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use trit_spatial::Aabb;
+use trit_spatial::{Aabb, Capsule, Shape};
 use trit_world::{LevelPack, PackError, World, WorldSet};
 
 const DT: u64 = 16_666_667;
@@ -79,7 +79,7 @@ body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0\nend\n",
     assert_eq!(world.ticks(), 3);
     assert_eq!(world.body_count(), 1);
     let upgraded = world.to_scene_text();
-    assert!(upgraded.starts_with("trit-world 5\n"), "{upgraded}");
+    assert!(upgraded.starts_with("trit-world 6\n"), "{upgraded}");
     assert!(upgraded.contains("zone 1\n"), "{upgraded}");
     assert!(upgraded.contains(" 0 box\n"), "{upgraded}");
 }
@@ -409,4 +409,21 @@ fn a_version_one_manifest_gets_asset_ids_on_load() {
     std::fs::remove_dir_all(&dir).ok();
     assert_eq!(pack.assets()[0].id, 1);
     assert!(pack.manifest_text().unwrap().contains("asset 1 crate"));
+}
+
+#[test]
+fn a_pack_keeps_a_static_capsule_through_save_and_load() {
+    let mut pack = LevelPack::new("capsule-level");
+    let mut world = World::new(2_000);
+    world.add_static_capsule_asset(1, [0, 0, 0], Capsule::new(150, 300), 0);
+    pack.add_world(world).expect("scene");
+
+    let dir = temp_dir("static-capsule");
+    pack.save(&dir).expect("save");
+    let loaded = LevelPack::load(&dir).expect("load");
+    std::fs::remove_dir_all(&dir).ok();
+
+    let world = loaded.worlds().get(0).expect("scene");
+    let wall = &world.zones()[0].statics()[0];
+    assert_eq!(wall.shape(), Shape::Capsule(Capsule::new(150, 300)));
 }

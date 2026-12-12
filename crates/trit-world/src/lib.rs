@@ -32,7 +32,7 @@ mod scene_file;
 pub use level_pack::{Asset, LevelPack, PackError, PackMeta};
 pub use scene_file::{SceneError, SCENE_VERSION};
 
-pub use trit_sim::{interacts, Contact, ContactOther, StaticBox, LAYER_DEFAULT};
+pub use trit_sim::{interacts, Contact, ContactOther, StaticBody, StaticBox, LAYER_DEFAULT};
 use trit_sim::{Sim, SpaceStats, StepStats};
 use trit_spatial::{sweep_toi, Grid};
 pub use trit_spatial::{Aabb, Capsule, Ray, Shape};
@@ -128,7 +128,7 @@ pub struct World {
 pub struct Zone {
     id: u64,
     bodies: Vec<Body>,
-    statics: Vec<StaticBox>,
+    statics: Vec<StaticBody>,
     grid: Grid,
     /// Static boxes, for queries that must not wait for a tick. The solver has
     /// its own copy; this one only serves [`World::overlaps`] / [`World::raycast`].
@@ -800,6 +800,10 @@ impl World {
                 Some((layer, mask)) => wall.interacts_with(layer, mask),
                 None => true,
             })
+            .filter(|wall| match wall.shape() {
+                Shape::Box => query.overlaps(&wall.aabb()),
+                Shape::Capsule(capsule) => capsule.overlaps_aabb(wall.aabb().center(), &query),
+            })
             .map(StaticBox::id)
             .collect();
         ZoneOverlap {
@@ -821,15 +825,36 @@ impl World {
             .grid
             .raycast(ray, max_t)
             .and_then(|(index, t)| zone_ref.bodies.get(index as usize).map(|body| (body.id, t)));
-        let wall = zone_ref
-            .static_grid
-            .raycast(ray, max_t)
-            .and_then(|(index, t)| {
-                zone_ref
-                    .statics
-                    .get(index as usize)
-                    .map(|wall| (wall.id(), t))
-            });
+        let capsule = zone_ref
+            .statics
+            .iter()
+            .any(|wall| wall.shape().is_capsule());
+        let wall = if capsule {
+            // A capsule's envelope can be hit where its rounded corner is not.
+            // The grid has no way to say "continue past this candidate", so a
+            // zone with a shaped static falls back to walking its walls.
+            zone_ref
+                .statics
+                .iter()
+                .filter_map(|wall| {
+                    let t = match wall.shape() {
+                        Shape::Box => ray.hit(&wall.aabb()),
+                        Shape::Capsule(capsule) => capsule.ray_hit(wall.aabb().center(), ray),
+                    }?;
+                    (t <= max_t).then_some((wall.id(), t))
+                })
+                .min_by(|(_, a), (_, b)| a.total_cmp(b))
+        } else {
+            zone_ref
+                .static_grid
+                .raycast(ray, max_t)
+                .and_then(|(index, t)| {
+                    zone_ref
+                        .statics
+                        .get(index as usize)
+                        .map(|wall| (wall.id(), t))
+                })
+        };
         Self::nearest_ray_hit(zone, body, wall)
     }
 
@@ -869,7 +894,11 @@ impl World {
             if !wall.interacts_with(layer, mask) {
                 continue;
             }
-            if let Some(t) = ray.hit(&wall.aabb()) {
+            let t = match wall.shape() {
+                Shape::Box => ray.hit(&wall.aabb()),
+                Shape::Capsule(capsule) => capsule.ray_hit(wall.aabb().center(), ray),
+            };
+            if let Some(t) = t {
                 consider(HitTarget::Static(wall.id()), t);
             }
         }
@@ -877,7 +906,11 @@ impl World {
             if !interacts(body.layer, body.mask, layer, mask) {
                 continue;
             }
-            if let Some(t) = ray.hit(&body.aabb()) {
+            let t = match body.shape {
+                Shape::Box => ray.hit(&body.aabb()),
+                Shape::Capsule(capsule) => capsule.ray_hit(body.center_mm, ray),
+            };
+            if let Some(t) = t {
                 consider(HitTarget::Body(body.id), t);
             }
         }
@@ -995,6 +1028,52 @@ impl World {
         self.add_static_filtered_asset(zone, aabb, layer, mask, 0)
     }
 
+    /// Add a static vertical capsule with a package asset id.
+    pub fn add_static_capsule_asset(
+        &mut self,
+        zone: u64,
+        center: [i64; 3],
+        capsule: Capsule,
+        asset: u64,
+    ) -> u64 {
+        self.add_static_capsule_filtered_asset(
+            zone,
+            center,
+            capsule,
+            LAYER_DEFAULT,
+            u16::MAX,
+            asset,
+        )
+    }
+
+    /// Add a static vertical capsule with a layer, mask and package asset id.
+    pub fn add_static_capsule_filtered_asset(
+        &mut self,
+        zone: u64,
+        center: [i64; 3],
+        capsule: Capsule,
+        layer: u16,
+        mask: u16,
+        asset: u64,
+    ) -> u64 {
+        let id = self.next_static;
+        self.next_static += 1;
+        {
+            let zone_ref = self.zone_mut(zone);
+            zone_ref.statics.push(StaticBody::new_capsule_filtered(
+                id, center, capsule, layer, mask,
+            ));
+            zone_ref.static_grid.insert(capsule.aabb(center));
+        }
+        if asset != 0 {
+            self.static_assets.insert(id, asset);
+        }
+        self.sim
+            .space_mut(zone)
+            .add_static_capsule_id_filtered(id, center, capsule, layer, mask);
+        id
+    }
+
     /// Add level geometry with a layer, mask and package asset id.
     pub fn add_static_filtered_asset(
         &mut self,
@@ -1102,6 +1181,9 @@ impl World {
                 return false;
             };
             let previous = zone_ref.statics[index];
+            if previous.shape().is_capsule() {
+                return false;
+            }
             let old = previous.aabb();
             zone_ref.statics[index] =
                 StaticBox::new_filtered(id, aabb, previous.layer(), previous.mask());
@@ -1747,7 +1829,7 @@ impl Zone {
     }
 
     /// Statics, in insertion order.
-    pub fn statics(&self) -> &[StaticBox] {
+    pub fn statics(&self) -> &[StaticBody] {
         &self.statics
     }
 

@@ -29,7 +29,7 @@ mod sim;
 mod slide;
 
 pub use sim::{
-    interacts, Contact, ContactOther, Mover, Sim, SpaceSim, SpaceStats, StaticBox, StepStats,
-    LAYER_DEFAULT,
+    interacts, Contact, ContactOther, Mover, Sim, SpaceSim, SpaceStats, StaticBody, StaticBox,
+    StepStats, LAYER_DEFAULT,
 };
 pub use slide::{move_and_slide, LayerFilter, MoveResult, Slider, SKIN_MM};

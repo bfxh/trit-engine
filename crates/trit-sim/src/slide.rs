@@ -17,9 +17,9 @@
 //! restitution or friction: this is the smallest thing that makes a character stop
 //! at a wall instead of ending up behind it.
 
-use trit_spatial::{Aabb, Capsule, Grid, Ray};
+use trit_spatial::{sweep_toi, Aabb, Capsule, Grid, Ray, Shape};
 
-use crate::sim::StaticBox;
+use crate::sim::{capsule_capsule_distance, capsule_capsule_toi, StaticBody};
 
 /// Gap left between a mover and the surface it stopped at, in millimetres.
 ///
@@ -68,7 +68,7 @@ pub fn move_and_slide(grid: &Grid, start: Aabb, delta: [i64; 3], max_slides: u8)
 
 /// Which of a grid's boxes a mover has to care about.
 ///
-/// The grid only stores boxes; the layers live on the [`StaticBox`] list it was
+/// The grid only stores boxes; the layers live on the [`StaticBody`] list it was
 /// built from, in the same insertion order. `None` (the default everywhere) means
 /// "every box", so a caller with no layers keeps the old behaviour bit for bit.
 ///
@@ -77,14 +77,14 @@ pub fn move_and_slide(grid: &Grid, start: Aabb, delta: [i64; 3], max_slides: u8)
 /// a bullet that ignores walls is not a wall that ignores bullets.
 #[derive(Clone, Copy, Debug)]
 pub struct LayerFilter<'a> {
-    statics: &'a [StaticBox],
+    statics: &'a [StaticBody],
     layer: u16,
     mask: u16,
 }
 
 impl<'a> LayerFilter<'a> {
     /// A filter for a mover on `layer` that reacts to `mask`.
-    pub fn new(statics: &'a [StaticBox], layer: u16, mask: u16) -> Self {
+    pub fn new(statics: &'a [StaticBody], layer: u16, mask: u16) -> Self {
         Self {
             statics,
             layer,
@@ -101,6 +101,11 @@ impl<'a> LayerFilter<'a> {
         self.statics
             .get(index as usize)
             .is_none_or(|wall| wall.interacts_with(self.layer, self.mask))
+    }
+
+    /// The shape at `index`, or `None` for a bare grid.
+    fn shape_at(&self, index: u32) -> Option<Shape> {
+        self.statics.get(index as usize).map(StaticBody::shape)
     }
 }
 
@@ -148,6 +153,22 @@ impl Slider {
         filter: LayerFilter<'_>,
     ) -> MoveResult {
         slide_with(&mut self.ids, grid, start, delta, max_slides, Some(&filter))
+    }
+
+    /// Slide a box against statics that may be boxes or vertical capsules.
+    ///
+    /// The all-box path keeps the original axis-aligned slide; this one is for a
+    /// space that actually contains a capsule. Broad phase is still the static
+    /// AABB grid, while the narrow phase dispatches on both shapes.
+    pub fn slide_filtered_shapes(
+        &mut self,
+        grid: &Grid,
+        start: Aabb,
+        delta: [i64; 3],
+        max_slides: u8,
+        filter: LayerFilter<'_>,
+    ) -> MoveResult {
+        box_shape_slide_with(&mut self.ids, grid, start, delta, max_slides, &filter)
     }
 
     /// Slide a vertical capsule through the same static grid.
@@ -317,7 +338,15 @@ fn capsule_slide_with(
             let Some(obstacle) = grid.get(id) else {
                 continue;
             };
-            let Some((t, normal)) = capsule_toi(pos, capsule, remaining, &obstacle) else {
+            let wall_shape = filter.shape_at(id).unwrap_or(Shape::Box);
+            let Some((t, normal)) = static_toi(
+                Shape::Capsule(capsule),
+                &before,
+                pos,
+                remaining,
+                &obstacle,
+                wall_shape,
+            ) else {
                 continue;
             };
             if best.is_none_or(|(best_t, _, _)| t < best_t) {
@@ -336,8 +365,20 @@ fn capsule_slide_with(
         for (slot, delta) in pos.iter_mut().zip(remaining) {
             *slot += delta * t;
         }
-        let (dist, normal_now) =
-            capsule_box(pos, capsule, &grid.get(best.unwrap().1 as u32).unwrap());
+        let id = best.unwrap().1 as u32;
+        let obstacle = grid.get(id).unwrap();
+        let mover_box = capsule.aabb([
+            pos[0].round() as i64,
+            pos[1].round() as i64,
+            pos[2].round() as i64,
+        ]);
+        let (dist, normal_now) = static_gap(
+            Shape::Capsule(capsule),
+            &mover_box,
+            pos,
+            &obstacle,
+            filter.shape_at(id).unwrap_or(Shape::Box),
+        );
         let push = SKIN_MM as f64 - dist;
         if push != 0.0 {
             for (slot, normal) in pos.iter_mut().zip(normal_now) {
@@ -380,6 +421,162 @@ fn capsule_slide_with(
     }
 }
 
+fn aabb_center_f64(aabb: &Aabb) -> [f64; 3] {
+    let center = aabb.center();
+    [center[0] as f64, center[1] as f64, center[2] as f64]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn negative(normal: [f64; 3]) -> [f64; 3] {
+    [-normal[0], -normal[1], -normal[2]]
+}
+
+/// Signed gap and normal from the static box toward the mover.
+///
+/// Positive is a gap, zero is flush, negative is overlap. Box-box uses the
+/// cheapest axis, exactly like [`Aabb::separation`]; a capsule side uses the
+/// rounded closest-point distance.
+pub(crate) fn static_gap(
+    mover_shape: Shape,
+    mover_box: &Aabb,
+    mover_center: [f64; 3],
+    wall_box: &Aabb,
+    wall_shape: Shape,
+) -> (f64, [f64; 3]) {
+    match (mover_shape, wall_shape) {
+        (Shape::Box, Shape::Box) => box_box_gap(mover_box, wall_box),
+        (Shape::Box, Shape::Capsule(wall_capsule)) => {
+            let (gap, normal) = capsule_box(aabb_center_f64(wall_box), wall_capsule, mover_box);
+            (gap, negative(normal))
+        }
+        (Shape::Capsule(mover_capsule), Shape::Box) => {
+            capsule_box(mover_center, mover_capsule, wall_box)
+        }
+        (Shape::Capsule(mover_capsule), Shape::Capsule(wall_capsule)) => capsule_capsule_distance(
+            mover_center,
+            mover_capsule,
+            aabb_center_f64(wall_box),
+            wall_capsule,
+        ),
+    }
+}
+
+/// Signed gap between two boxes and the normal from `wall` toward `mover`.
+fn box_box_gap(mover: &Aabb, wall: &Aabb) -> (f64, [f64; 3]) {
+    let mut separated = false;
+    let mut gap = i64::MIN;
+    let mut normal = [0.0; 3];
+    for axis in 0..3 {
+        let overlap = mover.max[axis].min(wall.max[axis]) - mover.min[axis].max(wall.min[axis]);
+        if overlap <= 0 {
+            separated = true;
+            if overlap > gap {
+                gap = overlap;
+                normal = [0.0; 3];
+                let sign = if mover.center()[axis] <= wall.center()[axis] {
+                    -1.0
+                } else {
+                    1.0
+                };
+                normal[axis] = sign;
+            }
+        }
+    }
+    if separated {
+        return (gap as f64, normal);
+    }
+    let mut depth = i64::MAX;
+    let mut axis_best = 0usize;
+    for axis in 0..3 {
+        let overlap = mover.max[axis].min(wall.max[axis]) - mover.min[axis].max(wall.min[axis]);
+        if overlap < depth {
+            depth = overlap;
+            axis_best = axis;
+        }
+    }
+    normal[axis_best] = if mover.center()[axis_best] <= wall.center()[axis_best] {
+        -1.0
+    } else {
+        1.0
+    };
+    (-(depth as f64), normal)
+}
+
+/// Earliest time a mover reaches the static shape, and the normal from the
+/// static body toward the mover.
+fn static_toi(
+    mover_shape: Shape,
+    start_box: &Aabb,
+    start_center: [f64; 3],
+    delta: [f64; 3],
+    wall_box: &Aabb,
+    wall_shape: Shape,
+) -> Option<(f64, [f64; 3])> {
+    match (mover_shape, wall_shape) {
+        (Shape::Box, Shape::Box) => {
+            let step = [
+                delta[0].round() as i64,
+                delta[1].round() as i64,
+                delta[2].round() as i64,
+            ];
+            let t = sweep_toi(start_box, step, wall_box)? as f64;
+            let at = start_box.translated([
+                (delta[0] * t).round() as i64,
+                (delta[1] * t).round() as i64,
+                (delta[2] * t).round() as i64,
+            ]);
+            let (_, normal) = box_box_gap(&at, wall_box);
+            let approach = dot(delta, normal);
+            (approach < -1.0e-9).then_some((t, normal))
+        }
+        (Shape::Capsule(capsule), Shape::Box) => {
+            capsule_toi(start_center, capsule, delta, wall_box)
+        }
+        (Shape::Capsule(capsule), Shape::Capsule(wall_capsule)) => capsule_capsule_toi(
+            start_center,
+            capsule,
+            aabb_center_f64(wall_box),
+            wall_capsule,
+            delta,
+        ),
+        (Shape::Box, Shape::Capsule(_)) => {
+            let delta_f = delta;
+            let mut t = 0.0f64;
+            for _ in 0..24 {
+                let at = start_box.translated([
+                    (delta_f[0] * t).round() as i64,
+                    (delta_f[1] * t).round() as i64,
+                    (delta_f[2] * t).round() as i64,
+                ]);
+                let center = aabb_center_f64(&at);
+                let (gap, normal) = static_gap(Shape::Box, &at, center, wall_box, wall_shape);
+                let approach = dot(delta_f, normal);
+                if gap <= SKIN_MM as f64 {
+                    if approach < -1.0e-9 {
+                        return Some((t, normal));
+                    }
+                    return None;
+                }
+                if approach >= -1.0e-9 {
+                    return None;
+                }
+                let dt = (gap - SKIN_MM as f64) / -approach;
+                if dt <= 1.0e-9 {
+                    return Some((t, normal));
+                }
+                t += dt;
+                if t >= 1.0 {
+                    return None;
+                }
+            }
+            None
+        }
+    }
+}
+
 fn capsule_depenetrate(
     ids: &mut Vec<u32>,
     grid: &Grid,
@@ -404,7 +601,13 @@ fn capsule_depenetrate(
             let Some(obstacle) = grid.get(id) else {
                 continue;
             };
-            let (dist, normal) = capsule_box(*pos, capsule, &obstacle);
+            let (dist, normal) = static_gap(
+                Shape::Capsule(capsule),
+                &boxed,
+                *pos,
+                &obstacle,
+                filter.shape_at(id).unwrap_or(Shape::Box),
+            );
             if dist < SKIN_MM as f64 && worst.is_none_or(|(best, _)| dist < best) {
                 worst = Some((dist, normal));
             }
@@ -416,6 +619,178 @@ fn capsule_depenetrate(
         for (slot, normal) in pos.iter_mut().zip(normal) {
             *slot += normal * push;
         }
+        pushed += push.round() as i64;
+    }
+    pushed
+}
+
+fn box_shape_slide_with(
+    ids: &mut Vec<u32>,
+    grid: &Grid,
+    start: Aabb,
+    delta: [i64; 3],
+    max_slides: u8,
+    filter: &LayerFilter,
+) -> MoveResult {
+    let mut pos = start;
+    let mut remaining = delta;
+    let mut slides = 0u8;
+    let mut hit = false;
+    let mut pushed_mm = box_shape_depenetrate(ids, grid, &mut pos, filter, 4);
+
+    while slides < max_slides && remaining != [0, 0, 0] {
+        let destination = pos.translated(remaining);
+        let swept = pos.union(&destination).expanded(SKIN_MM * 2 + 1);
+        grid.query_into(swept, ids);
+        let center = aabb_center_f64(&pos);
+        let mut best: Option<(f64, usize, [f64; 3])> = None;
+        for &id in ids.iter() {
+            if !filter.allows(id) {
+                continue;
+            }
+            let Some(obstacle) = grid.get(id) else {
+                continue;
+            };
+            let wall_shape = filter.shape_at(id).unwrap_or(Shape::Box);
+            let remaining_f = [
+                remaining[0] as f64,
+                remaining[1] as f64,
+                remaining[2] as f64,
+            ];
+            let Some((t, normal)) =
+                static_toi(Shape::Box, &pos, center, remaining_f, &obstacle, wall_shape)
+            else {
+                continue;
+            };
+            if best.is_none_or(|(best_t, _, _)| t < best_t) {
+                best = Some((t, id as usize, normal));
+            }
+        }
+
+        let Some((t, id, normal)) = best else {
+            // No positive contact. If the destination already overlaps a shaped
+            // static, remove the motion into it instead of walking through.
+            let mut blocked: Option<(f64, [f64; 3])> = None;
+            grid.query_into(destination, ids);
+            for &query_id in ids.iter() {
+                if !filter.allows(query_id) {
+                    continue;
+                }
+                let Some(obstacle) = grid.get(query_id) else {
+                    continue;
+                };
+                let wall_shape = filter.shape_at(query_id).unwrap_or(Shape::Box);
+                let center = aabb_center_f64(&destination);
+                let (gap, normal) =
+                    static_gap(Shape::Box, &destination, center, &obstacle, wall_shape);
+                if gap < 0.0 && blocked.is_none_or(|(best, _)| gap < best) {
+                    blocked = Some((gap, normal));
+                }
+            }
+            if let Some((_, normal)) = blocked {
+                hit = true;
+                project_out(&mut remaining, normal);
+                slides += 1;
+                pushed_mm += box_shape_depenetrate(ids, grid, &mut pos, filter, 4);
+            } else {
+                pos = destination;
+                remaining = [0, 0, 0];
+            }
+            continue;
+        };
+
+        hit = true;
+        let step = [
+            (remaining[0] as f64 * t).round() as i64,
+            (remaining[1] as f64 * t).round() as i64,
+            (remaining[2] as f64 * t).round() as i64,
+        ];
+        if step == [0, 0, 0] {
+            project_out(&mut remaining, normal);
+            slides += 1;
+            continue;
+        }
+        pos = pos.translated(step);
+        for axis in 0..3 {
+            remaining[axis] -= step[axis];
+        }
+        let obstacle = grid.get(id as u32).unwrap();
+        let wall_shape = filter.shape_at(id as u32).unwrap_or(Shape::Box);
+        let center = aabb_center_f64(&pos);
+        let (gap, normal_now) = static_gap(Shape::Box, &pos, center, &obstacle, wall_shape);
+        let push = SKIN_MM as f64 - gap;
+        if push > 0.0 {
+            pos = pos.translated([
+                (normal_now[0] * push).round() as i64,
+                (normal_now[1] * push).round() as i64,
+                (normal_now[2] * push).round() as i64,
+            ]);
+            pushed_mm += push.round() as i64;
+        }
+        project_out(&mut remaining, normal_now);
+        slides += 1;
+        pushed_mm += box_shape_depenetrate(ids, grid, &mut pos, filter, 4);
+    }
+    pushed_mm += box_shape_depenetrate(ids, grid, &mut pos, filter, 4);
+    MoveResult {
+        from: start,
+        to: pos,
+        delta: [
+            pos.min[0] - start.min[0],
+            pos.min[1] - start.min[1],
+            pos.min[2] - start.min[2],
+        ],
+        slides,
+        pushed_mm,
+        hit,
+    }
+}
+
+fn project_out(remaining: &mut [i64; 3], normal: [f64; 3]) {
+    let into = remaining[0] as f64 * normal[0]
+        + remaining[1] as f64 * normal[1]
+        + remaining[2] as f64 * normal[2];
+    if into < 0.0 {
+        for axis in 0..3 {
+            remaining[axis] -= (into * normal[axis]).round() as i64;
+        }
+    }
+}
+
+fn box_shape_depenetrate(
+    ids: &mut Vec<u32>,
+    grid: &Grid,
+    pos: &mut Aabb,
+    filter: &LayerFilter,
+    passes: u8,
+) -> i64 {
+    let mut pushed = 0i64;
+    for _ in 0..passes {
+        grid.query_into(pos.expanded(SKIN_MM * 2 + 1), ids);
+        let center = aabb_center_f64(pos);
+        let mut worst: Option<(f64, [f64; 3])> = None;
+        for &id in ids.iter() {
+            if !filter.allows(id) {
+                continue;
+            }
+            let Some(obstacle) = grid.get(id) else {
+                continue;
+            };
+            let wall_shape = filter.shape_at(id).unwrap_or(Shape::Box);
+            let (gap, normal) = static_gap(Shape::Box, pos, center, &obstacle, wall_shape);
+            if gap < SKIN_MM as f64 && worst.is_none_or(|(best, _)| gap < best) {
+                worst = Some((gap, normal));
+            }
+        }
+        let Some((gap, normal)) = worst else {
+            break;
+        };
+        let push = SKIN_MM as f64 - gap;
+        *pos = pos.translated([
+            (normal[0] * push).round() as i64,
+            (normal[1] * push).round() as i64,
+            (normal[2] * push).round() as i64,
+        ]);
         pushed += push.round() as i64;
     }
     pushed

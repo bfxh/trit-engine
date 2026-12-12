@@ -1152,6 +1152,21 @@ impl Runtime {
                 let aabb = wall.aabb();
                 let centre = aabb.center();
                 let half = [aabb.half(0), aabb.half(1), aabb.half(2)];
+                let shape = match wall.shape() {
+                    Shape::Box => ShapeSpec::Box { half_mm: half },
+                    Shape::Capsule(capsule) => ShapeSpec::Capsule {
+                        radius_mm: capsule.radius_mm,
+                        half_height_mm: capsule.half_height_mm,
+                    },
+                };
+                let flags = match wall.shape() {
+                    Shape::Box => shape_hint::with_box(0, half),
+                    Shape::Capsule(capsule) => shape_hint::with_capsule(
+                        0,
+                        u32::try_from(capsule.radius_mm).unwrap_or(u32::MAX),
+                        u32::try_from(capsule.half_height_mm).unwrap_or(u32::MAX),
+                    ),
+                };
                 let previous = world.static_prev_aabb(wall.id());
                 let static_asset = world.static_asset(wall.id()).unwrap_or(0);
                 instances.push(InstanceSpec {
@@ -1170,8 +1185,8 @@ impl Runtime {
                         let centre = previous.center();
                         WorldPos::new(frame, Vec3Mm::new(centre[0], centre[1], centre[2]))
                     }),
-                    shape: Some(ShapeSpec::Box { half_mm: half }),
-                    flags: shape_hint::with_box(0, half),
+                    shape: Some(shape),
+                    flags,
                 });
             }
         }
@@ -1659,6 +1674,7 @@ mod tests {
             u16::MAX,
         );
         world.add_static_asset(1, Aabb::new([-20_000, -500, -500], [20_000, 500, 500]), 9);
+        world.add_static_capsule_asset(1, [0, 30_000, 0], Capsule::new(1_500, 2_500), 10);
         let runtime = Runtime::new(frames, camera, 0.022, 89.0).with_world(world);
 
         let specs = runtime.owned_instances(0);
@@ -1670,13 +1686,27 @@ mod tests {
                 half_height_mm: 12_000,
             })
         );
-        let wall = specs.iter().find(|spec| spec.id != body).expect("static");
-        assert_eq!(
-            wall.shape,
-            Some(ShapeSpec::Box {
-                half_mm: [20_000, 500, 500],
+        let wall = specs
+            .iter()
+            .find(|spec| {
+                spec.shape
+                    == Some(ShapeSpec::Box {
+                        half_mm: [20_000, 500, 500],
+                    })
             })
-        );
+            .expect("static box");
+        assert_eq!(wall.asset, 9);
+        let capsule = specs
+            .iter()
+            .find(|spec| {
+                spec.shape
+                    == Some(ShapeSpec::Capsule {
+                        radius_mm: 1_500,
+                        half_height_mm: 2_500,
+                    })
+            })
+            .expect("static capsule");
+        assert_eq!(capsule.asset, 10);
     }
 
     fn key_event(frame_id: u64, text: &str) -> trit_view_adapter::InputEvent {
