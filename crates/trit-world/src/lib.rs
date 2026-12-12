@@ -35,7 +35,7 @@ pub use scene_file::{SceneError, SCENE_VERSION};
 pub use trit_sim::{interacts, Contact, ContactOther, StaticBox, LAYER_DEFAULT};
 use trit_sim::{Sim, SpaceStats, StepStats};
 use trit_spatial::{sweep_toi, Grid};
-pub use trit_spatial::{Aabb, Ray};
+pub use trit_spatial::{Aabb, Capsule, Ray, Shape};
 
 /// One side of a world query: a body id or a static box's insertion index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +148,9 @@ pub struct Body {
     pub mask: u16,
     /// Consecutive ticks this body asked to move and got nowhere.
     pub stuck_ticks: u32,
+    /// Collision shape. `half_mm` always mirrors its extents, so interpolation
+    /// and drawing do not have to branch on the shape.
+    pub shape: Shape,
     /// Package asset id this body draws with, or `0` for the frame default.
     ///
     /// The world stores an integer because it must not know a package, a file
@@ -157,8 +160,14 @@ pub struct Body {
 }
 
 impl Body {
-    /// The body as a box.
+    /// The body as an axis-aligned box.
+    ///
+    /// For a capsule this is its bounding box; the rounded narrow phase lives in
+    /// `trit-sim`, which is the only layer allowed to know the shape's geometry.
     pub fn aabb(&self) -> Aabb {
+        if let Shape::Capsule(capsule) = self.shape {
+            return capsule.aabb(self.center_mm);
+        }
         Aabb::new(
             [
                 self.center_mm[0] - self.half_mm[0],
@@ -1041,6 +1050,7 @@ impl World {
                 layer,
                 mask,
                 stuck_ticks: 0,
+                shape: Shape::Box,
                 asset,
             });
             zone.grid.insert(body);
@@ -1051,6 +1061,74 @@ impl World {
             .add_body_mass(id, body, velocity_mm_s, mass);
         self.sim.space_mut(zone).set_body_filter(id, layer, mask);
         id
+    }
+
+    /// Spawn a vertical capsule in `zone`.
+    ///
+    /// `center` is the capsule's centre (not its feet); `capsule.half_extents()`
+    /// becomes `Body::half_mm`, so every existing AABB consumer still sees a
+    /// correct bounding box while the solver uses the rounded shape.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_capsule_filtered_asset(
+        &mut self,
+        zone: u64,
+        center: [i64; 3],
+        capsule: Capsule,
+        velocity_mm_s: [i64; 3],
+        mass: u32,
+        layer: u16,
+        mask: u16,
+        asset: u64,
+    ) -> u64 {
+        let id = self.next_body;
+        self.next_body += 1;
+        let aabb = capsule.aabb(center);
+        {
+            let zone = self.zone_mut(zone);
+            zone.bodies.push(Body {
+                id,
+                half_mm: capsule.half_extents(),
+                center_mm: center,
+                prev_center_mm: center,
+                velocity_mm_s,
+                mass,
+                layer,
+                mask,
+                stuck_ticks: 0,
+                shape: Shape::Capsule(capsule),
+                asset,
+            });
+            zone.grid.insert(aabb);
+        }
+        self.sim
+            .space_mut(zone)
+            .add_capsule_mass(id, center, capsule, velocity_mm_s, mass);
+        self.sim.space_mut(zone).set_body_filter(id, layer, mask);
+        id
+    }
+
+    /// [`World::spawn_capsule_filtered_asset`] with no package asset.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_capsule_filtered(
+        &mut self,
+        zone: u64,
+        center: [i64; 3],
+        capsule: Capsule,
+        velocity_mm_s: [i64; 3],
+        mass: u32,
+        layer: u16,
+        mask: u16,
+    ) -> u64 {
+        self.spawn_capsule_filtered_asset(
+            zone,
+            center,
+            capsule,
+            velocity_mm_s,
+            mass,
+            layer,
+            mask,
+            0,
+        )
     }
 
     /// Remove a body from a zone.
@@ -1155,7 +1233,7 @@ impl World {
     /// body's sweep from the new box. A character controller uses it for a
     /// step-up, where the body really has climbed onto the step.
     pub fn teleport_body(&mut self, zone: u64, id: u64, center_mm: [i64; 3]) -> bool {
-        let aabb = {
+        let (aabb, shape) = {
             let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == zone) else {
                 return false;
             };
@@ -1164,9 +1242,15 @@ impl World {
             };
             body.center_mm = center_mm;
             body.prev_center_mm = center_mm;
-            body.aabb()
+            (body.aabb(), body.shape)
         };
-        self.sim.space_mut(zone).teleport_body(id, aabb)
+        match shape {
+            Shape::Capsule(capsule) => self
+                .sim
+                .space_mut(zone)
+                .teleport_capsule(id, center_mm, capsule),
+            Shape::Box => self.sim.space_mut(zone).teleport_body(id, aabb),
+        }
     }
 
     /// Change a body's half extents while keeping its feet at the same height.
@@ -1178,7 +1262,25 @@ impl World {
         if half_mm.iter().any(|extent| *extent < 0) {
             return false;
         }
-        let aabb = {
+        self.set_body_shape_keep_feet(zone, id, Shape::Box, half_mm)
+    }
+
+    /// Change a body's capsule while keeping its feet at the same height.
+    pub fn set_body_capsule_keep_feet(&mut self, zone: u64, id: u64, capsule: Capsule) -> bool {
+        self.set_body_shape_keep_feet(zone, id, Shape::Capsule(capsule), capsule.half_extents())
+    }
+
+    fn set_body_shape_keep_feet(
+        &mut self,
+        zone: u64,
+        id: u64,
+        shape: Shape,
+        half_mm: [i64; 3],
+    ) -> bool {
+        if half_mm.iter().any(|extent| *extent < 0) {
+            return false;
+        }
+        let (aabb, center) = {
             let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == zone) else {
                 return false;
             };
@@ -1186,12 +1288,19 @@ impl World {
                 return false;
             };
             let feet = body.center_mm[1] - body.half_mm[1];
+            body.shape = shape;
             body.half_mm = half_mm;
             body.center_mm[1] = feet + half_mm[1];
             body.prev_center_mm = body.center_mm;
-            body.aabb()
+            (body.aabb(), body.center_mm)
         };
-        self.sim.space_mut(zone).teleport_body(id, aabb)
+        match shape {
+            Shape::Capsule(capsule) => self
+                .sim
+                .space_mut(zone)
+                .teleport_capsule(id, center, capsule),
+            Shape::Box => self.sim.space_mut(zone).teleport_body(id, aabb),
+        }
     }
 
     /// Advance every zone by `dt_ns`, then rebuild its grid.

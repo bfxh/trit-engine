@@ -369,6 +369,15 @@ Boot ──► Running ──► Paused
 - **事务属于包层**：临时目录、`rename`、失败清理都在 `LevelPack::save`，`World` 不知道"包"这回事。非空目录拒绝是包的产品规则，不是文件系统事务的替代。
 - **没破的边**：`trit-world` 仍不依赖 `trit-runtime`；`LevelPack` 不解析场景内容之外的资源字节；`trit-check` 完全不知道 asset。
 
+## 7.30 M1.94 实际动了什么：形状属于几何，选择属于玩法
+
+- **`Shape` 在 L1，不在玩法层**：`trit-spatial` 定义 `Capsule` 与 `Shape`，`trit-sim` 是唯一实现圆角窄相位的层；`trit-game` 只挑"玩家用胶囊"，不实现距离场。求解器不知道“玩家”，几何不知道“角色”。
+- **世界存形状，不存规则**：`trit-world::Body.shape` 与 `half_mm` 一起走场景 v4；世界不做胶囊 vs body 的窄相位，也不决定胶囊该不该有摩擦。它只把形状交给求解器、把包络交给查询和绘制。
+- **胶囊的 body 通道是关闭的，不是近似的**：`swept_pass` / `resolve_pushes` / `observe_contacts` 见到胶囊就跳过。`trit-sim` 内部有一条明确边界：静态几何用真形状，body 对 body 仍只认盒子；不把圆角偷偷退回 AABB。
+- **存档版本在解析器里**：`trit-world 4` 的 shape token 只在 `scene_file` 解析；`WorldSet`、`LevelPack`、`Runtime` 都不知道 token 长什么样，v1–v3 的升级仍是一处。
+- **玩家状态仍不进世界**：`PlayerMotion`、蹲/站意图、台阶搜索都在 `trit-game`；世界只收到“换成这个胶囊/这个半长”，`Runtime` 仍不认识玩家。
+- **没破的边**：`trit-check` 仍只认 AABB（胶囊按包络保守判）；`trit-view-adapter` 的 `SceneFrame` 契约未改，渲染仍画包络盒；`trit-runtime` 不依赖 `trit-sim` 的形状。
+
 ## 8. 新增一个 crate 的清单
 
 1. 在 `crates/trit-runtime/tests/layers.rs` 的 `ALLOWED` 里加一行（写清它允许依赖谁）。

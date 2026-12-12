@@ -5,7 +5,7 @@
 //! the test.
 
 use trit_game::{PlayerController, PlayerInput, PlayerKeyMap, PlayerMotion};
-use trit_spatial::Aabb;
+use trit_spatial::{Aabb, Capsule, Shape};
 use trit_world::World;
 
 const DT: u64 = 1_000_000_000 / 120;
@@ -218,6 +218,33 @@ fn a_player_steps_onto_a_300_mm_lip_without_jumping() {
     );
     assert!(state.grounded);
     assert_eq!(state.motion, PlayerMotion::Walk);
+}
+
+#[test]
+fn a_player_is_a_capsule_and_crouch_shortens_the_segment() {
+    let (mut world, mut player) = floor_world();
+    assert_eq!(
+        player.state(&world).expect("body").shape,
+        Shape::Capsule(Capsule::new(150, 300))
+    );
+
+    tick(
+        &mut world,
+        &mut player,
+        PlayerInput::default().with_crouch(),
+    );
+    let crouched = player.state(&world).expect("body");
+    assert_eq!(crouched.half_mm, [150, 250, 150]);
+    assert_eq!(
+        crouched.shape,
+        Shape::Capsule(Capsule::new(150, 100)),
+        "500 mm capsule: radius 150, segment half-height 100"
+    );
+
+    tick(&mut world, &mut player, PlayerInput::default());
+    let standing = player.state(&world).expect("body");
+    assert_eq!(standing.half_mm, [150, 450, 150]);
+    assert_eq!(standing.shape, Shape::Capsule(Capsule::new(150, 300)));
 }
 
 #[test]

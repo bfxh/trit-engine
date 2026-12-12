@@ -79,8 +79,9 @@ body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0\nend\n",
     assert_eq!(world.ticks(), 3);
     assert_eq!(world.body_count(), 1);
     let upgraded = world.to_scene_text();
-    assert!(upgraded.starts_with("trit-world 3\n"), "{upgraded}");
+    assert!(upgraded.starts_with("trit-world 4\n"), "{upgraded}");
     assert!(upgraded.contains("zone 1\n"), "{upgraded}");
+    assert!(upgraded.contains(" 0 box\n"), "{upgraded}");
 }
 
 #[test]

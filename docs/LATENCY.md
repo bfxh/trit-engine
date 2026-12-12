@@ -3565,7 +3565,7 @@ crouch release under ceiling: half y 250 (still crouched: true)
 
 **测试账**：玩家 5 → 13 条（新增 300 mm 台阶、650 mm 净空蹲/站、跑比走快、持键连走、内建相机、纯逻辑相机、坡道、owned 持键循环），world 新增 3 条 `teleport_body` / 保脚底换高。全量默认 **486 → 505**、SQLite **491 → 510**（M1.91–M1.93 合计）。
 
-**缺口**：玩家仍是 AABB，不是胶囊；真胶囊/真斜面需要求解器新增形状，不能用盒子冒充。动画不在引擎里——引擎只给 `PlayerMotion`，clip、骨骼、混合属于视图层。
+**缺口**：这一刻玩家还是 AABB；M1.94 起玩家已是真胶囊，见 §5.72。动画仍不在引擎里——引擎只给 `PlayerMotion`，clip、骨骼、混合属于视图层。
 
 #### 5.70 M1.92：按住是一个值，相机跟随是一条运行时策略
 
@@ -3584,6 +3584,30 @@ crouch release under ceiling: half y 250 (still crouched: true)
 - **保存是临时的，不是半成品**：`LevelPack::save` 先写同级 `.<leaf>.tmp-<pid>-<nanos>`，场景与 manifest 全写完后，目标不存在或为空才 `rename(temp, root)`；任何失败清理 temp，目标保持原样。仍拒绝覆盖非空目录——那是"合并旧包"的产品决定，不是事务能解决的。
 - **实测**：三场景 12 body 的包 manifest **178 字节**，资产 id `crate=1` / `lamp=2`，缺资源 2 → 0，10 tick 后逐 body 相同；八场景 48 body 的场景文件 **4 287 字节**（v2 是 4 191，v3 每个 body 多一个 asset 字段）。
 - **缺口**：资源只到引用，包不复制字节、不做流式加载；manifest 还没有 v3；静态体还没有逐实体 asset；`rename` 不是 fsync 级持久性。
+
+#### 5.72 M1.94：胶囊是求解器形状，不是盒子的别名
+
+- **形状在 L1**：`trit-spatial` 新增 `Capsule { radius_mm, half_height_mm }` 与 `Shape { Box, Capsule }`。胶囊是竖直 Y 向线段加半径，AABB 半长恒为 `[r, half_height + r, r]`；`half_height = 0` 时退化成球，不能为负。
+- **窄相位是真正的距离场**：`capsule_box` 把胶囊看成线段，求线段到盒子的最近点，返回有符号距离和法线；线段点落进盒子时用 AABB 最便宜分离轴给出稳定的推开方向。`capsule_toi` 用保守推进（最多 24 次、目标间隙 1 mm），每步按当前法线算剩余距离与接近速度，永远不越过接触点，所以高速也不会穿薄墙。
+- **滑动与去穿透**：`capsule_slide_with` 循环最多 `max_slides`，命中后移到接触点、沿法线推到 1 mm skin、去掉剩余速度的法向分量，可沿墙滑；开始和结束各做最多 4 次去穿透，处理出生即重叠与角落挤压。`Slider::capsule_filtered` 是公开入口，宽相位仍用胶囊 AABB，窄相位才用圆角。
+- **求解器按形状分派**：`Mover.shape` 默认 `Box`；`add_capsule` / `add_capsule_mass` / `teleport_capsule` 建立胶囊 mover；`SpaceSim::step` 对 `Capsule` 走 `capsule_filtered`，对 `Box` 走原 `slide_filtered`，盒子路径逐位不变。
+- **AABB 的 body 对 body 通道对胶囊关闭**：`swept_pass` / `resolve_pushes` / `observe_contacts` 遇到任一侧是胶囊就跳过。拿盒子的接触去近似圆角会报出实际不存在的深度；宁可暂时没有胶囊-对-body 的接触，也不输出假接触。胶囊目前只与静态几何碰撞。
+- **World 存形状**：`Body.shape` 与 `half_mm` 并列，`half_mm` 永远镜像形状包络，插值与绘制不必分支；`spawn_capsule_filtered[_asset]` 建胶囊，`teleport_body` 按形状调 `teleport_capsule`，`set_body_capsule_keep_feet` 保脚底换胶囊（蹲/站）。
+- **场景 v4**：`SCENE_VERSION = 4`，头 `trit-world 4`，body 行 21 字段，末字段为 `box` 或 `capsule:<r>:<hh>`；token 必须与 half extents 一致，不一致是坏文件而不是猜。v1/v2/v3 的 19/20 字段仍读成盒子，下次保存写 v4。
+- **玩家是胶囊**：站立 `Capsule(150, 300)`（900 mm 高）、蹲伏 `Capsule(150, 100)`（500 mm 高），蹲/站分别走 `set_body_capsule_keep_feet`；`PlayerState.shape` 直接给出形状。`try_step_up` 仍是 AABB 几何查询，300 mm 台阶与 4 级坡的实测不变。
+- **实测**（`cargo run --release -p trit-game --example player_demo`）：
+
+```text
+fall: centre y 451, grounded true
+jump: peak centre y 1509 (+1058 mm), landed y 451
+walk: centre x 2849, front x 2999 (wall face 3000)
+step: centre y 751, feet y 301, motion Walk, x 2551
+ramp: 4 steps, centre x 4421, feet y 1201
+crouch: half y 250, motion Crouch
+```
+
+- **测试账**：sim +5（撞墙按半径停、落地在下半球、600 m/s 不穿 50 mm 薄墙、层过滤、100 mm 矮台阶上圆角外探 10 mm 而盒子会停在 850）、world +4（世界胶囊落地、v4 往返、v3 旧行仍是盒子、token 与半长不一致被拒）、game +1（站立/蹲伏形状），默认 **505 → 515**、SQLite **510 → 520**。
+- **缺口**：胶囊只对静态几何；胶囊对 body、胶囊接触事件、摩擦/冲量都没有。`trit-check` 仍把胶囊当 AABB，圆角外的空间可能被保守地判成重叠。`SceneFrame` 契约只有盒子，软件光栅画出来的仍是包络盒——物理是胶囊，画面还没跟上。没有胶囊斜面/台阶自动上台之外的贴地吸附。
 
 ## 6. 依据
 

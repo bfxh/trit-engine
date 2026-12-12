@@ -18,7 +18,7 @@
 //! other: the step is swept, so two boxes closing faster than their gap end the
 //! step touching instead of passing through (see [`SpaceSim::swept_pass`]).
 
-use trit_spatial::{sweep_toi_axis, Aabb, Grid};
+use trit_spatial::{sweep_toi_axis, Aabb, Capsule, Grid, Shape};
 
 use crate::{LayerFilter, MoveResult, Slider, SKIN_MM};
 
@@ -28,6 +28,7 @@ pub struct Mover {
     id: u64,
     body: Aabb,
     prev: Aabb,
+    shape: Shape,
     velocity_mm_s: [i64; 3],
     mass: u32,
     /// Collision category bits (which layers this body *is*).
@@ -51,6 +52,11 @@ impl Mover {
     /// Box as of the last completed step.
     pub fn body(&self) -> Aabb {
         self.body
+    }
+
+    /// Narrow-phase shape. The box is always the shape's bounding box.
+    pub fn shape(&self) -> Shape {
+        self.shape
     }
 
     /// Box before the last completed step, for swept checks.
@@ -408,6 +414,7 @@ impl SpaceSim {
             id,
             body,
             prev: body,
+            shape: Shape::Box,
             velocity_mm_s,
             mass,
             layer: LAYER_DEFAULT,
@@ -418,6 +425,71 @@ impl SpaceSim {
             last: empty,
         });
         self
+    }
+
+    /// Add a vertical capsule mover with mass 1.
+    ///
+    /// The stored box is the capsule's AABB, so grids, rendering and triggers
+    /// need no new case. The narrow phase uses the rounded shape.
+    pub fn add_capsule(
+        &mut self,
+        id: u64,
+        center: [i64; 3],
+        capsule: Capsule,
+        velocity_mm_s: [i64; 3],
+    ) -> &mut Self {
+        self.add_capsule_mass(id, center, capsule, velocity_mm_s, 1)
+    }
+
+    /// [`SpaceSim::add_capsule`] with an explicit mass.
+    pub fn add_capsule_mass(
+        &mut self,
+        id: u64,
+        center: [i64; 3],
+        capsule: Capsule,
+        velocity_mm_s: [i64; 3],
+        mass: u32,
+    ) -> &mut Self {
+        let body = capsule.aabb(center);
+        let empty = MoveResult {
+            from: body,
+            to: body,
+            delta: [0; 3],
+            slides: 0,
+            pushed_mm: 0,
+            hit: false,
+        };
+        self.movers.push(Mover {
+            id,
+            body,
+            prev: body,
+            shape: Shape::Capsule(capsule),
+            velocity_mm_s,
+            mass,
+            layer: LAYER_DEFAULT,
+            mask: u16::MAX,
+            asked: [0; 3],
+            blocked_ticks: 0,
+            plan: [0; 3],
+            last: empty,
+        });
+        self
+    }
+
+    /// Move a capsule and replace its shape in one teleport.
+    ///
+    /// Crouch/stand changes the segment length; the caller keeps the feet where
+    /// they are by computing the new centre.
+    pub fn teleport_capsule(&mut self, id: u64, center: [i64; 3], capsule: Capsule) -> bool {
+        if let Some(mover) = self.movers.iter_mut().find(|mover| mover.id == id) {
+            let body = capsule.aabb(center);
+            mover.body = body;
+            mover.prev = body;
+            mover.shape = Shape::Capsule(capsule);
+            true
+        } else {
+            false
+        }
     }
 
     /// Change a mover's velocity; the step applies it next tick.
@@ -549,13 +621,20 @@ impl SpaceSim {
             ..
         } = self;
         for mover in movers.iter_mut() {
-            mover.last = slider.slide_filtered(
-                grid,
-                mover.prev,
-                mover.plan,
-                max_slides,
-                LayerFilter::new(statics, mover.layer, mover.mask),
-            );
+            let filter = LayerFilter::new(statics, mover.layer, mover.mask);
+            mover.last = match mover.shape {
+                Shape::Box => {
+                    slider.slide_filtered(grid, mover.prev, mover.plan, max_slides, filter)
+                }
+                Shape::Capsule(capsule) => slider.capsule_filtered(
+                    grid,
+                    mover.prev.center(),
+                    capsule,
+                    mover.plan,
+                    max_slides,
+                    filter,
+                ),
+            };
             mover.body = mover.last.to;
             // A static eats the velocity it blocked, not just the millimetres.
             // Without this a body pressed against a wall keeps reporting speed it
@@ -616,7 +695,7 @@ impl SpaceSim {
         for (ia, ib) in self.mover_grid.pairs() {
             let a = &self.movers[ia as usize];
             let b = &self.movers[ib as usize];
-            if !a.interacts_with(b) {
+            if !a.interacts_with(b) || a.shape.is_capsule() || b.shape.is_capsule() {
                 continue;
             }
             let Some((depth, axis)) = a.body.contact(&b.body, eps) else {
@@ -644,6 +723,12 @@ impl SpaceSim {
         } = self;
         let mut ids = Vec::new();
         for mover in movers.iter() {
+            // Capsule contacts are not AABB contacts: the rounded shape can be
+            // flush while the box corner is not. Until there is a capsule narrow
+            // phase for observation, report nothing rather than a wrong depth.
+            if mover.shape.is_capsule() {
+                continue;
+            }
             grid.query_into(mover.body.expanded(reach), &mut ids);
             for &index in ids.iter() {
                 let Some(wall) = statics.get(index as usize) else {
@@ -721,7 +806,7 @@ impl SpaceSim {
             for (ia, ib) in pairs {
                 let (ia, ib) = (ia as usize, ib as usize);
                 let (a, b) = (&self.movers[ia], &self.movers[ib]);
-                if !a.interacts_with(b) {
+                if !a.interacts_with(b) || a.shape.is_capsule() || b.shape.is_capsule() {
                     continue;
                 }
                 let rel = [
@@ -858,7 +943,10 @@ impl SpaceSim {
             let mut any = false;
             for (ia, ib) in pairs {
                 let (ia, ib) = (ia as usize, ib as usize);
-                if !self.movers[ia].interacts_with(&self.movers[ib]) {
+                if !self.movers[ia].interacts_with(&self.movers[ib])
+                    || self.movers[ia].shape.is_capsule()
+                    || self.movers[ib].shape.is_capsule()
+                {
                     continue;
                 }
                 let (a, b) = (self.movers[ia].body, self.movers[ib].body);

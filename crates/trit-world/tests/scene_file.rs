@@ -157,7 +157,7 @@ body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0\nend\n";
 }
 
 #[test]
-fn version_one_migrates_to_version_three_and_keeps_empty_zones() {
+fn version_one_migrates_to_version_four_and_keeps_empty_zones() {
     let v1 = "trit-world 1\ncell_mm 2000\nticks 3\nnext 2 1 1\n\
 body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0\nend\n";
     let mut world = World::from_scene_text(v1).expect("v1 loads");
@@ -165,11 +165,11 @@ body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0\nend\n";
     assert_eq!(world.body_count(), 1);
 
     let upgraded = world.to_scene_text();
-    assert!(upgraded.starts_with("trit-world 3\n"), "{upgraded}");
+    assert!(upgraded.starts_with("trit-world 4\n"), "{upgraded}");
     assert!(upgraded.contains("zone 1\n"), "{upgraded}");
     assert_eq!(
         World::from_scene_text(&upgraded)
-            .expect("v3 loads")
+            .expect("v4 loads")
             .to_scene_text(),
         upgraded
     );
@@ -177,7 +177,7 @@ body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0\nend\n";
     // An empty zone has no body to imply it; version 3 keeps writing it explicitly.
     world.zone_mut(9);
     let with_empty = world.to_scene_text();
-    let loaded = World::from_scene_text(&with_empty).expect("v3 loads");
+    let loaded = World::from_scene_text(&with_empty).expect("v4 loads");
     assert!(loaded.zone(9).is_some(), "empty zone survived the save");
     assert_eq!(loaded.zone(9).expect("zone 9").bodies().len(), 0);
 }

@@ -34,7 +34,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-use trit_spatial::Aabb;
+use trit_spatial::{Aabb, Capsule, Shape};
 use trit_world::{Body, World};
 
 /// The layer a player body lives on.
@@ -276,11 +276,13 @@ pub struct PlayerState {
     pub grounded: bool,
     /// Current half extents (the y extent changes when crouching).
     pub half_mm: [i64; 3],
+    /// Collision shape; a player is a vertical capsule.
+    pub shape: Shape,
     /// Movement state for animation / HUD.
     pub motion: PlayerMotion,
 }
 
-/// A player box and the rules that turn [`PlayerInput`] into velocity.
+/// A player capsule and the rules that turn [`PlayerInput`] into velocity.
 #[derive(Clone, Debug)]
 pub struct PlayerController {
     zone: u64,
@@ -308,15 +310,21 @@ impl PlayerController {
     /// so it collides with ordinary level geometry but not with itself.
     pub fn spawn(world: &mut World, zone: u64, feet_mm: [i64; 3]) -> Self {
         let half_mm = DEFAULT_HALF_MM;
-        let aabb = Aabb::new(
-            feet_mm,
-            [
-                feet_mm[0] + 2 * half_mm[0],
-                feet_mm[1] + 2 * half_mm[1],
-                feet_mm[2] + 2 * half_mm[2],
-            ],
+        let capsule = capsule_for_half(half_mm);
+        let center = [
+            feet_mm[0] + half_mm[0],
+            feet_mm[1] + half_mm[1],
+            feet_mm[2] + half_mm[2],
+        ];
+        let body = world.spawn_capsule_filtered(
+            zone,
+            center,
+            capsule,
+            [0, 0, 0],
+            1,
+            PLAYER_LAYER,
+            WORLD_LAYER,
         );
-        let body = world.spawn_filtered(zone, aabb, [0, 0, 0], 1, PLAYER_LAYER, WORLD_LAYER);
         Self {
             zone,
             body,
@@ -429,6 +437,7 @@ impl PlayerController {
             velocity_mm_s: body.velocity_mm_s,
             grounded: self.probe_grounded(world, body),
             half_mm: body.half_mm,
+            shape: body.shape,
             motion: self.motion,
         })
     }
@@ -465,7 +474,11 @@ impl PlayerController {
         // the same floor answers. Standing is refused when the taller box would
         // enter a ceiling; the controller stays crouched instead of clipping.
         if input.crouch && !self.crouched {
-            if world.set_body_half_keep_feet(self.zone, self.body, self.crouch_half_mm) {
+            if world.set_body_capsule_keep_feet(
+                self.zone,
+                self.body,
+                capsule_for_half(self.crouch_half_mm),
+            ) {
                 self.crouched = true;
                 self.half_mm = self.crouch_half_mm;
                 body = self.body(world).expect("body survived resize");
@@ -483,7 +496,11 @@ impl PlayerController {
             if world
                 .overlaps_filtered(self.zone, proposed, PLAYER_LAYER, WORLD_LAYER)
                 .is_empty()
-                && world.set_body_half_keep_feet(self.zone, self.body, self.stand_half_mm)
+                && world.set_body_capsule_keep_feet(
+                    self.zone,
+                    self.body,
+                    capsule_for_half(self.stand_half_mm),
+                )
             {
                 self.crouched = false;
                 self.half_mm = self.stand_half_mm;
@@ -651,6 +668,16 @@ impl PlayerController {
         let hits = world.overlaps_filtered(self.zone, probe, PLAYER_LAYER, WORLD_LAYER);
         !hits.bodies.is_empty() || !hits.statics.is_empty()
     }
+}
+
+/// The capsule that has exactly this bounding box.
+///
+/// A vertical capsule's half extents are `[r, half_height + r, r]`, so the
+/// radius is the x extent and the segment half-height is the difference. Player
+/// authoring stays in half extents; only the solver sees the round shape.
+fn capsule_for_half(half: [i64; 3]) -> Capsule {
+    debug_assert_eq!(half[0], half[2], "a player capsule is round in plan");
+    Capsule::new(half[0], half[1] - half[0])
 }
 
 fn axis_speed(axis: i32, speed_mm_s: i64) -> i64 {

@@ -33,6 +33,86 @@
 
 use std::collections::{HashMap, HashSet};
 
+/// A vertical capsule, millimetres.
+///
+/// The segment runs along Y; `radius_mm` is the hemisphere radius and
+/// `half_height_mm` is half the cylindrical part *without* the caps. A standing
+/// player 900 mm tall with a 150 mm radius has `half_height_mm = 300`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capsule {
+    /// Hemisphere radius, millimetres.
+    pub radius_mm: i64,
+    /// Half the cylindrical section, excluding the two caps.
+    pub half_height_mm: i64,
+}
+
+impl Capsule {
+    /// A capsule with a positive radius and a non-negative segment half-length.
+    pub fn new(radius_mm: i64, half_height_mm: i64) -> Self {
+        assert!(radius_mm > 0, "capsule radius must be positive");
+        assert!(
+            half_height_mm >= 0,
+            "capsule half height must be non-negative"
+        );
+        Self {
+            radius_mm,
+            half_height_mm,
+        }
+    }
+
+    /// Bounding-box half extents.
+    pub fn half_extents(&self) -> [i64; 3] {
+        let half_y = self.half_height_mm + self.radius_mm;
+        [self.radius_mm, half_y, self.radius_mm]
+    }
+
+    /// The capsule's axis-aligned bounding box at `center`.
+    pub fn aabb(&self, center: [i64; 3]) -> Aabb {
+        let half = self.half_extents();
+        Aabb::new(
+            [
+                center[0] - half[0],
+                center[1] - half[1],
+                center[2] - half[2],
+            ],
+            [
+                center[0] + half[0],
+                center[1] + half[1],
+                center[2] + half[2],
+            ],
+        )
+    }
+}
+
+/// The collision shape of a body.
+///
+/// `Box` is the original shape; `Capsule` is opt-in, so every existing body
+/// keeps its old behaviour bit for bit. Both keep an AABB for broad phase,
+/// rendering, triggers and the checker; only the narrow phase differs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Shape {
+    /// Axis-aligned box.
+    #[default]
+    Box,
+    /// Vertical capsule.
+    Capsule(Capsule),
+}
+
+impl Shape {
+    /// The capsule, if this is one.
+    pub fn capsule(&self) -> Option<Capsule> {
+        match self {
+            Self::Capsule(capsule) => Some(*capsule),
+            Self::Box => None,
+        }
+    }
+
+    /// Whether this shape has a rounded narrow phase.
+    pub fn is_capsule(&self) -> bool {
+        matches!(self, Self::Capsule(_))
+    }
+}
+
 /// An axis-aligned box in integer millimetres, `min <= max` on every axis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Aabb {

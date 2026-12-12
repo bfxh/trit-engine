@@ -14,22 +14,23 @@ use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
 
-use trit_spatial::Aabb;
+use trit_spatial::{Aabb, Capsule, Shape};
 
 use crate::{Body, Platform, StaticBox, Trigger, World, WorldSet};
 
 const WORLD_HEADER_V1: &str = "trit-world 1";
 const WORLD_HEADER_V2: &str = "trit-world 2";
 const WORLD_HEADER_V3: &str = "trit-world 3";
+const WORLD_HEADER_V4: &str = "trit-world 4";
 
 /// Current world scene-text version written by [`World::to_scene_text`].
 ///
 /// Version 2 adds explicit `zone` records, so an empty zone (one with only a
 /// trigger or only a bounds rule) survives a save. Version 3 adds a per-body
-/// `asset` id (the last body field), so a level package can point one body at
-/// one asset. Versions 1 and 2 still load; bodies from those files get asset 0,
-/// and the next save writes version 3.
-pub const SCENE_VERSION: u32 = 3;
+/// `asset` id, so a level package can point one body at one asset. Version 4
+/// appends a shape token: `box` or `capsule:<radius>:<half-height>`. Versions
+/// 1-3 still load; their bodies are boxes, and the next save writes version 4.
+pub const SCENE_VERSION: u32 = 4;
 const SET_HEADER: &str = "trit-scenes 1";
 
 /// Why a scene file could not be read or written.
@@ -186,15 +187,65 @@ fn box_from_center(center: [i64; 3], half: [i64; 3], line: usize) -> Result<Aabb
     Ok(Aabb { min, max })
 }
 
+/// Read a body shape token and check it agrees with the stored half extents.
+///
+/// The half extents stay on the line for every older reader; the token only
+/// says whether those extents describe a box or a capsule. Disagreement is a
+/// corrupt file, not a shape to guess at.
+fn parse_shape(token: &str, half: [i64; 3], line: usize) -> Result<Shape, SceneError> {
+    if token == "box" {
+        return Ok(Shape::Box);
+    }
+    let Some(rest) = token.strip_prefix("capsule:") else {
+        return Err(parse_error(line, format!("unknown body shape `{token}`")));
+    };
+    let mut parts = rest.split(':');
+    let (Some(radius), Some(half_height), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(parse_error(line, format!("malformed capsule `{token}`")));
+    };
+    let radius: i64 = radius
+        .parse()
+        .map_err(|_| parse_error(line, format!("malformed capsule radius `{token}`")))?;
+    let half_height: i64 = half_height
+        .parse()
+        .map_err(|_| parse_error(line, format!("malformed capsule height `{token}`")))?;
+    if radius <= 0 || half_height < 0 {
+        return Err(parse_error(line, format!("capsule out of range `{token}`")));
+    }
+    let capsule = Capsule::new(radius, half_height);
+    if capsule.half_extents() != half {
+        return Err(parse_error(
+            line,
+            format!("capsule `{token}` does not match half extents {half:?}"),
+        ));
+    }
+    Ok(Shape::Capsule(capsule))
+}
+
 fn push_body(world: &mut World, zone: u64, body: Body) {
     let aabb = body.aabb();
+    let shape = body.shape;
+    let center = body.center_mm;
+    let velocity = body.velocity_mm_s;
+    let mass = body.mass;
+    let id = body.id;
     let zone_ref = world.zone_mut(zone);
     zone_ref.grid.insert(aabb);
     zone_ref.bodies.push(body);
-    world
-        .sim
-        .space_mut(zone)
-        .add_body_mass(body.id, aabb, body.velocity_mm_s, body.mass);
+    match shape {
+        Shape::Capsule(capsule) => {
+            world
+                .sim
+                .space_mut(zone)
+                .add_capsule_mass(id, center, capsule, velocity, mass);
+        }
+        Shape::Box => {
+            world
+                .sim
+                .space_mut(zone)
+                .add_body_mass(id, aabb, velocity, mass);
+        }
+    }
     world
         .sim
         .space_mut(zone)
@@ -219,7 +270,7 @@ impl World {
     /// body after a load cannot reuse a live id.
     pub fn to_scene_text(&self) -> String {
         let mut out = String::new();
-        let _ = writeln!(out, "{WORLD_HEADER_V3}");
+        let _ = writeln!(out, "{WORLD_HEADER_V4}");
         write_world_lines(self, &mut out);
         out
     }
@@ -230,10 +281,14 @@ impl World {
         let (line, header) = reader
             .next()
             .ok_or_else(|| parse_error(1, "empty scene file"))?;
-        if header != WORLD_HEADER_V1 && header != WORLD_HEADER_V2 && header != WORLD_HEADER_V3 {
+        if header != WORLD_HEADER_V1
+            && header != WORLD_HEADER_V2
+            && header != WORLD_HEADER_V3
+            && header != WORLD_HEADER_V4
+        {
             return Err(parse_error(
                 line,
-                format!("expected `{WORLD_HEADER_V1}`, `{WORLD_HEADER_V2}` or `{WORLD_HEADER_V3}`"),
+                format!("expected `{WORLD_HEADER_V1}` to `{WORLD_HEADER_V4}`"),
             ));
         }
         let world = parse_world(&mut reader, line)?;
@@ -355,9 +410,15 @@ fn write_world_lines(world: &World, out: &mut String) {
         .collect();
     bodies.sort_unstable_by_key(|(zone, body)| (*zone, body.id));
     for (zone, body) in bodies {
+        let shape = match body.shape {
+            Shape::Box => "box".to_string(),
+            Shape::Capsule(capsule) => {
+                format!("capsule:{}:{}", capsule.radius_mm, capsule.half_height_mm)
+            }
+        };
         let _ = writeln!(
             out,
-            "body {zone} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+            "body {zone} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {shape}",
             body.id,
             body.half_mm[0],
             body.half_mm[1],
@@ -508,10 +569,10 @@ fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World, SceneErro
                 world.zone_mut(id);
             }
             "body" => {
-                if fields.len() != 19 && fields.len() != 20 {
+                if !(19..=21).contains(&fields.len()) {
                     return Err(parse_error(
                         line,
-                        format!("expected 19 or 20 fields on `body`, found {}", fields.len()),
+                        format!("expected 19 to 21 fields on `body`, found {}", fields.len()),
                     ));
                 }
                 let zone = u64_at(&fields, 1, line, "zone")?;
@@ -542,6 +603,16 @@ fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World, SceneErro
                     i64_at(&fields, 13, line, "velocity y")?,
                     i64_at(&fields, 14, line, "velocity z")?,
                 ];
+                let asset = if fields.len() >= 20 {
+                    u64_at(&fields, 19, line, "asset")?
+                } else {
+                    0
+                };
+                let shape = if fields.len() == 21 {
+                    parse_shape(fields[20], half, line)?
+                } else {
+                    Shape::Box
+                };
                 let body = Body {
                     id,
                     half_mm: half,
@@ -552,11 +623,8 @@ fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World, SceneErro
                     layer: u16_at(&fields, 16, line, "layer")?,
                     mask: u16_at(&fields, 17, line, "mask")?,
                     stuck_ticks: u32_at(&fields, 18, line, "stuck ticks")?,
-                    asset: if fields.len() == 20 {
-                        u64_at(&fields, 19, line, "asset")?
-                    } else {
-                        0
-                    },
+                    shape,
+                    asset,
                 };
                 // Validate the box before mutating the world.
                 box_from_center(center, half, line)?;
