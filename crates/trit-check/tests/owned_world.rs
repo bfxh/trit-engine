@@ -99,14 +99,16 @@ fn a_body_at_rest_has_no_previous_position() {
 }
 
 #[test]
-fn a_thin_slab_is_checked_as_the_cube_that_fits_inside_it() {
-    // The adapter keeps the smallest half-extent; this is the documented
-    // limitation, pinned so it cannot change silently.
+fn a_thin_slab_keeps_all_three_half_extents() {
+    // The bridge used to fold every box into the cube of its smallest
+    // half-extent. A 1000 x 20 x 1000 slab became 20 x 20 x 20, so a body
+    // standing on its far edge was invisible.
     let mut world = World::new(2_000);
     let slab = Aabb::new([-500, 0, -500], [500, 20, 500]);
     world.spawn(1, slab, [0, 0, 0], 1);
     let bodies = bodies_of(&world);
-    assert_eq!(bodies[0].half_mm, 10);
+    assert_eq!(bodies[0].half_mm, [500, 10, 500]);
+    assert_eq!(bodies[0].aabb(), slab);
 }
 
 fn zoned_world(zones: u64, per_zone: i64) -> World {
@@ -212,7 +214,7 @@ fn the_world_bridge_carries_a_capsule_shape() {
         .iter()
         .find(|body| body.shape.is_capsule())
         .expect("the shape was lost at the bridge");
-    assert_eq!(capsule.half_mm, 150);
+    assert_eq!(capsule.half_mm, [150; 3]);
     let report = check_world(&world, None, &CheckConfig::default());
     assert_eq!(
         report.count(Kind::Interpenetration),

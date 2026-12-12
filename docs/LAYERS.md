@@ -111,7 +111,7 @@ Boot ──► Running ──► Paused
 
 - **渲染线程还在 `trit-swrast` 里面**（`RenderThread`），和逻辑同进程、同步提交。它解决的是"光栅别占循环"，不是进程隔离；真要分离得先把 `SceneFrame` 变成可跨进程的字节或共享内存。
 - **`trit-check` 认识 `trit-spatial` 的 `Grid`**：它需要宽相位来跑得动，这是"认识几何"，不是"认识动力学"。可以接受，但记在这里。
-- **`trit-check` 也认识 `trit-world` 了**（M1.64）：`check_world` 直接吃 `&World`。方向是 check → world（体检读世界），不是 runtime → check——`Runtime` 仍然不知道检查器存在，帧后的那一次调用属于调用方。代价是 check 的 `Body` 只有立方体半长，世界体的三轴半长被折成最小轴（低报重叠，见 §7.3）。
+- **`trit-check` 也认识 `trit-world` 了**（M1.64）：`check_world` 直接吃 `&World`。方向是 check → world（体检读世界），不是 runtime → check——`Runtime` 仍然不知道检查器存在，帧后的那一次调用属于调用方。代价是 M1.64 时 check 的 `Body` 只有立方体半长，世界体的三轴半长被折成最小轴（低报重叠，见 §7.3）；M1.103 起 check `Body` 也保留三轴半长。
 - **`trit-store` 和引擎同进程**：它默认不在帧内（快照是帧末的可选动作），但要"存储进程"还差一层 IPC。
 - **输入层只有"一帧输入"，没有设备线程模型**：`InputSource` 是拉取式（`poll(now_ns)`），谁在什么线程上采集、要不要自己的环形缓冲，都没定。真设备仍然走 `ViewBackend::drain_input` / `latest_pointer`；`trit-input` 目前服务于回放、脚本和测试。
 - **世界只有盒子，且串行**：没有球/胶囊/凸包/三角网格；8 个 zone 顺序 tick；网格每 tick 全量重建（128 体约 115 µs/tick，见 §5.41.4），没有睡眠体或脏区增量。
@@ -139,7 +139,7 @@ Boot ──► Running ──► Paused
 - **单向**：没有把检查结果写回世界的 API；检查器只观察。
 - **不变的部分**：七项判定一行未改，`check(&[Body], …)` 原样保留（M1.50 以来的调用方不受影响）。
 - **守门表**：`("trit-check", &["trit-spatial", "trit-world"])`；`Runtime` 的允许依赖不变，仍然不含 `trit-check`。
-- **两处折衷**：世界体的三轴半长折成最小轴（立方体检查器的固有近似）；两个 zone 同坐标时不报互穿，记 `cross_space_pairs`。
+- **两处折衷**：M1.64 时世界体的三轴半长折成最小轴（立方体检查器的固有近似；M1.103 起已去掉这一条）；两个 zone 同坐标时不报互穿，记 `cross_space_pairs`。
 
 ## 7.4 M1.65 实际动了什么：体检的形状与门槛
 
@@ -223,7 +223,7 @@ Boot ──► Running ──► Paused
 
 **这一轮没有新增 crate，也没有改依赖图**，改的是“体检看得见什么”：
 
-- `trit-check` 新增 `StaticBody { id, space, aabb }`：几何不属于 `Body`（没有质量/速度/tick），也不走 `Body` 的“三轴折最小轴”规则——门是 100 mm 薄的，折成立方体就查不出站在门里的箱子。
+- `trit-check` 新增 `StaticBody { id, space, aabb }`：几何不属于 `Body`（没有质量/速度/tick），也不走 `Body` 的“三轴折最小轴”规则——门是 100 mm 薄的，折成立方体就查不出站在门里的箱子。（M1.103 起 `Body` 也不再折，见 §7.39。）
 - 两个新判定 `static-overlap` / `static-pass-through`，不并进 `interpenetration`：窄相位不同、修法不同（墙不会让开）、读旧判定的人不该误以为墙也查过了。
 - 入口分成 `check_with(bodies, statics, …)` 与 `check(bodies, …)`（后者委托、语义不变）；世界侧 `statics_of(&World)`、`check_world`、`Checker`、`Gate` 都逐 zone 带几何；`Gate` 把几何重叠与 body 重叠一起算，所以“在墙里且一次没推”是 `unexplained`。
 - 多场景：`Scene::statics` + `with_statics` / `set_statics`（后者 `mark_dirty`），几何随场景加载/卸载，缓存不会在卸载后继续说“有 body 在墙里”。
@@ -404,7 +404,7 @@ Boot ──► Running ──► Paused
 ## 7.33 M1.97 实际动了什么：形状检查在 L3，窄相位不借求解器
 
 - **`Shape` 来自 L1 几何，不来自 L2**：`trit-check` 只依赖 `trit-spatial` 的 `Capsule` / `Shape`，不依赖 `trit-sim`。检查器的 `capsule_box_depth` / `capsule_capsule_depth` 是自己的实现；如果直接调求解器的私有 helper，求解器算错时体检会跟着一起错，第二双眼睛就没了。
-- **世界桥接只搬数据**：`bodies_of` / `Checker` 从 `trit_world::Body.shape` 复制形状；盒子仍按 `smallest_half` 折成内切立方体（既有限制不变），胶囊保留真半径/半高。世界不知道检查器存在，检查器不回写世界。
+- **世界桥接只搬数据**：`bodies_of` / `Checker` 从 `trit_world::Body.shape` 复制形状；盒子在 M1.97 时仍按 `smallest_half` 折成内切立方体（M1.103 起保留三轴半长），胶囊保留真半径/半高。世界不知道检查器存在，检查器不回写世界。
 - **包络用于粗筛和地面，形状用于窄相位**：`aabb()` 是胶囊的真包围盒，粗相位、越界、sunk/floating、扫掠粗筛都读它；只有“这两个东西到底叠没叠”才走线段距离。这样不会为了圆角正确而让粗相位漏 pair。
 - **`pass-through` 仍保守**：它问的是“这一 tick 有没有从另一侧穿过去”，扫掠仍按包络；圆角切过薄墙角可能多报一条。重叠判定已经精确，穿模判定仍是保守近似，这个差异写在 §5.75 的缺口里。
 - **没破的边**：`trit-check` 仍不依赖 `trit-sim` / `trit-game`；`trit-world` 仍不依赖 `trit-check`；`trit-runtime` 的帧循环仍不调用体检；`SceneFrame` 契约未改。
@@ -444,3 +444,12 @@ Boot ──► Running ──► Paused
 - **`Crossed` 是事件类，不是重叠类**：`StaticSweep` 与 `PassThrough` / `StaticPassThrough` 都表示“这一 tick 穿过去了”，终点是否重叠不影响它。`travel_mm` 对 sweep 是几何走的距离，对 body sweep 是首次接触前的位移；读法写在 §5.80。
 - **逐区过滤**：`record_sweeps` 接受 `only_zone`，所以 zone 1 的 sweep 不会把 zone 2 判脏；`Gate` 的逐区 `ZoneGate` 仍各自保留。
 - **构建配置不是引擎层**：`.cargo/config.toml` 的 E: 只影响 Windows 本地编译输出；CI 用环境变量覆盖，Linux 不受影响。`trit-check` 仍不依赖 `trit-sim` / `trit-game`，`trit-world` 不依赖 `trit-check`。
+
+
+## 7.39 M1.103 实际动了什么：L3 的 Body 与 L2 的三轴半长对齐
+
+- **同名同形，不是新契约**：`trit-check::Body.half_mm` 从 `i64` 改成 `[i64; 3]`，与 `trit-world::Body.half_mm` 同名同形。桥接只做复制，不再做 `smallest_half` 的语义变换；检查器仍不回写世界。
+- **`new` 保留旧形状**：`Body::new` 收一个值并展开成三个相等半长，旧的立方体调用逐位不变；需要三轴时用 `Body::new_box` 或 `with_half_extents`。这样 cube 是显式的方便构造，不是默认折叠。
+- **几何集中在 L1**：三轴包络仍由 `trit-spatial::Aabb` 表达，box-box 重叠仍用 `Aabb::penetration`，盒-胶囊扫掠仍用 L3 自己的距离函数；没有把 `trit-sim` 的窄相位搬进检查器。`trit-check` 仍只依赖 `trit-spatial` 和 `trit-world` 的只读数据。
+- **诊断尺度随形状走**：`tunneling_half_mm` 对盒子取三轴最小值，对胶囊取半径；`widest_half_mm` 仍取包络最大半长服务宽相位。两个数继续各管一件事，没有合成一个“平均半长”。
+- **没破的边**：`trit-world` 不依赖 `trit-check`；`trit-runtime` 的帧循环不调用体检；`trit-check` 不依赖 `trit-sim` / `trit-game`；场景格式、`SceneFrame` 契约、LSSMJ 的 flags hint 都未改。

@@ -122,13 +122,13 @@ pub struct Body {
     pub center_mm: Point,
     /// Centre at the previous simulation step, if the body moved.
     pub prev_center_mm: Option<Point>,
-    /// Half extent of the fallback cube, millimetres.
+    /// Half extents on x, y and z, millimetres.
     ///
-    /// For boxes this is the real half extent. For capsules it is the radius:
-    /// the rounded shape's true envelope comes from [`Body::shape`], and every
-    /// broad phase/ground/bounds test below asks [`Body::aabb`] instead of
-    /// rebuilding a cube from this field.
-    pub half_mm: i64,
+    /// For boxes these are the real half extents; a 300 x 900 x 300 prop is no
+    /// longer folded into a 300 mm cube. For capsules all three entries follow
+    /// the radius: the rounded shape's true envelope comes from [`Body::shape`],
+    /// and every broad phase/ground/bounds test below asks [`Body::aabb`].
+    pub half_mm: [i64; 3],
     /// Collision category bits.
     pub layer: u16,
     /// Collision mask bits: which layers this body reacts to.
@@ -140,22 +140,39 @@ pub struct Body {
 impl Body {
     /// A body with no motion history.
     pub fn new(id: u64, space: u64, center_mm: Point, half_mm: i64) -> Self {
+        let half = half_mm.max(0);
+        Self::new_box(id, space, center_mm, [half, half, half])
+    }
+
+    /// A box with a different half extent on each axis.
+    ///
+    /// Negative extents are clamped to zero at construction, so a malformed
+    /// caller cannot build an inverted envelope.
+    pub fn new_box(id: u64, space: u64, center_mm: Point, half_mm: [i64; 3]) -> Self {
         Self {
             id,
             space,
             center_mm,
             prev_center_mm: None,
-            half_mm,
+            half_mm: half_mm.map(|half| half.max(0)),
             layer: 1,
             mask: u16::MAX,
             shape: Shape::Box,
         }
     }
 
+    /// Replace a box's three half extents without touching its motion history.
+    ///
+    /// A capsule ignores this: [`Body::with_capsule`] owns its envelope.
+    pub fn with_half_extents(mut self, half_mm: [i64; 3]) -> Self {
+        self.half_mm = half_mm.map(|half| half.max(0));
+        self
+    }
+
     /// Make this body a vertical capsule. `half_mm` follows the radius, while
     /// [`Body::aabb`] and the narrow phase use the rounded shape.
     pub fn with_capsule(mut self, capsule: Capsule) -> Self {
-        self.half_mm = capsule.radius_mm;
+        self.half_mm = [capsule.radius_mm.max(0); 3];
         self.shape = Shape::Capsule(capsule);
         self
     }
@@ -190,7 +207,13 @@ impl Body {
     fn aabb_at(&self, center: Point) -> Aabb {
         let at = [center.x, center.y, center.z];
         match self.shape {
-            Shape::Box => Aabb::cube(at, self.half_mm.max(0)),
+            Shape::Box => {
+                let half = self.half_mm;
+                Aabb::new(
+                    [at[0] - half[0], at[1] - half[1], at[2] - half[2]],
+                    [at[0] + half[0], at[1] + half[1], at[2] + half[2]],
+                )
+            }
             Shape::Capsule(capsule) => capsule.aabb(at),
         }
     }
@@ -206,16 +229,17 @@ impl Body {
         aabb.half(0).max(aabb.half(1)).max(aabb.half(2))
     }
 
-    /// Half the body's narrow horizontal width, for the tunneling threshold.
+    /// Half the body's narrowest width, for the tunneling threshold.
     ///
     /// A capsule is 300 mm wide and 900 mm tall; using the envelope's tallest
     /// half would let a 600 mm step pass the width test even though it can skip
-    /// a thin wall. The broad-phase cell size still uses
+    /// a thin wall. A box uses the smallest of its three extents for the same
+    /// reason. The broad-phase cell size still uses
     /// [`Body::widest_half_mm`] — this one is only the "one body width per tick"
     /// diagnostic.
     fn tunneling_half_mm(&self) -> i64 {
         match self.shape {
-            Shape::Box => self.half_mm.max(0),
+            Shape::Box => self.half_mm[0].min(self.half_mm[1]).min(self.half_mm[2]),
             Shape::Capsule(capsule) => capsule.radius_mm,
         }
     }
@@ -734,9 +758,9 @@ pub fn check(bodies: &[Body], camera: Option<&Camera>, config: &CheckConfig) -> 
 /// Geometry gets its own two kinds ([`Kind::StaticOverlap`],
 /// [`Kind::StaticPassThrough`]) rather than being mixed into the body pair checks:
 /// the narrow phase is different (a static keeps its three half extents, a body
-/// is a cube or a vertical capsule), the failure means something different, and a
-/// caller reading `interpenetration x0` should not have to wonder whether walls
-/// were included.
+/// is a three-axis box or a vertical capsule), the failure means something
+/// different, and a caller reading `interpenetration x0` should not have to
+/// wonder whether walls were included.
 pub fn check_with(
     bodies: &[Body],
     statics: &[StaticBody],
@@ -1247,7 +1271,7 @@ fn pair_sweep_toi(
             swept_capsule_box_toi(prev, delta, capsule, &other.aabb_at(other_prev))
         }
         (Shape::Box, Shape::Capsule(capsule)) => {
-            let half = mover.half_mm.max(0) as f64;
+            let half = mover.half_mm.map(|half| half.max(0) as f64);
             let capsule_center = [
                 other_prev.x as f64,
                 other_prev.y as f64,
@@ -1255,8 +1279,16 @@ fn pair_sweep_toi(
             ];
             let reach = capsule.radius_mm as f64;
             swept_distance_toi(prev, delta, |center| {
-                let min = [center[0] - half, center[1] - half, center[2] - half];
-                let max = [center[0] + half, center[1] + half, center[2] + half];
+                let min = [
+                    center[0] - half[0],
+                    center[1] - half[1],
+                    center[2] - half[2],
+                ];
+                let max = [
+                    center[0] + half[0],
+                    center[1] + half[1],
+                    center[2] + half[2],
+                ];
                 capsule_box_axis_distance(capsule_center, capsule, min, max) - reach
             })
         }
@@ -1506,6 +1538,66 @@ mod tests {
     fn capsule(id: u64, x: i64, y: i64, z: i64, radius: i64, half_height: i64) -> Body {
         Body::new(id, 1, Point::new(x, y, z), radius)
             .with_capsule(Capsule::new(radius, half_height))
+    }
+
+    #[test]
+    fn a_tall_box_is_checked_at_its_real_height() {
+        // The old checker folded this into a 50 mm cube centred at y = 500,
+        // so a 20 mm cube at y = 800 was reported clean. The real box spans
+        // y = 0..1000 and shares 30 mm of x with it.
+        let tall = Body::new_box(1, 1, Point::new(0, 500, 0), [50, 500, 50]);
+        let other = cube(2, 40, 800, 0, 20);
+        let report = check(&[tall, other], None, &CheckConfig::default());
+        assert_eq!(
+            report.count(Kind::Interpenetration),
+            1,
+            "{}",
+            report.summary()
+        );
+        let finding = report
+            .findings()
+            .iter()
+            .find(|f| f.kind == Kind::Interpenetration)
+            .expect("interpenetration");
+        assert_eq!(finding.amount_mm, 30);
+    }
+
+    #[test]
+    fn a_tall_box_inside_static_geometry_is_not_folded_into_a_cube() {
+        // The same body against a static cube at y = 800: the old cube-shaped
+        // body stopped at y = 550 and missed the wall entirely.
+        let tall = Body::new_box(1, 1, Point::new(0, 500, 0), [50, 500, 50]);
+        let wall = StaticBody::new(9, 1, Aabb::cube([40, 800, 0], 20));
+        let report = check_with(&[tall], &[wall], None, &CheckConfig::default());
+        assert_eq!(report.count(Kind::StaticOverlap), 1, "{}", report.summary());
+        let finding = report
+            .findings()
+            .iter()
+            .find(|f| f.kind == Kind::StaticOverlap)
+            .expect("static overlap");
+        assert_eq!(finding.amount_mm, 30);
+    }
+
+    #[test]
+    fn a_tall_box_sweep_reaches_a_capsule_a_cube_would_miss() {
+        // The box moves 600 mm along x. Its real y span is 0..1000, which
+        // contains the capsule segment at 700..900; a 50 mm cube centred at
+        // y = 500 would pass underneath without touching.
+        let mover = Body::new_box(1, 1, Point::new(600, 500, 0), [50, 500, 50])
+            .moved_from(Point::new(0, 500, 0));
+        let still = capsule(2, 400, 800, 0, 50, 100);
+        let report = check(&[mover, still], None, &CheckConfig::default());
+        assert_eq!(report.count(Kind::PassThrough), 1, "{}", report.summary());
+        let finding = report
+            .findings()
+            .iter()
+            .find(|f| f.kind == Kind::PassThrough)
+            .expect("pass-through");
+        assert!(
+            (295..=305).contains(&finding.amount_mm),
+            "{}",
+            finding.amount_mm
+        );
     }
 
     #[test]

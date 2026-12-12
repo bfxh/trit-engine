@@ -399,7 +399,7 @@ impl Checker {
 fn push_zone(zone: &Zone, out: &mut Vec<Body>) {
     for body in zone.bodies() {
         let center = Point::new(body.center_mm[0], body.center_mm[1], body.center_mm[2]);
-        let mut checked = Body::new(body.id, zone.id(), center, smallest_half(body.half_mm))
+        let mut checked = Body::new_box(body.id, zone.id(), center, body.half_mm)
             .with_filter(body.layer, body.mask);
         if let Some(capsule) = body.shape.capsule() {
             checked = checked.with_capsule(capsule);
@@ -413,10 +413,6 @@ fn push_zone(zone: &Zone, out: &mut Vec<Body>) {
         }
         out.push(checked);
     }
-}
-
-fn smallest_half(half_mm: [i64; 3]) -> i64 {
-    half_mm[0].min(half_mm[1]).min(half_mm[2])
 }
 
 fn push_zone_statics(zone: &Zone, out: &mut Vec<StaticBody>) {

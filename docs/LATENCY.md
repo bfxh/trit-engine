@@ -2698,7 +2698,7 @@ frame 8333333
 
 ### 5.42.2 两处必须写在纸上的不精确
 
-1. **`trit-check::Body` 是立方体，世界体是三轴半长**。adapter 取三轴最小半长——薄板被当成"能塞进去的那个立方体"，方向是**低报**重叠而不是凭空造一个。测试 `a_thin_slab_is_checked_as_the_cube_that_fits_inside_it` 把这个行为钉住，改它会红。
+1. **`trit-check::Body` 是立方体，世界体是三轴半长**。adapter 取三轴最小半长——薄板被当成"能塞进去的那个立方体"，方向是**低报**重叠而不是凭空造一个。测试 `a_thin_slab_is_checked_as_the_cube_that_fits_inside_it` 把这个行为钉住，改它会红。（M1.103 已改：`Body` 保留三轴半长，测试改为 `a_thin_slab_keeps_all_three_half_extents`，见 §5.81。）
 2. **zone id 就是 space**。两个 zone 在同一坐标上不会被当成互穿，而是记进 `cross_space_pairs`——这是 M1.53 多场景语义的直接延续，不是这一层的新规则。
 
 ### 5.42.3 实测（`cargo run --release -p trit-runtime --example world_health_demo`）
@@ -2722,7 +2722,7 @@ demo 里每个缺陷都 `assert`，干净档也 `assert!(health.is_clean())`。W
 ### 5.42.5 缺口
 
 - **每帧一个 `Vec`**：`bodies_of` 全量分配，没有复用的缓冲；74 µs 里至少一半是它。
-- **立方体近似**：见 §5.42.2，薄板/长条会低报。
+- **立方体近似**：见 §5.42.2，薄板/长条会低报。（M1.103 已补：检查体保留三轴半长，见 §5.81。）
 - **没有 tick 前的入口**：想抓"求解器修之前"的状态，目前只能自己在 `world_mut()` 前手动调一次，没有 `pre_tick` 钩子。
 - **检查不进渲染线程**：`check_world` 跑在调用方线程，帧后的几十 µs 算在循环账上；要藏起来得给它一个自己的线程，没做。
 
@@ -2844,7 +2844,7 @@ Windows 复跑（同一 demo）：37 体 Gate **1.11 µs/tick**、同一份 chec
 - **Gate 是历史，不是快照**：一个出生即重叠的堆会在头几 tick 记下 `residual`，之后即使全 `clean`，`is_ok()` 仍为 false。这是闸门该有的行为（一次失败就是失败），但别拿它当"当前世界健康"的读数——那是 `Checker`。
 - **Gate 每 tick 全量体检**：1.1–1.2× 单次 check 的开销，只适合 CI/调试；线上仍用 `Checker::observe_next` 轮转。
 - **n=10 的堆仍要 4 tick 才收敛**：Jacobi 的扩散速度与链长成正比。再压下去要么提高默认轮数（16 已经够），要么加松弛因子——没有证据需要，先记着。
-- **仍是立方体近似**：Gate 的深度上限受 `Body` 单一半长限制，与 §5.42.2 同一个缺口。
+- **仍是立方体近似**：Gate 的深度上限受 `Body` 单一半长限制，与 §5.42.2 同一个缺口。（M1.103 已补：Gate 的检查体也保留三轴半长，见 §5.81。）
 
 ## 5.45 M1.67：体检器不该接别人递来的账本
 
@@ -3657,11 +3657,11 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
 
 #### 5.75 M1.97：体检也认识胶囊，但保持第二双眼睛
 
-- **形状进检查体，不进求解器**：`trit-check::Body` 多一个 `shape: Shape`，默认 `Box`；`with_capsule` 只换窄相位，不改位置、速度或层。`aabb()` 对盒子仍是 `half_mm` 立方体，对胶囊用 `Capsule::half_extents()` 的真包络；地面、越界、粗相位、扫掠粗筛都读这个包络。
+- **形状进检查体，不进求解器**：`trit-check::Body` 多一个 `shape: Shape`，默认 `Box`；`with_capsule` 只换窄相位，不改位置、速度或层。`aabb()` 对盒子在 M1.97 时仍是 `half_mm` 立方体（M1.103 起按三轴半长），对胶囊用 `Capsule::half_extents()` 的真包络；地面、越界、粗相位、扫掠粗筛都读这个包络。
 - **胶囊对盒**：`capsule_box_depth` 把竖直胶囊看成一条线段，算线段到 AABB 的最近距离 `d`，深度是 `radius - d`。包络在圆角外重叠、实际距离仍大于半径时，深度为 0——这正是旧 AABB 体检会误报的角。
 - **胶囊对胶囊**：`capsule_capsule_depth` 只算两个竖直段的水平轴距与 Y 向间隙，再和两半径之和比较。两个胶囊斜着放、包络在 x/z 各叠 50 mm 但轴距 353 mm 时，不再报重叠。
 - **盒子对盒子没变**：仍走 `Aabb::penetration` 的最薄轴；粗相位改成 `contact(eps)` 只做“可能相交”的筛，最终深度仍由原公式给。
-- **world 桥接保留形状**：`bodies_of` / `Checker` 从 `trit_world::Body.shape` 复制 `Shape::Capsule`，盒子仍按 `smallest_half` 折成内切立方体。世界不参与判定，检查器也不回写世界。
+- **world 桥接保留形状**：`bodies_of` / `Checker` 从 `trit_world::Body.shape` 复制 `Shape::Capsule`，盒子在 M1.97 时仍按 `smallest_half` 折成内切立方体（M1.103 起直接复制三轴半长）。世界不参与判定，检查器也不回写世界。
 - **实测**（`cargo test -p trit-check`，新增 4 条单元 + 1 条 world 桥接）：
   - 胶囊与盒子包络在 x/z 各叠 10 mm、圆角最近点 198 mm：旧 AABB 报 10 mm，新窄相位报 0。
   - 胶囊轴到盒子面 120 mm、半径 150 mm：报 30 mm。
@@ -3721,3 +3721,20 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
 - **实测**（`cargo test -p trit-check --test gate`，新增 1 条集成）：40 mm 平台在 250 ms 内上移 500 mm，穿过 200..400 的 200 mm 身体；世界记录 1 条 sweep，Gate 返回 `Crossed { crossings: 1, travel_mm: sweep.travelled_mm, zone: Some(1) }`，`crossed()` / `worst_crossed_mm()` / `worst_crossed_zone()` 同步，`is_ok()` 为 false。
 - **测试账**：check 89 → 90，默认 **541 → 542**、SQLite **546 → 547**、`crc-soft` **541 → 542**；fmt 与 clippy 通过。
 - **构建目录**：Windows 本地 `target-dir` 从已写满的 D: 换到 E:（`E:/cargo-target/trit-engine`），已有 2.83 GB 构建缓存已拷入；`scripts/dev-env.ps1` 的候选盘顺序改为 E > D > C。CI 仍用 `CARGO_TARGET_DIR=target` 覆盖。
+
+
+#### 5.81 M1.103：检查体保留三轴半长，薄板不再被折成立方体
+
+- **旧近似**：`trit-check::Body` 只有一个 `half_mm: i64`，`aabb_at` 用 `Aabb::cube`。世界桥接 `push_zone` 先取 `smallest_half(body.half_mm)`，所以一个 1000×20×1000 的薄板变成 20×20×20，一个 100×1000×100 的立柱变成 100×100×100。方向是低报：Gate 看不见薄板远端的重叠，也看不见立柱上半段的墙。
+- **新形状**：`half_mm` 改成 `[i64; 3]`，与 `trit_world::Body` 同名同形。`Body::new` 仍收一个值并展开成三个相等半长，旧调用逐位不变；新增 `Body::new_box(id, space, center, [hx, hy, hz])` 和 `Body::with_half_extents`。负半长在构造时夹到 0，避免倒置 AABB。`with_capsule` 把三个半长都设成半径，胶囊包络仍由 `Capsule` 决定。
+- **三轴进所有窄相位**：`aabb_at` 用 `Aabb::new` 按三个半长建包络；box-box 重叠继续走 `Aabb::penetration`，现在拿到的是真实三轴；body-static 的 `body_aabb_depth_at` 也看到真实包络；盒-胶囊扫掠分支原来用 `mover.half_mm` 建立方体，现在按 `[hx, hy, hz]` 建盒。
+- **world 桥接不再折**：`push_zone` 改成 `Body::new_box(..., body.half_mm)`，删除 `smallest_half`；胶囊随后由 `with_capsule` 覆盖。盒子、胶囊、层、上一位置、形状的搬法不变。
+- **tunneling 门槛取三轴最小**：盒子从单一半长改成 `min(hx, hy, hz)`。这不是新口径：M1.100 已经把“身宽”从包络半高改成窄宽度，三轴盒只是把同一个原则落到每个轴；宽相位格仍用 `widest_half_mm` 的最大包络。
+- **实测**（`cargo test -p trit-check`，新增 3 条单元 + 改写 1 条桥接）：
+  - 100×1000×100 的高盒（中心 y=500）与 40 mm 立方体（y=800）在 x 上叠 30 mm：旧 50 mm 立方体只到 y=550，判 0；新体报 1 条 `interpenetration`、深度 30 mm。
+  - 同一高盒与 y=800 的 40 mm 静态盒：旧体判 0；新体报 1 条 `static-overlap`、深度 30 mm。
+  - 高盒沿 x 走 600 mm 穿过 y=700..900 的胶囊：旧立方体从胶囊下方走过，判 0；新体在 **300 mm** 处首次接触，报 1 条 `pass-through`。
+  - 世界桥接的 1000×20×1000 薄板保留 `half_mm = [500, 10, 500]`，`aabb()` 与源 `Aabb` 逐位相同。
+- **测试账**：check 90 → 93，默认 **542 → 545**、SQLite **547 → 550**、`crc-soft` **542 → 545**；`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- **没破的边**：仍只支持轴对齐盒和竖直胶囊，没有旋转/OBB；`trit-check` 仍不依赖 `trit-sim` / `trit-game`；`trit-world` 不依赖 `trit-check`；`Gate` 的入口与 `Crossed` 语义未改；场景存档里的 body `half_mm` 本来就是三轴，格式不需要升级。
+- **历史更正**：§5.42.2 / §5.44.5 / §5.75 里“检查体只有立方体半长”“world 桥接取最小轴”的描述，自本节起不再成立；那几节保留原文作为当时记录，缺口已在本节闭合。
