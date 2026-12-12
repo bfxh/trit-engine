@@ -81,6 +81,11 @@ fn a_capsule_body_carries_its_shape_into_the_frame() {
         shape_hint::decode_capsule(capsule_view.flags),
         Some((150, 300))
     );
+    assert_eq!(
+        shape_hint::decode_box(capsule_view.flags),
+        None,
+        "a capsule must not also read as a box"
+    );
     let box_view = frame
         .snapshot
         .instances
@@ -88,4 +93,9 @@ fn a_capsule_body_carries_its_shape_into_the_frame() {
         .find(|instance| instance.id.get() == boxed)
         .expect("box instance");
     assert_eq!(shape_hint::decode_capsule(box_view.flags), None);
+    assert_eq!(
+        shape_hint::decode_box(box_view.flags),
+        Some([100, 100, 100]),
+        "the box's real half extents reach the view"
+    );
 }

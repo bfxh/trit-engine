@@ -1071,7 +1071,7 @@ impl Runtime {
                 body.prev_center_mm[2],
             );
             let flags = match body.shape {
-                Shape::Box => 0,
+                Shape::Box => shape_hint::with_box(0, body.half_mm),
                 Shape::Capsule(capsule) => shape_hint::with_capsule(
                     0,
                     u32::try_from(capsule.radius_mm).unwrap_or(u32::MAX),

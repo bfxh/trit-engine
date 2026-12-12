@@ -1,10 +1,17 @@
 //! Optional shape hints carried in [`InstanceView::flags`](lssmj_view::InstanceView).
 //!
 //! LSSMJ v0.2's instance view has no shape field. The engine still has to tell a
-//! software or debug backend that an instance is a capsule rather than a box,
-//! without pretending the view contract owns bodies. These helpers reserve bits
-//! 8..32 of `flags` for a compact, lossy hint; bits 0..8 stay available to the
-//! backend (bit 0 is the existing "hot" tint in `trit-swrast`).
+//! software or debug backend what an instance is, without pretending the view
+//! contract owns bodies. These helpers reserve bits 8..32 of `flags` for a
+//! compact, lossy hint; bits 0..8 stay available to the backend (bit 0 is the
+//! existing "hot" tint in `trit-swrast`).
+//!
+//! Two kinds share the payload: a capsule carries radius and cylinder
+//! half-height at 11 bits each, and a box carries three half extents at 7 bits
+//! each. Box dimensions are 20 mm units up to 2540 mm; when any axis is larger,
+//! one coarse bit switches all three to 40 mm units up to 5080 mm. A box beyond
+//! that gets no hint and keeps the backend's fallback, just as an oversize
+//! capsule does.
 //!
 //! A backend that does not understand the hint ignores it. Dimensions are
 //! millimetres, 11 bits each, so the hint covers capsules up to 2047 mm radius
@@ -16,12 +23,25 @@
 pub const FLAG_SHIFT: u32 = 8;
 /// Two bits for the shape kind. Zero means "no hint".
 pub const KIND_MASK: u32 = 0b11 << FLAG_SHIFT;
-/// The only kind defined today.
+/// A vertical capsule: radius then cylinder half-height.
 pub const KIND_CAPSULE: u32 = 1 << FLAG_SHIFT;
+/// An axis-aligned box: three half extents in [`BOX_UNIT_MM`] units.
+pub const KIND_BOX: u32 = 2 << FLAG_SHIFT;
 /// Bits per dimension.
 pub const DIM_BITS: u32 = 11;
 pub const DIM_MASK: u32 = (1 << DIM_BITS) - 1;
 pub const MAX_DIM_MM: u32 = DIM_MASK;
+/// Bits per box half extent. The 22-bit payload leaves one spare bit.
+pub const BOX_DIM_BITS: u32 = 7;
+pub const BOX_DIM_MASK: u32 = (1 << BOX_DIM_BITS) - 1;
+/// Fine quantisation of a box half extent, millimetres.
+pub const BOX_UNIT_MM: u32 = 20;
+pub const BOX_MAX_DIM_MM: u32 = BOX_DIM_MASK * BOX_UNIT_MM;
+/// Coarse quantisation, used when any axis exceeds [`BOX_MAX_DIM_MM`].
+pub const BOX_COARSE_UNIT_MM: u32 = 40;
+pub const BOX_COARSE_MAX_DIM_MM: u32 = BOX_DIM_MASK * BOX_COARSE_UNIT_MM;
+/// The spare 22nd payload bit: all three axes use [`BOX_COARSE_UNIT_MM`].
+pub const BOX_COARSE_BIT: u32 = 1 << 31;
 
 /// Encode a capsule into the reserved flag bits.
 ///
@@ -46,6 +66,77 @@ pub fn with_capsule(flags: u32, radius_mm: u32, half_height_mm: u32) -> u32 {
         Some(hint) => (flags & 0xff) | hint,
         None => flags & 0xff,
     }
+}
+
+/// Encode an axis-aligned box into the reserved flag bits.
+///
+/// Each half extent is rounded to the nearest [`BOX_UNIT_MM`] and must land in
+/// `1..=BOX_DIM_MASK`. Returns `None` for a zero or oversize axis, so a backend
+/// that only knows the fallback draws its own box rather than a smaller lie.
+pub fn box_hint(half_mm: [u32; 3]) -> Option<u32> {
+    let coarse = half_mm.iter().any(|&half| half > BOX_MAX_DIM_MM);
+    let unit = if coarse {
+        BOX_COARSE_UNIT_MM
+    } else {
+        BOX_UNIT_MM
+    };
+    let limit = if coarse {
+        BOX_COARSE_MAX_DIM_MM
+    } else {
+        BOX_MAX_DIM_MM
+    };
+    let mut quantised = [0u32; 3];
+    for (axis, half) in half_mm.into_iter().enumerate() {
+        if half == 0 || half > limit {
+            return None;
+        }
+        let units = (half + unit / 2) / unit;
+        if units == 0 || units > BOX_DIM_MASK {
+            return None;
+        }
+        quantised[axis] = units;
+    }
+    Some(
+        KIND_BOX
+            | if coarse { BOX_COARSE_BIT } else { 0 }
+            | (quantised[0] << (FLAG_SHIFT + 2))
+            | (quantised[1] << (FLAG_SHIFT + 2 + BOX_DIM_BITS))
+            | (quantised[2] << (FLAG_SHIFT + 2 + 2 * BOX_DIM_BITS)),
+    )
+}
+
+/// Add a box hint to existing backend flags without touching bits 0..8.
+pub fn with_box(flags: u32, half_mm: [i64; 3]) -> u32 {
+    let dims = [
+        u32::try_from(half_mm[0]).unwrap_or(u32::MAX),
+        u32::try_from(half_mm[1]).unwrap_or(u32::MAX),
+        u32::try_from(half_mm[2]).unwrap_or(u32::MAX),
+    ];
+    match box_hint(dims) {
+        Some(hint) => (flags & 0xff) | hint,
+        None => flags & 0xff,
+    }
+}
+
+/// Read a box hint, if this instance carries one.
+pub fn decode_box(flags: u32) -> Option<[u32; 3]> {
+    if flags & KIND_MASK != KIND_BOX {
+        return None;
+    }
+    let unit = if flags & BOX_COARSE_BIT != 0 {
+        BOX_COARSE_UNIT_MM
+    } else {
+        BOX_UNIT_MM
+    };
+    let mut dims = [0u32; 3];
+    for (axis, slot) in dims.iter_mut().enumerate() {
+        let units = (flags >> (FLAG_SHIFT + 2 + axis as u32 * BOX_DIM_BITS)) & BOX_DIM_MASK;
+        if units == 0 {
+            return None;
+        }
+        *slot = units * unit;
+    }
+    Some(dims)
 }
 
 /// Read a capsule hint, if this instance carries one.
@@ -85,5 +176,46 @@ mod tests {
     fn a_box_hint_is_absent_not_a_zero_capsule() {
         assert_eq!(decode_capsule(0), None);
         assert_eq!(decode_capsule(KIND_CAPSULE), None, "radius zero is invalid");
+    }
+
+    #[test]
+    fn a_box_round_trips_at_twenty_millimetres() {
+        let flags = with_box(0b1010_0101, [500, 20, 1_000]);
+        assert_eq!(flags & 0xff, 0b1010_0101, "backend flags survive");
+        assert_eq!(decode_box(flags), Some([500, 20, 1_000]));
+        assert_eq!(decode_capsule(flags), None, "the kinds do not alias");
+    }
+
+    #[test]
+    fn a_box_outside_the_hint_range_is_not_squeezed() {
+        assert_eq!(box_hint([0, 500, 500]), None);
+        assert_eq!(box_hint([500, BOX_COARSE_MAX_DIM_MM + 1, 500]), None);
+        assert_eq!(box_hint([BOX_COARSE_MAX_DIM_MM + 1, 500, 500]), None);
+        assert_eq!(decode_box(with_box(0, [500, 20_000, 500])), None);
+        assert_eq!(with_box(0, [-1, 500, 500]), 0);
+    }
+
+    #[test]
+    fn a_box_rounds_to_the_nearest_twenty_millimetres() {
+        assert_eq!(
+            box_hint([10, 11, 29]),
+            Some(KIND_BOX | (1 << 10) | (1 << 17) | (1 << 24))
+        );
+        assert_eq!(
+            decode_box(box_hint([10, 11, 29]).unwrap()),
+            Some([20, 20, 20])
+        );
+        assert_eq!(box_hint([9, 500, 500]), None, "a sub-unit axis has no hint");
+        assert_eq!(
+            decode_box(box_hint([2_530, 500, 500]).unwrap()),
+            Some([2_540, 500, 500])
+        );
+    }
+
+    #[test]
+    fn a_large_box_switches_all_axes_to_forty_millimetres() {
+        let flags = box_hint([5_000, 100, 5_000]).expect("within coarse range");
+        assert_ne!(flags & BOX_COARSE_BIT, 0);
+        assert_eq!(decode_box(flags), Some([5_000, 120, 5_000]));
     }
 }

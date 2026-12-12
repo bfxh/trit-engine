@@ -470,3 +470,12 @@ Boot ──► Running ──► Paused
 - **包络仍负责搬运，不再负责投票**：胶囊的 AABB 仍是 `place_body` 的入参和垂直底边的来源；它不再决定水平接触。这样 300 mm 宽的包络不会把一个中心在平台外的胶囊判成乘客。
 - **保守的边缘规则**：球面搭在顶角、中心在顶面外的情况不搬。物理上它可能被顶角支撑，但“站在顶面上”与“擦着边缘”在玩法上不是一回事；规则选择可预测的一侧，并写进测试。
 - **没破的边**：`trit-world` 不依赖 `trit-check`；`trit-runtime` 的帧循环不调用体检；`trit-check` 不依赖 `trit-sim` / `trit-game`；平台仍只搬位置，`prev` 不动，非乘客仍记 `StaticSweep`；场景格式、`SceneFrame` 契约、LSSMJ flags 都未改。
+
+
+## 7.42 M1.106 实际动了什么：盒子尺寸仍由 L1 适配器借 flags 表达
+
+- **不新增视图契约**：LSSMJ v0.2 仍没有形状槽，`shape_hint` 继续用 `flags` 的 8..32 位。盒子是 kind 2、胶囊是 kind 1，kind 位互斥；低 8 位仍是后端自己的。
+- **精度换覆盖**：3×7 位放三个半长，细档 20 mm 到 2540 mm，coarse 位切 40 mm 到 5080 mm。它是有损提示，不是引擎的碰撞尺寸；超范围或不足半个单位的盒子宁可不写，也不画一个更小的谎。
+- **运行时只做复制**：`Runtime` 把 `Body.half_mm` 交给适配器，不参与量化；`trit-swrast` 解码后按三轴投影。渲染层仍不知道 body、tick 或求解器，只知道实例和 hint。
+- **回退保留**：没有 hint 的实例仍按 asset 立方体画，所以手工构造的 `InstanceSpec`、旧后端和超范围盒子行为不变；胶囊分支先判，盒子分支不会截走胶囊。
+- **没破的边**：`trit-world` 不依赖 `trit-check`；`trit-runtime` 的帧循环不调用体检；`trit-check` 不依赖 `trit-sim` / `trit-game`；场景格式、`SceneFrame` 契约、平台乘客规则都未改。

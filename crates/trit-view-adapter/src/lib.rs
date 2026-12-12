@@ -5,8 +5,8 @@
 //! Canonical view types live in `lssmj-view` (LSSMJ). This crate only maps
 //! kernel `WorldPos` to camera-relative `InstanceView` and builds
 //! `SceneFrame`; it must not define a second view contract. Because v0.2 has no
-//! shape slot, [`shape_hint`] packs an optional capsule into reserved `flags`
-//! bits; a backend that does not understand it still sees the envelope.
+//! shape slot, [`shape_hint`] packs an optional capsule or box into reserved
+//! `flags` bits; a backend that does not understand it still sees the envelope.
 //!
 //! Boundary:
 //! - engine owns `WorldSnapshot`, tick, physics, replay hash;
@@ -251,7 +251,8 @@ pub struct InstanceSpec {
     pub asset: u64,
     pub position: WorldPos,
     pub prev_position: Option<WorldPos>,
-    /// Backend flags. [`shape_hint`] reserves bits 8..32; bits 0..8 stay free.
+    /// Backend flags. [`shape_hint`] reserves bits 8..32 for an optional shape;
+    /// bits 0..8 stay free.
     pub flags: u32,
 }
 

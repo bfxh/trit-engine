@@ -18,9 +18,10 @@
 //!   needs to know. The rasterizer itself stays single-threaded; running it off
 //!   the loop thread is [`RenderThread`]'s job, not its own.
 //! - Instances are positions only (the view contract carries no orientation or
-//!   mesh): boxes draw as axis-aligned cubes sized and tinted by their asset id;
-//!   a capsule hint in `InstanceView::flags` draws a tessellated capsule instead.
-//!   Enough to see motion, occlusion and interpolation, not a production mesh.
+//!   mesh): a box hint draws its real three-axis half extents, a capsule hint
+//!   draws a tessellated capsule, and an unhinted instance falls back to the
+//!   asset-sized cube. Enough to see motion, occlusion and interpolation, not a
+//!   production mesh.
 //! - No clipping: a triangle with any vertex behind `near` is dropped. Cubes
 //!   clipping the camera pop out instead of being cut.
 //! - UI is not composed and no hit testing happens here — `FrameOutput::hits` is
@@ -212,14 +213,54 @@ impl Swrast {
                 covered += wrote;
                 continue;
             }
+            if let Some(half_mm) = shape_hint::decode_box(instance.flags) {
+                let half = [
+                    half_mm[0] as f32 / 1_000.0,
+                    half_mm[1] as f32 / 1_000.0,
+                    half_mm[2] as f32 / 1_000.0,
+                ];
+                let envelope = AabbM {
+                    min: [
+                        position[0] - half[0],
+                        position[1] - half[1],
+                        position[2] - half[2],
+                    ],
+                    max: [
+                        position[0] + half[0],
+                        position[1] + half[1],
+                        position[2] + half[2],
+                    ],
+                };
+                if self.culling && !frustum.visible(&envelope) {
+                    culled += 1;
+                    continue;
+                }
+                let Some(corners) = project_box(
+                    position,
+                    half,
+                    right,
+                    up,
+                    fwd,
+                    aspect,
+                    f,
+                    self.width,
+                    self.height,
+                ) else {
+                    continue;
+                };
+                let (wrote, drawn) = self.draw_cube(&corners, tint);
+                triangles += drawn;
+                covered += wrote;
+                continue;
+            }
             let half_m = 0.5 + (instance.asset.get() % 3) as f32 * 0.35;
             if self.culling && !frustum.visible(&AabbM::cube(position, half_m)) {
                 culled += 1;
                 continue;
             }
-            let Some(corners) = project_cube(
+            let Some(corners) = project_box(
                 position,
-                half_m,
+                [half_m; 3],
                 right,
                 up,
                 fwd,
@@ -508,12 +549,12 @@ fn basis(yaw_deg: f32, pitch_deg: f32) -> ([f32; 3], [f32; 3], [f32; 3]) {
     (right, up, fwd)
 }
 
-/// Projects the eight corners of a cube to screen space, or `None` if any corner
+/// Projects the eight corners of a box to screen space, or `None` if any corner
 /// is behind the near plane (no clipping, see the crate docs).
 #[allow(clippy::too_many_arguments)]
-fn project_cube(
+fn project_box(
     center: [f32; 3],
-    half_m: f32,
+    half: [f32; 3],
     right: [f32; 3],
     up: [f32; 3],
     fwd: [f32; 3],
@@ -525,9 +566,9 @@ fn project_cube(
     let mut out = [[0.0f32; 3]; 8];
     for (i, slot) in out.iter_mut().enumerate() {
         let p = [
-            center[0] + if i & 1 == 0 { -half_m } else { half_m },
-            center[1] + if i & 2 == 0 { -half_m } else { half_m },
-            center[2] + if i & 4 == 0 { -half_m } else { half_m },
+            center[0] + if i & 1 == 0 { -half[0] } else { half[0] },
+            center[1] + if i & 2 == 0 { -half[1] } else { half[1] },
+            center[2] + if i & 4 == 0 { -half[2] } else { half[2] },
         ];
         let z = dot3(p, fwd);
         if z < NEAR_M {
@@ -913,6 +954,30 @@ mod tests {
         assert!(
             near_cap < centre,
             "the top cap must narrow: {near_cap} vs {centre}"
+        );
+    }
+
+    #[test]
+    fn a_box_hint_uses_three_half_extents() {
+        let (mut adapter, landing) = setup();
+        let camera = WorldPos::new(landing, Vec3Mm::ZERO);
+
+        let mut thin = spec(landing, 1, 100, [0, 0, 6_000], None);
+        thin.flags = shape_hint::with_box(0, [500, 100, 100]);
+        let mut thick = spec(landing, 2, 100, [0, 0, 6_000], None);
+        thick.flags = shape_hint::with_box(0, [500, 500, 500]);
+
+        let mut thin_backend = Swrast::new(W, H);
+        submit(&mut adapter, &mut thin_backend, camera, 0.0, &[thin], 0.0);
+        let mut thick_backend = Swrast::new(W, H);
+        submit(&mut adapter, &mut thick_backend, camera, 0.0, &[thick], 0.0);
+
+        let thin_px = thin_backend.stats().covered_px;
+        let thick_px = thick_backend.stats().covered_px;
+        assert!(thin_px > 0, "the thin box is visible");
+        assert!(
+            thick_px > thin_px * 2,
+            "a 500 mm tall face must cover much more than a 100 mm one: {thick_px} vs {thin_px}"
         );
     }
 

@@ -3764,3 +3764,18 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
   - 同一胶囊中心 x=140，平台 x = −100..100：包络伸到 40..240，旧 footprint 判会相交；真实最近点是平台顶角 (100, 40)，到底部球心 (140, 140) 距离 107.7 mm > 半径 100。平台横移 500 mm 后胶囊 x 仍是 140，不被带走。
 - **测试账**：默认 **547 → 549**、SQLite **552 → 554**、`crc-soft` **547 → 549**；world 87 → 89，`trit-check` 仍 93。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - **边界**：只处理竖直胶囊；胶囊中心在顶面外但球面真的搭在顶角上，也算“没站在顶面”，不搬运——这是有意的保守规则，避免把边缘擦碰当成乘坐。平台仍只搬位置，不给乘客加速度或摩擦；旋转胶囊、斜坡顶面、平台上的相对滑动都还没有。
+
+
+#### 5.84 M1.106：盒子也把真实三轴半长送进画面
+
+- **旧画面**：`trit-swrast` 对没有胶囊 hint 的实例一律画立方体，半边长是 `0.5 + (asset % 3) * 0.35` 米。这是按 asset id 编出来的尺寸，和世界里的 `Body.half_mm` 无关：1000×20×1000 的薄板、100×1000×100 的立柱都会画成同样的 1.0–2.4 m 立方体。
+- **第三个 hint kind**：`shape_hint` 新增 `KIND_BOX`。22 位 payload 放三个 7 位半长（bit 10..30），剩下 1 位（bit 31）是 coarse。细档 20 mm 单位、最大 2540 mm；任一轴超过 2540 mm 时整盒切到粗档 40 mm 单位、最大 5080 mm。编码按最近单位四舍五入，0、低于半个单位或超出 5080 mm 的盒子不写 hint，继续走后端回退；负半长在 `with_box` 里按 0 处理。
+- **运行时写入**：`Runtime::owned_instances` 对 `Shape::Box` 调 `shape_hint::with_box(0, body.half_mm)`，胶囊分支不变。`InstanceSpec.flags` 的低 8 位仍留给后端，两种 kind 不重叠。
+- **光栅分派**：`trit-swrast` 在胶囊分支后读 `decode_box`。有 hint 时用三个半长建 `AabbM` 做视锥剔除，`project_box` 按每轴半长投八个角，`draw_cube` 仍画六个面；没有 hint 的实例保持原来的 asset 立方体回退。`project_cube` 因此改成接受 `[f32; 3]` 的 `project_box`。
+- **实测**（新增 4 条 hint 单测 + 1 条渲染）：
+  - `[500, 20, 1000]` 细档往返为原值，低 8 位 backend flags 保留，`decode_capsule` 不认它。
+  - `[10, 11, 29]` 都落到 20 mm；`[9, 500, 500]` 因有轴不足半个单位不写 hint；`[2530, 500, 500]` 读到 2540。
+  - `[5000, 100, 5000]` 走 coarse，读回 `[5000, 120, 5000]`；超过 5080 的轴返回无 hint。
+  - 同一相机下，`[500, 100, 100]` 薄盒的 covered pixels 小于 `[500, 500, 500]` 的一半，证明画面用的是三轴而不是 asset 立方体。
+- **测试账**：默认 **549 → 554**、SQLite **554 → 559**、`crc-soft` **549 → 554**；view-adapter 61 → 65，swrast 20 → 21，world 仍是 89、check 仍是 93。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- **代价与边界**：20/40 mm 量化是给参考光栅看的，不是权威几何；超过 5080 mm 半长的盒子仍没有 hint，回退仍是 asset 立方体。只处理轴对齐盒，旋转、OBB、网格和每实例材质都没有；LSSMJ `InstanceView` 契约未改，仍只借 `flags` 的保留位。
