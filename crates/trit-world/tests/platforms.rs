@@ -82,6 +82,78 @@ fn a_platform_that_runs_a_body_over_records_the_sweep() {
 }
 
 #[test]
+fn a_rider_reports_the_platform_velocity_without_double_moving() {
+    let mut world = World::new(1_000);
+    let body = world.spawn(7, rider(), [0; 3], 1);
+    world.add_platform(7, slab(), [500, 0, 0], 1, u16::MAX);
+    world.tick(1_000_000_000);
+
+    let body = world.zone(7).unwrap().body(body).unwrap();
+    assert_eq!(body.center_mm[0], 500, "carried once, not twice");
+    assert_eq!(body.velocity_mm_s, [0; 3], "the solver velocity is still 0");
+    assert_eq!(
+        body.support_velocity_mm_s,
+        [500, 0, 0],
+        "the platform velocity is exposed for the rider"
+    );
+}
+
+#[test]
+fn a_rider_that_leaves_inherits_the_platform_velocity_once() {
+    let mut world = World::new(1_000);
+    // The rider walks against the platform's motion. After the carry it is at
+    // x = 500 while the platform is at x = 1000, so the support ends and the
+    // platform's +1000 mm/s is added to the rider's own -500 mm/s exactly once.
+    let body = world.spawn(7, rider(), [-500, 0, 0], 1);
+    world.add_platform(7, slab(), [1_000, 0, 0], 1, u16::MAX);
+    world.tick(1_000_000_000);
+
+    let rider = world.zone(7).unwrap().body(body).unwrap();
+    assert_eq!(rider.center_mm[0], 500);
+    assert_eq!(rider.velocity_mm_s, [500, 0, 0]);
+    assert_eq!(rider.support_velocity_mm_s, [0; 3]);
+
+    // The next tick has no support to inherit: the body moves one more 500 mm,
+    // not 1500, and keeps the inherited velocity.
+    world.tick(1_000_000_000);
+    let rider = world.zone(7).unwrap().body(body).unwrap();
+    assert_eq!(rider.center_mm[0], 1_000);
+    assert_eq!(rider.velocity_mm_s, [500, 0, 0]);
+    assert_eq!(rider.support_velocity_mm_s, [0; 3]);
+}
+
+#[test]
+fn a_platform_that_stops_does_not_launch_its_rider() {
+    let mut world = World::new(1_000);
+    let body = world.spawn(7, rider(), [0; 3], 1);
+    let platform = world.add_platform(7, slab(), [500, 0, 0], 1, u16::MAX);
+    world.tick(1_000_000_000);
+    assert_eq!(
+        world
+            .zone(7)
+            .unwrap()
+            .body(body)
+            .unwrap()
+            .support_velocity_mm_s,
+        [500, 0, 0]
+    );
+
+    world.set_platform_velocity(platform, [0; 3]);
+    world.tick(1_000_000_000);
+
+    let body = world.zone(7).unwrap().body(body).unwrap();
+    assert_eq!(
+        body.center_mm[0], 500,
+        "the rider stays on the stopped platform"
+    );
+    assert_eq!(body.velocity_mm_s, [0; 3]);
+    assert_eq!(
+        body.support_velocity_mm_s, [0; 3],
+        "still supported, but with zero velocity"
+    );
+}
+
+#[test]
 fn only_platforms_move_and_removal_forgets_them() {
     let mut world = World::new(1_000);
     let wall = world.add_static(7, slab());
@@ -148,4 +220,51 @@ fn a_capsule_leaning_past_the_edge_is_not_carried() {
         140,
         "the capsule is leaning past the top face, not standing on it"
     );
+}
+
+#[test]
+fn a_zero_length_tick_does_not_invent_momentum() {
+    let mut world = World::new(1_000);
+    let body = world.spawn(7, rider(), [0; 3], 1);
+    let platform = world.add_platform(7, slab(), [500, 0, 0], 1, u16::MAX);
+    world.tick(1_000_000_000);
+
+    world.remove_static(7, platform);
+    world.tick(0);
+
+    let rider = world.zone(7).unwrap().body(body).unwrap();
+    assert_eq!(rider.velocity_mm_s, [0; 3], "zero dt adds no momentum");
+    assert_eq!(rider.support_velocity_mm_s, [0; 3]);
+}
+
+#[test]
+fn a_removed_platform_releases_the_rider_with_its_last_velocity() {
+    let mut world = World::new(1_000);
+    let body = world.spawn(7, rider(), [0; 3], 1);
+    let platform = world.add_platform(7, slab(), [500, 0, 0], 1, u16::MAX);
+    world.tick(1_000_000_000);
+    assert_eq!(
+        world
+            .zone(7)
+            .unwrap()
+            .body(body)
+            .unwrap()
+            .support_velocity_mm_s,
+        [500, 0, 0]
+    );
+
+    world.remove_static(7, platform);
+    world.tick(1_000_000_000);
+
+    let rider = world.zone(7).unwrap().body(body).unwrap();
+    assert_eq!(
+        rider.center_mm[0], 500,
+        "the removed platform no longer carries the body"
+    );
+    assert_eq!(
+        rider.velocity_mm_s,
+        [500, 0, 0],
+        "the last platform velocity is inherited once"
+    );
+    assert_eq!(rider.support_velocity_mm_s, [0; 3]);
 }

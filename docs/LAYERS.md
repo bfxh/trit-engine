@@ -545,3 +545,11 @@ Boot ──► Running ──► Paused
 - **扫掠历史归世界，几何算法归 L1**：`SweepEdit.shape` 是 `trit-world` 的编辑记录；`geometry_overlaps_body` / `body_overlaps_capsule` / `geometry_sweep_toi` 使用 `trit-spatial` 的 `capsule_box_gap` / `capsule_capsule_gap`，不把胶囊距离复制进世界层。盒-盒仍走原来的精确 slab，只有移动几何是胶囊时才走 80+60 的凸距离求根。
 - **运行时只搬形状与旧姿态**：`owned_instances` 不需要新分支，M1.113 的 `wall.shape()` 已经把胶囊平台送成 `ShapeSpec::Capsule`；`static_prev` 仍只存旧 AABB，帧里的 `prev_transform_m` 由中心插值。LSSMJ 契约与 `trit-world 6` 都没改。
 - **没有破的边**：`trit-world` 仍不依赖 `trit-check` / `trit-runtime` / 渲染；`trit-runtime` 的帧循环仍不调用体检；`trit-check` 仍不依赖 `trit-sim` / `trit-game`；`trit-swrast` 仍只认 `SceneFrame`。平台乘员没有速度继承，胶囊平台顶面是 AABB 顶部圆盘，仍是轴对齐盒 + 竖直胶囊，没有旋转/OBB。
+
+## 7.51 M1.115 实际动了什么：支撑速度是 L2 的瞬时状态，不进入持久化与渲染契约
+
+- **速度记录归 `Body`，搬运仍归 `World`**：`support_velocity_mm_s` 和 `center_mm` / `velocity_mm_s` 一样是 body 的运行时状态；`advance_platforms` 只负责在搬运前收集旧支撑，`rebuild_support` 只负责在求解后重算并决定是否继承。两者都在 `trit-world` 内，`trit-sim` 不知道“支撑”这件事，乘员仍只通过 `place_body` 被搬运。
+- **为什么继承放在求解之后**：搬运前无法知道乘员这一 tick 会不会被墙挡下、跳下或随平台停住；只有 `sim.step` 和位置回写之后，`rides_platform` 才能用真实落点回答“还在不在平台上”。所以 `tick` 的顺序是 `advance_platforms` → `sim.step` → 回写 → 网格重建 → `rebuild_support`，继承发生在最后，且只对“before 有、after 无”的乘员执行一次。
+- **不是场景数据**：`support_velocity_mm_s` 不写进 `to_scene_text`，`from_scene_text` 加载时清零；它是“这一 tick 谁在托着我”的瞬时答案，不是可存档的动量。场景格式仍是 `trit-world 6`，`trit-pack 2` 不变，`LevelPack` 完全不知道这个字段。
+- **不碰渲染契约**：`owned_instances` 仍只读位置、形状与 asset，帧里没有支撑速度；LSSMJ `InstanceView` / `view-api/1` 不需要新槽，`trit-swrast` 也不需要新分支。画面上的“站在平台上”仍由位置体现，不由速度体现。
+- **没有破的边**：`trit-world` 仍不依赖 `trit-check` / `trit-runtime` / 渲染；`trit-runtime` 的帧循环仍不调用体检；`trit-check` 仍不依赖 `trit-sim` / `trit-game`；`trit-swrast` 仍只认 `SceneFrame`。没有摩擦、加速度、相对滑动或持续速度求解；平台停止不保留乘员动量，零时长 tick 不继承。

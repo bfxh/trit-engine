@@ -3889,3 +3889,20 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
   - `cargo run --release -p trit-swrast --example capsule_platform_demo`：640×360，972 三角形，28 397 covered px，像素哈希 `51b67a25d70048ba`；绿色胶囊平台托住紫色胶囊乘员，盒地面不变。
 - **测试账**：默认 **589 → 599**、SQLite **594 → 604**、`crc-soft` **589 → 599**；sim 49 → 51（胶囊 12 → 14），world 103 → 110（新增 7 条胶囊平台），runtime 77 → 78（新增 1 条胶囊平台帧），check 98、spatial 17、view-adapter 68、swrast 24、game 15、input 15 不变。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - **边界**：平台乘员仍只被位置平移，没有摩擦、加速度、相对滑动或速度继承；胶囊平台顶面是 AABB 顶部圆盘，不是半球真实曲面；静态胶囊只能平移、不能改尺寸或旋转；`World::raycast` 的 body 通道仍只取 `grid.raycast` 的 AABB 结果，只有 `raycast_filtered` 对 body 胶囊做解析求交；LSSMJ `view-api/1` 与 `trit-world 6` 都没有改。
+
+#### 5.93 M1.115：平台乘员拥有并继承平台速度
+
+- **旧缺口**：M1.114 的平台把乘员“搬”到新位置，但乘员自己的 `velocity_mm_s` 一直是原值。站在横向 1 m/s 的平台上，画面在动、求解器速度是 0；跳下或走下平台时，动量凭空消失。若直接把平台速度每 tick 加进乘员速度，搬运位移和 solver 位移会叠成双倍移动。
+- **瞬时支撑速度**：`Body` 新增 `support_velocity_mm_s: [i64; 3]`。注释明确它是瞬时状态、不进入场景数据：`spawn` / `spawn_capsule_*` 清零，场景加载清零，`teleport_body` 与 `set_body_shape_keep_feet` 也清零。乘员站在平台上时该值是当前平台速度，非乘员为零。
+- **先收旧账，再搬，再重算**：`World::tick` 在 `advance_platforms` 前无法知道谁会离开，所以 `advance_platforms` 先把所有 `support_velocity_mm_s != 0` 的旧乘员收进 `riding_before: HashMap<(zone, body), [i64; 3]>`；随后按平台 id 升序搬运、把当前乘员映射到当前平台速度。平台为空或 `dt_ns == 0` 时直接返回这张旧账。`tick` 在 `sim.step`、body 位置/速度回写、网格重建之后调用 `rebuild_support(riding_before, dt_ns > 0)`：按平台的新位置重算 `after`，写回 `Body::support_velocity_mm_s`；如果 `before` 有旧支撑而 `after` 没有，说明这一 tick 内真的离开了平台，才把旧支撑速度 `saturating_add` 进 `body.velocity_mm_s`，并同步 `SpaceSim::set_velocity`。只加一次，下一 tick 的 `before` 里已经没有它。
+- **停止与零时长**：平台从 1 m/s 改为 0 后，乘员仍满足 `rides_platform`，`after` 仍有这条支撑，于是支撑速度写成 0，乘员自身速度也仍是 0，不会被“发射”。`tick(0)` 传 `inherit=false`：零时长 tick 不凭空产生动量；`advance_platforms` 在 `dt_ns == 0` 时也不搬运。
+- **语义选择**：平台搬运期间 `Body::velocity_mm_s` 仍是乘员自己的速度，不显示“自身 + 平台”的合速度；平台速度只在 `support_velocity_mm_s` 里。这是为了不让“记录”变成“再移动一次”。离开平台的那一 tick 才把旧支撑速度并入自身速度，之后按普通 body 积分。
+- **实测**：
+  - 乘员自身速度 0，平台 +500 mm/s 横移 1 s：乘员 x 从 0 到 500，`velocity_mm_s` 仍 `[0,0,0]`，`support_velocity_mm_s` 为 `[500,0,0]`。
+  - 乘员自身 -500 mm/s，平台 +1000 mm/s：第一 tick 后 x=500、速度 `+500`、支撑速度清零；第二 tick 只再走 500 mm 到 x=1000，不重复继承。
+  - 平台从 +500 改为 0：乘员仍在平台上，x 保持 500，自身速度与支撑速度都为 0。
+  - 平台被 `remove_static` 删除后 `tick(0)`：乘员支撑速度清零、自身速度仍 0，零时长 tick 不凭空产生动量。
+  - 平台被删除后正常 `tick(1s)`：乘员不再被搬运，x 保持 500，自身速度变为 `[500,0,0]`，支撑速度清零；继承只发生一次。
+  - 胶囊平台上的胶囊乘员与盒乘员都记录 `[0,1000,0]`；M1.114 的位移搬运断言不变。
+- **测试账**：默认 **599 → 604**、SQLite **604 → 609**、`crc-soft` **599 → 604**；world 110 → 115（平台 7 → 12；胶囊平台仍 7，只补速度断言），runtime 78、check 98、sim 51、spatial 17、view-adapter 68、swrast 24、game 15、input 15 不变。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- **边界**：没有摩擦、加速度、相对滑动或持续速度求解；平台停止不会保留乘员动量；平台被 `remove_static` 删除后，乘员下一 tick 会把旧支撑速度继承一次，这是“支撑消失即离开”的设计选择，已有测试锁定；`support_velocity_mm_s` 不写进场景文本，存档往返后乘员从零支撑开始；`trit-world 6`、`trit-pack 2`、LSSMJ `view-api/1` 都没有改。

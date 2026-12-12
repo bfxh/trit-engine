@@ -151,6 +151,13 @@ pub struct Body {
     pub prev_center_mm: [i64; 3],
     /// Velocity the solver ended the tick with (contacts change it).
     pub velocity_mm_s: [i64; 3],
+    /// Velocity of the platform carrying this body at the end of the last tick.
+    ///
+    /// Zero when the body is not riding. A platform translates its rider by its
+    /// own delta, so this value is not added to `velocity_mm_s` while the ride
+    /// lasts; when the support ends, it is added once so a jump or a step off
+    /// keeps the platform's momentum. It is transient state, not scene data.
+    pub support_velocity_mm_s: [i64; 3],
     /// Mass; 0 means immovable.
     pub mass: u32,
     /// Collision category bits.
@@ -721,6 +728,11 @@ pub struct StuckBody {
 /// floor slides out), and a body the platform sweeps through is recorded as a
 /// [`StaticSweep`] exactly like a hand-moved door. The static body keeps its own
 /// shape: a capsule platform moves as a capsule, not as its envelope box.
+///
+/// The carry does not change the rider's solver velocity, so it cannot be
+/// applied twice. Instead, the platform velocity is copied to
+/// [`Body::support_velocity_mm_s`] while the ride lasts and added to the rider's
+/// velocity once when that support ends; see [`World::tick`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Platform {
     /// Zone it belongs to.
@@ -1503,6 +1515,7 @@ impl World {
                 center_mm: center,
                 prev_center_mm: center,
                 velocity_mm_s,
+                support_velocity_mm_s: [0; 3],
                 mass,
                 layer,
                 mask,
@@ -1548,6 +1561,7 @@ impl World {
                 center_mm: center,
                 prev_center_mm: center,
                 velocity_mm_s,
+                support_velocity_mm_s: [0; 3],
                 mass,
                 layer,
                 mask,
@@ -1699,6 +1713,7 @@ impl World {
             };
             body.center_mm = center_mm;
             body.prev_center_mm = center_mm;
+            body.support_velocity_mm_s = [0; 3];
             (body.aabb(), body.shape)
         };
         match shape {
@@ -1749,6 +1764,7 @@ impl World {
             body.half_mm = half_mm;
             body.center_mm[1] = feet + half_mm[1];
             body.prev_center_mm = body.center_mm;
+            body.support_velocity_mm_s = [0; 3];
             (body.aabb(), body.center_mm)
         };
         match shape {
@@ -1765,7 +1781,7 @@ impl World {
         // Platforms move first: a rider has to be carried before the solver
         // integrates it, or every lift starts with the body one delta inside the
         // floor and the step spends itself depenetrating.
-        self.advance_platforms(dt_ns);
+        let support_before = self.advance_platforms(dt_ns);
         // The edits made since the previous tick become this tick's record, the
         // same one-tick shape contacts use: a tick that saw no edits reports none.
         self.static_sweeps = std::mem::take(&mut self.pending_sweeps);
@@ -1804,6 +1820,7 @@ impl World {
             rebuilds += 1;
         }
         self.grid_rebuilds += rebuilds;
+        self.rebuild_support(support_before, dt_ns > 0);
         self.observe_triggers();
         let stats = WorldStats {
             ticks: self.ticks,
@@ -1813,6 +1830,15 @@ impl World {
         };
         self.last_stats = Some(stats);
         stats
+    }
+
+    /// Component-wise velocity addition without wrapping on extreme inputs.
+    fn add_velocity(a: [i64; 3], b: [i64; 3]) -> [i64; 3] {
+        [
+            a[0].saturating_add(b[0]),
+            a[1].saturating_add(b[1]),
+            a[2].saturating_add(b[2]),
+        ]
     }
 
     /// Whether a body is standing on a platform's top face.
@@ -1864,9 +1890,22 @@ impl World {
     /// velocity — the carry is positional, and the solver still integrates each
     /// body's own velocity on top. A body the platform sweeps through without
     /// standing on it is not carried; it becomes a [`StaticSweep`].
-    fn advance_platforms(&mut self, dt_ns: u64) {
+    ///
+    /// Returns the support map as it was at the start of the tick. The map is
+    /// fed to [`World::rebuild_support`] after the solver has run, which is the
+    /// only place that can tell whether the carry actually kept the body on the
+    /// platform.
+    fn advance_platforms(&mut self, dt_ns: u64) -> HashMap<(u64, u64), [i64; 3]> {
+        let mut riding_before = HashMap::new();
+        for zone in &self.zones {
+            for body in &zone.bodies {
+                if body.support_velocity_mm_s != [0; 3] {
+                    riding_before.insert((zone.id, body.id), body.support_velocity_mm_s);
+                }
+            }
+        }
         if self.platforms.is_empty() || dt_ns == 0 {
-            return;
+            return riding_before;
         }
         let mut ids: Vec<u64> = self.platforms.keys().copied().collect();
         ids.sort_unstable();
@@ -1907,6 +1946,7 @@ impl World {
                     continue;
                 }
                 if Self::rides_platform(body, &previous) {
+                    riding_before.insert((platform.zone, body.id), platform.velocity_mm_s);
                     let mut carried = body.aabb();
                     for axis in 0..3 {
                         carried.min[axis] += delta[axis];
@@ -1953,6 +1993,58 @@ impl World {
             }
         }
         self.pending_sweeps.extend(sweeps);
+        riding_before
+    }
+
+    /// Recompute which bodies a platform is actually supporting after a tick.
+    ///
+    /// `before` is the support map captured before the carry. A body that was
+    /// supported then but is not supported now has just left (jumped, stepped
+    /// off, was stopped by a wall, or lost its platform); its last support
+    /// velocity is added to its own velocity exactly once. A body that is still
+    /// supported keeps its own solver velocity and only records the platform
+    /// velocity, so the next carry cannot double-apply it. `inherit` is false
+    /// for a zero-dt tick, which must not invent momentum.
+    fn rebuild_support(&mut self, before: HashMap<(u64, u64), [i64; 3]>, inherit: bool) {
+        let mut after = HashMap::new();
+        let mut ids: Vec<u64> = self.platforms.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let Some(platform) = self.platforms.get(&id).copied() else {
+                continue;
+            };
+            let Some(zone_ref) = self.zones.iter().find(|zone| zone.id == platform.zone) else {
+                continue;
+            };
+            let Some(wall) = zone_ref.statics.iter().find(|wall| wall.id() == id) else {
+                continue;
+            };
+            for body in &zone_ref.bodies {
+                if !interacts(wall.layer(), wall.mask(), body.layer, body.mask) {
+                    continue;
+                }
+                if Self::rides_platform(body, wall) {
+                    after.insert((platform.zone, body.id), platform.velocity_mm_s);
+                }
+            }
+        }
+
+        let mut inherited = Vec::new();
+        for zone in &mut self.zones {
+            for body in &mut zone.bodies {
+                let key = (zone.id, body.id);
+                let was = before.get(&key).copied().unwrap_or([0; 3]);
+                let now = after.get(&key).copied().unwrap_or([0; 3]);
+                body.support_velocity_mm_s = now;
+                if inherit && was != [0; 3] && !after.contains_key(&key) {
+                    body.velocity_mm_s = Self::add_velocity(body.velocity_mm_s, was);
+                    inherited.push((zone.id, body.id, body.velocity_mm_s));
+                }
+            }
+        }
+        for (zone, body, velocity) in inherited {
+            self.sim.space_mut(zone).set_velocity(body, velocity);
+        }
     }
 
     /// Diff every trigger against the tick that just ran.

@@ -661,6 +661,7 @@ fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World, SceneErro
                     center_mm: center,
                     prev_center_mm: prev,
                     velocity_mm_s: velocity,
+                    support_velocity_mm_s: [0; 3],
                     mass: u32_at(&fields, 15, line, "mass")?,
                     layer: u16_at(&fields, 16, line, "layer")?,
                     mask: u16_at(&fields, 17, line, "mask")?,

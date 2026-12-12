@@ -71,6 +71,16 @@ fn a_capsule_platform_carries_a_capsule_rider() {
         "a carried body is not a crossing: {:?}",
         world.static_sweeps()
     );
+    assert_eq!(
+        world
+            .zone(7)
+            .unwrap()
+            .body(capsule)
+            .unwrap()
+            .support_velocity_mm_s,
+        [0, 1_000, 0],
+        "the capsule rider records the platform velocity"
+    );
 }
 
 #[test]
@@ -92,6 +102,16 @@ fn a_capsule_platform_carries_a_box_rider() {
         (950..=952).contains(&body_aabb(&world, box_rider).center()[1]),
         "box rider followed the top: {:?}",
         body_aabb(&world, box_rider)
+    );
+    assert_eq!(
+        world
+            .zone(7)
+            .unwrap()
+            .body(box_rider)
+            .unwrap()
+            .support_velocity_mm_s,
+        [0, 1_000, 0],
+        "the box rider records the capsule platform velocity"
     );
 }
 
