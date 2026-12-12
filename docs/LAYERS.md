@@ -610,3 +610,13 @@ Boot ──► Running ──► Paused
 - **场景 v8 是 L2 持久化**：`trit-world 8` 在 body 行尾追加 `spin:` 与 `quat:`，球体用 `sphere:<r>` token；v1–v7 缺省 identity / 零自旋。`trit-pack 2` 不变，`LevelPack` 只是搬运文本；`SCENE_VERSION` 的升级不改变 `trit-pack`。
 - **没有破的边**：`trit-world` 仍不依赖 `trit-check` / `trit-runtime` / 渲染；`trit-runtime` 的帧循环仍不调用体检；`trit-check` 仍不依赖 `trit-sim` / `trit-game`；`trit-swrast` 仍只认 `SceneFrame`。球体在体检与玩法里仍是各向同性形状，`orientation_q30` 还没有被它们读取。
 - **边界**：没有 OBB、角动量、转动惯量、扭矩、角冲量或摩擦系数；`ω=(n×v_t)/R` 是运动学规则，不是刚体动力学。球体在平台上的位置仍按平台 delta 搬运，自旋是事后由支撑速度推导；自由飞行自旋不衰减。旋转槽只对球体有值，盒 / 竖直胶囊仍是 identity。
+
+## 7.59 M1.123 实际动了什么：接触冲量归世界，求解器仍只收线速度
+
+- **参数归 `Platform`**：`rolling_grip_permille` 是平台动画自己的数据，和 `friction_permille` 一样存在 `trit-world::Platform` 上；`trit-sim::StaticBody` 仍不知道 grip、朝向或角速度。
+- **冲量归世界**：`contact_normal_millionths` 与 `rolling_grip_impulse` 只用 `Body`、`StaticBody` 的 `Shape` / `Aabb`、球半径和质量，算 `v_slip`、`J`、`ω` 增量；`trit-spatial` 仍只提供几何，`trit-sim` 仍只做 box / 竖直 capsule 的线速度求解。世界把冲量后的线速度写回 `Mover`，把角速度写进 `Body::angular_velocity_mrad_s`，求解器不接收角速度。
+- **搬运仍是世界规则**：`advance_platforms` 对带 grip 的球体补 `delta - v_new·dt` 的水平剩余量，垂直仍全量；这不是求解器的 swept / 去穿透路径，`trit-sim` 看到的只是一次 `place_body` 加一个线速度。
+- **视图契约不变**：M1.122 的 `InstanceView.rotation` / `view-api/2` 已经能表达朝向；M1.123 只是让 `angular_velocity` 由冲量而不是 `rolling_spin` 产生，`Runtime::owned_instances` 与 `trit-swrast` 不需要新字段。
+- **v9 是 L2 持久化**：`trit-world 9` 只在 platform 行尾加 `grip:<permille>`；v1–v8 缺省 0，写出总是 v9。`trit-pack 2`、LSSMJ `view-api/2`、`SceneFrame` / `InstanceView` 没有新字段。
+- **没有破的边**：`trit-world` 仍不依赖 `trit-check` / `trit-runtime` / 渲染；`trit-check` / `trit-game` 仍不读 `orientation_q30`；`trit-swrast` 仍只认 `SceneFrame`。
+- **边界**：只有球体；只有平台支撑点；没有重力、法向力、μN、滚动阻力、OBB、持久角动量张量、连续冲量队列或球-球 / 球-静态墙的滚动接触。

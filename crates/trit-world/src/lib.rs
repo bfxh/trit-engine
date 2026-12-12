@@ -174,9 +174,11 @@ pub struct Body {
     pub prev_orientation_q30: [i32; 4],
     /// Angular velocity in milliradians per second, world axes.
     ///
-    /// Set by the kinematic rolling rule while a sphere is supported, or by
-    /// [`World::set_body_spin`] in free flight. There is no torque, inertia
-    /// tensor or angular impulse solve.
+    /// Set by [`World::set_body_spin`] in free flight, by the kinematic rolling
+    /// rule while a sphere is supported without grip, or by the M1.123 contact
+    /// impulse while a sphere is supported with `rolling_grip_permille > 0`.
+    /// There is no persistent angular-momentum state or inertia tensor; the
+    /// impulse computes `I = 2/5 m R²` for the sphere at the contact.
     pub angular_velocity_mrad_s: [i64; 3],
     /// Contact-tangent velocity of the platform carrying this body at the end
     /// of the last tick.
@@ -188,7 +190,11 @@ pub struct Body {
     /// step off keeps the platform's momentum. On a capsule platform the
     /// horizontal part is projected onto the spherical cap, so the recorded
     /// value can point down-slope instead of copying the platform's horizontal
-    /// velocity. It is transient state, not scene data.
+    /// velocity. A sphere with a positive `rolling_grip_permille` uses a
+    /// contact impulse on its own velocity and spin instead, so its value is
+    /// zero: the platform motion is already in `velocity_mm_s` and must not be
+    /// inherited twice.
+    /// It is transient state, not scene data.
     pub support_velocity_mm_s: [i64; 3],
     /// Mass; 0 means immovable.
     pub mass: u32,
@@ -866,10 +872,20 @@ pub struct StuckBody {
 /// [`StaticSweep`] exactly like a hand-moved door. The static body keeps its own
 /// shape: a capsule platform moves as a capsule, not as its envelope box.
 ///
+/// A sphere with a non-zero `rolling_grip_permille` is the exception: its
+/// horizontal motion gets a tangential contact impulse on both velocity and
+/// spin, and the positional carry only covers the residual. Rolling can
+/// therefore change where the sphere goes after it leaves the platform, and an
+/// existing spin can start it moving on a stationary platform. The vertical
+/// delta is still carried, which keeps lifts from launching a rider. See
+/// [`World::rolling_grip_impulse`].
+///
 /// The carry does not change the rider's solver velocity, so it cannot be
 /// applied twice. Instead, the platform velocity is copied to
 /// [`Body::support_velocity_mm_s`] while the ride lasts and added to the rider's
-/// velocity once when that support ends; see [`World::tick`].
+/// velocity once when that support ends; see [`World::tick`]. A gripped sphere
+/// has no support velocity because its velocity already contains the platform
+/// motion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Platform {
     /// Zone it belongs to.
@@ -882,6 +898,17 @@ pub struct Platform {
     /// mille: 1000 is static friction (full carry), 0 is a frictionless top.
     /// Vertical motion is always carried; only the sideways component slips.
     pub friction_permille: u16,
+    /// How strongly a supported sphere's contact slip is cancelled by a
+    /// tangential impulse, per mille.
+    ///
+    /// `0` keeps the M1.122 kinematic carry: the sphere is translated
+    /// positionally and only its spin is derived. A positive value applies the
+    /// M1.123 contact impulse to both the sphere's linear and angular velocity;
+    /// the positional carry then only covers the residual platform delta. The
+    /// platform surface velocity already includes `friction_permille`, so a
+    /// frictionless top falls back to the M1.122 path instead of pulling the
+    /// sphere. Vertical motion is always carried, never turned into velocity.
+    pub rolling_grip_permille: u16,
 }
 
 impl World {
@@ -999,6 +1026,7 @@ impl World {
                 id,
                 velocity_mm_s,
                 friction_permille: 1_000,
+                rolling_grip_permille: 0,
             },
         );
     }
@@ -1019,6 +1047,19 @@ impl World {
     pub fn set_platform_friction(&mut self, id: u64, friction_permille: u16) -> bool {
         if let Some(platform) = self.platforms.get_mut(&id) {
             platform.friction_permille = friction_permille.min(1_000);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Change how strongly a platform's horizontal motion pulls a supported
+    /// sphere into the sphere's own velocity, per mille. Values above 1000 are
+    /// clamped; `0` keeps the kinematic carry, `1000` makes the sphere track
+    /// the platform horizontally. `false` for an id that is not a platform.
+    pub fn set_platform_rolling_grip(&mut self, id: u64, grip_permille: u16) -> bool {
+        if let Some(platform) = self.platforms.get_mut(&id) {
+            platform.rolling_grip_permille = grip_permille.min(1_000);
             true
         } else {
             false
@@ -2286,6 +2327,129 @@ impl World {
         ]
     }
 
+    /// Unit contact normal, in millionths, pointing from the platform surface
+    /// to the body centre. A box platform's top is flat; a capsule platform's
+    /// top is the sphere at `centre_y + half_height + radius`.
+    fn contact_normal_millionths(body: &Body, platform: &StaticBody) -> Option<[i128; 3]> {
+        const SCALE: i128 = 1_000_000;
+        match platform.shape() {
+            Shape::Box => Some([0, SCALE, 0]),
+            Shape::Capsule(capsule) => {
+                let top = platform.aabb();
+                let center = top.center();
+                let top_y = center[1] as i128 + capsule.half_height_mm as i128;
+                let normal = [
+                    body.center_mm[0] as i128 - center[0] as i128,
+                    body.center_mm[1] as i128 - top_y,
+                    body.center_mm[2] as i128 - center[2] as i128,
+                ];
+                let norm_sq = normal.iter().map(|value| value * value).sum::<i128>();
+                if norm_sq == 0 {
+                    return None;
+                }
+                let norm = norm_sq.isqrt();
+                if norm == 0 {
+                    return None;
+                }
+                Some([
+                    normal[0] * SCALE / norm,
+                    normal[1] * SCALE / norm,
+                    normal[2] * SCALE / norm,
+                ])
+            }
+        }
+    }
+
+    /// The M1.123 contact impulse for a sphere on a platform.
+    ///
+    /// This is a tangential impulse at the contact point, not a positional
+    /// carry. `support_velocity` is the platform surface velocity, already
+    /// scaled by `friction_permille`. The sphere's contact velocity is
+    /// `v + ω × r` with `r = -R n`; the tangential part of its difference from
+    /// the platform is reduced by `grip_permille`.
+    ///
+    /// For a sphere, `I = 2/5 m R²`, so the effective tangential mass is
+    /// `2m/7`: the impulse needed to cancel the slip is `-(2m/7) v_slip`. The
+    /// same impulse is applied to both linear and angular velocity, which is
+    /// what lets an existing spin push the sphere and a moving platform spin
+    /// it up. It is one impulse per tick, not a Coulomb normal-force solve:
+    /// the world has no gravity or normal impulse. A grip of 0 is not passed
+    /// here; it keeps the M1.122 kinematic carry.
+    fn rolling_grip_impulse(
+        body: &Body,
+        platform: &StaticBody,
+        support_velocity: [i64; 3],
+        grip_permille: u16,
+    ) -> Option<([i64; 3], [i64; 3])> {
+        const SCALE: i128 = 1_000_000;
+        let radius = body.sphere_radius_mm()?;
+        let mass = body.mass as i128;
+        if radius <= 0 || mass <= 0 {
+            return None;
+        }
+        let normal = Self::contact_normal_millionths(body, platform)?;
+        let r = [
+            -radius as i128 * normal[0] / SCALE,
+            -radius as i128 * normal[1] / SCALE,
+            -radius as i128 * normal[2] / SCALE,
+        ];
+        let omega = body.angular_velocity_mrad_s.map(|value| value as i128);
+        let velocity = body.velocity_mm_s.map(|value| value as i128);
+        let contact = [
+            velocity[0] + (omega[1] * r[2] - omega[2] * r[1]) / 1_000,
+            velocity[1] + (omega[2] * r[0] - omega[0] * r[2]) / 1_000,
+            velocity[2] + (omega[0] * r[1] - omega[1] * r[0]) / 1_000,
+        ];
+        let relative = [
+            contact[0] - support_velocity[0] as i128,
+            contact[1] - support_velocity[1] as i128,
+            contact[2] - support_velocity[2] as i128,
+        ];
+        let dot =
+            (relative[0] * normal[0] + relative[1] * normal[1] + relative[2] * normal[2]) / SCALE;
+        let tangent = [
+            relative[0] - normal[0] * dot / SCALE,
+            relative[1] - normal[1] * dot / SCALE,
+            relative[2] - normal[2] * dot / SCALE,
+        ];
+        let grip = grip_permille.min(1_000) as i128;
+        // J = -v_t * 2m/7 * grip/1000.
+        let impulse = [
+            -tangent[0] * 2 * mass * grip / (7 * 1_000),
+            -tangent[1] * 2 * mass * grip / (7 * 1_000),
+            -tangent[2] * 2 * mass * grip / (7 * 1_000),
+        ];
+        let next_velocity = [
+            (velocity[0] + impulse[0] / mass) as i64,
+            (velocity[1] + impulse[1] / mass) as i64,
+            (velocity[2] + impulse[2] / mass) as i64,
+        ];
+        let inertia = 2 * mass * radius as i128 * radius as i128 / 5;
+        if inertia == 0 {
+            return None;
+        }
+        let torque = [
+            r[1] * impulse[2] - r[2] * impulse[1],
+            r[2] * impulse[0] - r[0] * impulse[2],
+            r[0] * impulse[1] - r[1] * impulse[0],
+        ];
+        let next_omega = [
+            (omega[0] + torque[0] * 1_000 / inertia).clamp(
+                -(MAX_BODY_SPIN_MRAD_S as i128),
+                MAX_BODY_SPIN_MRAD_S as i128,
+            ) as i64,
+            (omega[1] + torque[1] * 1_000 / inertia).clamp(
+                -(MAX_BODY_SPIN_MRAD_S as i128),
+                MAX_BODY_SPIN_MRAD_S as i128,
+            ) as i64,
+            (omega[2] + torque[2] * 1_000 / inertia).clamp(
+                -(MAX_BODY_SPIN_MRAD_S as i128),
+                MAX_BODY_SPIN_MRAD_S as i128,
+            ) as i64,
+        ];
+        Some((next_velocity, next_omega))
+    }
+
     /// Move every platform by `velocity * dt` and carry its riders.
     ///
     /// Riders are found on the *old* shape: a body whose bottom sits on the top
@@ -2297,6 +2461,15 @@ impl World {
     /// always carried. A body the platform sweeps through without standing on
     /// it is not carried; it becomes
     /// a [`StaticSweep`].
+    ///
+    /// A sphere with a positive effective `rolling_grip_permille` is the
+    /// exception: its horizontal motion is an impulse at the contact, applied
+    /// to both linear and angular velocity, not a velocity blend. The carry
+    /// then only covers the residual `delta - v_new·dt`, so the platform still
+    /// moves the sphere with it while the solver integrates the new velocity;
+    /// a stationary platform applies the impulse but carries nothing, which is
+    /// what lets a spinning ball start moving. The vertical delta is always
+    /// carried, so lifts never become vertical velocity.
     ///
     /// Returns the support map as it was at the start of the tick. The map is
     /// fed to [`World::rebuild_support`] after the solver has run, which is the
@@ -2319,6 +2492,7 @@ impl World {
         let mut sweeps = Vec::new();
         let mut moved: Vec<(u64, u64, Aabb)> = Vec::new();
         let mut carried: Vec<(u64, Vec<(u64, Aabb)>)> = Vec::new();
+        let mut driven: Vec<(u64, u64, [i64; 3], [i64; 3])> = Vec::new();
         let mut prevs: Vec<(u64, Aabb)> = Vec::new();
         for id in ids {
             let Some(platform) = self.platforms.get(&id).copied() else {
@@ -2339,7 +2513,7 @@ impl World {
             // platform stopped, so the view must stop between the same two
             // boxes, not replay last tick's motion.
             prevs.push((id, old));
-            if delta == [0, 0, 0] {
+            if delta == [0, 0, 0] && platform.rolling_grip_permille == 0 {
                 continue;
             }
             let mut new = old;
@@ -2353,15 +2527,52 @@ impl World {
                     continue;
                 }
                 if Self::rides_platform(body, &previous) {
-                    riding_before.insert(
-                        (platform.zone, body.id),
-                        Self::support_velocity(
-                            body,
-                            &previous,
-                            platform.velocity_mm_s,
-                            platform.friction_permille,
-                        ),
+                    let support = Self::support_velocity(
+                        body,
+                        &previous,
+                        platform.velocity_mm_s,
+                        platform.friction_permille,
                     );
+                    let grip = platform.rolling_grip_permille.min(1_000);
+                    let impulse = if body.is_sphere() && grip > 0 && platform.friction_permille > 0
+                    {
+                        Self::rolling_grip_impulse(body, &previous, support, grip)
+                    } else {
+                        None
+                    };
+                    if let Some((velocity, omega)) = impulse {
+                        // The impulse already carries the platform's tangent
+                        // motion in both v and ω. Remove only the part the
+                        // solver will integrate from the positional carry, so
+                        // the platform does not move the sphere twice. A
+                        // stationary platform has no carry: the impulse is
+                        // free to start a spinning ball.
+                        riding_before.insert((platform.zone, body.id), [0; 3]);
+                        driven.push((platform.zone, body.id, velocity, omega));
+                        let dt = dt_ns as i128;
+                        let residual = |delta: i64, velocity: i64| -> i64 {
+                            if delta == 0 {
+                                0
+                            } else {
+                                (delta as i128 - velocity as i128 * dt / 1_000_000_000) as i64
+                            }
+                        };
+                        let mut carried = body.aabb();
+                        for (axis, value) in [
+                            residual(delta[0], velocity[0]),
+                            delta[1],
+                            residual(delta[2], velocity[2]),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            carried.min[axis] += value;
+                            carried.max[axis] += value;
+                        }
+                        riders.push((body.id, carried));
+                        continue;
+                    }
+                    riding_before.insert((platform.zone, body.id), support);
                     let friction = platform.friction_permille.min(1_000) as i128;
                     let carried_delta = [
                         (delta[0] as i128 * friction / 1_000) as i64,
@@ -2413,6 +2624,18 @@ impl World {
                 space.place_body(id, aabb);
             }
         }
+        // A gripped sphere's horizontal motion and spin are integrated by the
+        // solver / orientation step from this impulse; a non-gripped rider
+        // keeps its old velocity.
+        for (zone, id, velocity, omega) in driven {
+            self.sim.space_mut(zone).set_velocity(id, velocity);
+            if let Some(zone_ref) = self.zones.iter_mut().find(|zone_ref| zone_ref.id == zone) {
+                if let Some(body) = zone_ref.bodies.iter_mut().find(|body| body.id == id) {
+                    body.velocity_mm_s = velocity;
+                    body.angular_velocity_mrad_s = omega;
+                }
+            }
+        }
         self.pending_sweeps.extend(sweeps);
         riding_before
     }
@@ -2429,13 +2652,15 @@ impl World {
     /// Kinematic rolling spin for a supported sphere.
     ///
     /// The effective centre velocity is the body's own velocity plus the
-    /// platform tangent velocity already recorded by [`Self::support_velocity`].
-    /// For a sphere of radius `R` on a surface with unit normal `n`, rolling
-    /// without slipping gives `ω = (n × v_t) / R`; this is the same expression
-    /// in milliradians per second. It is a visual/kinematic rule, not a friction
-    /// impulse: there is no torque, no moment of inertia and no relative-slip
-    /// solve. A non-sphere returns zero because its collider is not
-    /// rotationally symmetric.
+    /// residual platform tangent velocity recorded by
+    /// [`Self::support_velocity`]. For a gripped sphere that residual is zero:
+    /// the platform motion is already in the body's velocity. For a sphere of
+    /// radius `R` on a surface with unit normal `n`, rolling without slipping
+    /// gives `ω = (n × v_t) / R`; this is the same expression in milliradians
+    /// per second. It stays a visual/kinematic rule for the no-grip path:
+    /// M1.123's contact impulse changes both velocity and spin, and a gripped
+    /// sphere does not call this function. A non-sphere returns zero because
+    /// its collider is not rotationally symmetric.
     fn rolling_spin(body: &Body, platform: &StaticBody, support_velocity: [i64; 3]) -> [i64; 3] {
         let Some(radius) = body.sphere_radius_mm() else {
             return [0; 3];
@@ -2508,12 +2733,19 @@ impl World {
                         platform.velocity_mm_s,
                         platform.friction_permille,
                     );
-                    after.insert((platform.zone, body.id), support);
-                    if body.is_sphere() {
-                        rolling.insert(
-                            (platform.zone, body.id),
-                            Self::rolling_spin(body, wall, support),
-                        );
+                    let grip = platform.rolling_grip_permille.min(1_000);
+                    if body.is_sphere() && grip > 0 && platform.friction_permille > 0 {
+                        // The contact impulse already changed both velocity and
+                        // spin; a second kinematic spin here would overwrite it.
+                        after.insert((platform.zone, body.id), [0; 3]);
+                    } else {
+                        after.insert((platform.zone, body.id), support);
+                        if body.is_sphere() {
+                            rolling.insert(
+                                (platform.zone, body.id),
+                                Self::rolling_spin(body, wall, support),
+                            );
+                        }
                     }
                 }
             }

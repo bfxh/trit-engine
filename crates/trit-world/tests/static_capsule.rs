@@ -8,7 +8,7 @@ fn a_static_capsule_round_trips_scene_version_eight() {
     assert_eq!(id, 1);
 
     let text = world.to_scene_text();
-    assert!(text.starts_with("trit-world 8\n"), "{text}");
+    assert!(text.starts_with("trit-world 9\n"), "{text}");
     assert!(
         text.contains("static 1 1 800 500 -200 1200 1500 200 1 65535 7 capsule:200:300"),
         "{text}"

@@ -484,13 +484,13 @@ fn a_capsule_platform_round_trips_scene_version_eight() {
     assert!(world.set_platform_friction(id, 250));
 
     let text = world.to_scene_text();
-    assert!(text.starts_with("trit-world 8\n"), "{text}");
+    assert!(text.starts_with("trit-world 9\n"), "{text}");
     assert!(
         text.contains("static 1 1 -200 200 -200 200 800 200 1 65535 0 capsule:200:100"),
         "{text}"
     );
     assert!(
-        text.contains("platform 1 1 0 1000 0 friction:250"),
+        text.contains("platform 1 1 0 1000 0 friction:250 grip:0"),
         "{text}"
     );
 

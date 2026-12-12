@@ -4005,3 +4005,23 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
   - swrast 64×48 下，同半径球转 45° 后与 identity 帧有超过 10 个像素不同，色带确实随朝向移动。
 - **测试账**：默认 **625 → 635**、SQLite **630 → 640**、`crc-soft` **625 → 635**；world **129 → 137**（新增 8 条 `sphere_roll.rs`），runtime **78 → 79**，swrast **24 → 25**，其余 crate 计数不变。`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - **边界**：没有 OBB、角动量、转动惯量、扭矩、角冲量或摩擦系数；滚动是 `ω=(n×v_t)/R` 的运动学规则，不是刚体求解。球体在平台上时位置仍由平台 delta 搬运，自旋由支撑速度事后推导；自由飞行自旋不衰减。`InstanceView.rotation` 只对球体有值，盒 / 竖直胶囊仍是 identity；`trit-check` / `trit-game` 还没有读 `orientation_q30`，体检与玩法仍把球当各向同性形状。`trit-pack 2` 不变。
+
+#### 5.101 M1.123：球体接触冲量，让滚动反向影响平动
+
+- **为什么不是再加一个角动量字段**：M1.122 的 `ω` 是从平台支撑速度事后算出的，球体的速度与自旋没有交换。只把 `Iω` 存下来、不处理接触点，滚动仍然不会推动球。M1.123 把平台支撑点当成一次切向冲量：速度、角速度由同一个 `J` 更新，这才有“滚动反向影响平动”。
+- **平台参数**：`Platform` 新增 `rolling_grip_permille: u16`，默认 `0`；`set_platform_rolling_grip` 越界夹到 `1000`。`0` 完全走 M1.122；`grip>0` 且 `friction_permille>0` 才进入冲量路径。`friction_permille` 仍先缩放平台切向速度，因此 friction 0 时不会把球拉停，而是回到旧搬运。
+- **接触几何**：`contact_normal_millionths` 给单位法线（1e6 定点）：盒平台是 `[0,1,0]`；胶囊平台取平台顶部球心到球体中心的向量并归一化。接触点 `r = -R n`，球体接触速度 `v_c = v + ω × r`，相对平台切向速度 `v_slip = v_c - v_platform_t`，再投到切平面。
+- **冲量**：球体 `I = 2/5 m R²`，切向有效质量 `2m/7`；`J = -(2m/7)·(grip/1000)·v_slip`。`v += J/m`，`ω += (r × J)/I`（mrad/s），角速度仍夹在 `MAX_BODY_SPIN_MRAD_S`。这是每 tick 一次的理想切向冲量，不是 Coulomb 法向力求解：世界没有重力、法向冲量或 μN 上限。
+- **搬运补偿**：带 grip 的球体仍由平台搬运，但只补 `delta - v_new·dt` 的剩余水平位移，避免“平台搬一次 + solver 再走一次”。平台水平 delta 为 0 时不补任何位移，所以静止平台上的自旋能把球推走；垂直 delta 始终全量搬运，升降台不会给球竖直速度。
+- **支撑与自旋**：带 grip 球体的 `support_velocity_mm_s` 为 0，因为冲量已经把平台运动并进自身速度，离开时不能再继承一次；`rebuild_support` 也不再调用 `rolling_spin` 覆盖冲量算出的自旋。`grip=0` 或 friction 0 仍走 `rolling_spin`。
+- **场景 v9**：`SCENE_VERSION = 9`，头 `trit-world 9`；platform 行从 7 字段扩到 8，末尾追加 `grip:<permille>`。解析器接受 6–8 字段：6 字段旧行 `friction=1000 / grip=0`，7 字段必须是 `friction:`，8 字段再读 `grip:`；两个值都不得超过 1000。v1–v8 仍读，写文件总是 v9。
+- **实测**：
+  - 盒平台 500 mm/s、100 ms、grip 1000：球中心 x=50，`velocity=[142,0,0]`，`angular_velocity=[0,0,3550]`，`support=[0,0,0]`；接触速度约 500，冲量把滑移消掉。
+  - 同平台 grip 500：`velocity=[71,0,0]`、`angular_velocity=[0,0,1775]`，中心仍 x=50（剩余位移由搬运补）。
+  - 同平台 friction 500、grip 1000：`velocity=[71,0,0]`，证明 friction 只缩放支撑速度一次，没有把 grip 再平方一次。
+  - 盒平台 `[0,500,0]`、grip 1000：球中心 y≈351，`velocity=[0,0,0]`、自旋 0；升降仍是位置搬运。
+  - 胶囊平台 `Capsule(200,100)` 中心 y=500、速度 `[500,0,0]`，球 `r=100` 在 `[0,900,0]`：中心 x=50，`velocity=[142,0,0]`、`angular_velocity=[0,0,3550]`。
+  - 静止盒平台、球自旋 `[0,0,-5000]`、grip 1000：球中心 x 落在 10..20，`velocity=[142,0,0]`、`angular_velocity=[0,0,-1450]`；自旋确实把球推走。
+  - v9 往返保留 `grip:600`；`grip:1001` 解析报 “exceeds 1000”；setter 把 4000 夹到 1000。
+- **测试账**：默认 **635 → 643**、SQLite **640 → 648**、`crc-soft` **635 → 643**；world **137 → 145**（新增 8 条 `rolling_grip.rs`），其余 crate 计数不变。`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- **边界**：仍只有球体能转；盒 / 竖直胶囊 identity。冲量只处理平台支撑，不处理球-球、球-静态墙、自由飞行落地；没有重力、法向力、μN、滚动阻力、OBB、持久角动量张量或连续碰撞冲量队列。`trit-check` / `trit-game` 仍未读 `orientation_q30`；`trit-pack 2` 与 LSSMJ `view-api/2` 未改。

@@ -26,6 +26,7 @@ const WORLD_HEADER_V5: &str = "trit-world 5";
 const WORLD_HEADER_V6: &str = "trit-world 6";
 const WORLD_HEADER_V7: &str = "trit-world 7";
 const WORLD_HEADER_V8: &str = "trit-world 8";
+const WORLD_HEADER_V9: &str = "trit-world 9";
 
 /// Current world scene-text version written by [`World::to_scene_text`].
 ///
@@ -40,9 +41,10 @@ const WORLD_HEADER_V8: &str = "trit-world 8";
 /// `spin:<x>:<y>:<z>` (milliradians per second) and
 /// `quat:<x>:<y>:<z>:<w>` (Q30) after the shape token. A spherical body writes
 /// the readable `sphere:<radius>` shape; a non-sphere writes zero spin and
-/// identity orientation. Versions 1-7 still load with identity orientation
-/// and zero spin; the next save writes version 8.
-pub const SCENE_VERSION: u32 = 8;
+/// identity orientation. Version 9 appends a per-platform rolling grip token,
+/// `grip:<permille>`, after `friction:`. Versions 1-8 still load; a missing
+/// grip reads as `0`, and the next save writes version 9.
+pub const SCENE_VERSION: u32 = 9;
 const SET_HEADER: &str = "trit-scenes 1";
 
 /// Why a scene file could not be read or written.
@@ -392,7 +394,7 @@ impl World {
     /// body after a load cannot reuse a live id.
     pub fn to_scene_text(&self) -> String {
         let mut out = String::new();
-        let _ = writeln!(out, "{WORLD_HEADER_V8}");
+        let _ = writeln!(out, "{WORLD_HEADER_V9}");
         write_world_lines(self, &mut out);
         out
     }
@@ -411,10 +413,11 @@ impl World {
             && header != WORLD_HEADER_V6
             && header != WORLD_HEADER_V7
             && header != WORLD_HEADER_V8
+            && header != WORLD_HEADER_V9
         {
             return Err(parse_error(
                 line,
-                format!("expected `{WORLD_HEADER_V1}` to `{WORLD_HEADER_V8}`"),
+                format!("expected `{WORLD_HEADER_V1}` to `{WORLD_HEADER_V9}`"),
             ));
         }
         let world = parse_world(&mut reader, line)?;
@@ -617,13 +620,14 @@ fn write_world_lines(world: &World, out: &mut String) {
     for platform in platforms {
         let _ = writeln!(
             out,
-            "platform {} {} {} {} {} friction:{}",
+            "platform {} {} {} {} {} friction:{} grip:{}",
             platform.zone,
             platform.id,
             platform.velocity_mm_s[0],
             platform.velocity_mm_s[1],
             platform.velocity_mm_s[2],
-            platform.friction_permille
+            platform.friction_permille,
+            platform.rolling_grip_permille
         );
     }
 
@@ -849,11 +853,11 @@ fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World, SceneErro
                 push_static_shape(&mut world, zone, id, aabb, shape, layer, mask, asset);
             }
             "platform" => {
-                if !(6..=7).contains(&fields.len()) {
+                if !(6..=8).contains(&fields.len()) {
                     return Err(parse_error(
                         line,
                         format!(
-                            "expected 6 to 7 fields on `platform`, found {}",
+                            "expected 6 to 8 fields on `platform`, found {}",
                             fields.len()
                         ),
                     ));
@@ -871,7 +875,7 @@ fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World, SceneErro
                     i64_at(&fields, 4, line, "velocity y")?,
                     i64_at(&fields, 5, line, "velocity z")?,
                 ];
-                let friction_permille = if fields.len() == 7 {
+                let friction_permille = if fields.len() >= 7 {
                     let token = fields[6];
                     let Some(rest) = token.strip_prefix("friction:") else {
                         return Err(parse_error(
@@ -892,6 +896,27 @@ fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World, SceneErro
                 } else {
                     1_000
                 };
+                let rolling_grip_permille = if fields.len() == 8 {
+                    let token = fields[7];
+                    let Some(rest) = token.strip_prefix("grip:") else {
+                        return Err(parse_error(
+                            line,
+                            format!("unknown platform token `{token}`"),
+                        ));
+                    };
+                    let value: u16 = rest.parse().map_err(|_| {
+                        parse_error(line, format!("malformed platform grip `{token}`"))
+                    })?;
+                    if value > 1_000 {
+                        return Err(parse_error(
+                            line,
+                            format!("platform grip `{token}` exceeds 1000"),
+                        ));
+                    }
+                    value
+                } else {
+                    0
+                };
                 platforms.push((
                     line,
                     Platform {
@@ -899,6 +924,7 @@ fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World, SceneErro
                         id,
                         velocity_mm_s,
                         friction_permille,
+                        rolling_grip_permille,
                     },
                 ));
             }
