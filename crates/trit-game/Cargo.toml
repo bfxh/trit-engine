@@ -1,0 +1,15 @@
+[package]
+name = "trit-game"
+version = "0.1.0"
+edition = "2021"
+description = "L3 gameplay: a player controller that writes velocity before the world tick"
+publish = false
+
+[dependencies]
+trit-spatial = { path = "../trit-spatial" }
+trit-world = { path = "../trit-world" }
+
+[dev-dependencies]
+trit-kernel = { workspace = true }
+trit-runtime = { path = "../trit-runtime" }
+trit-view-adapter = { path = "../trit-view-adapter" }

@@ -903,14 +903,50 @@ impl Runtime {
         dt_ns: u64,
         mut simulate: S,
     ) -> Result<Option<FrameOutcome>, RuntimeError> {
+        self.frame_owned_dt_with(
+            backend,
+            clear_rgba,
+            asset,
+            dt_ns,
+            |_, _| {},
+            move |camera, _, step| simulate(camera, step),
+        )
+    }
+
+    /// One owned-world frame with a hook on each side of the world tick.
+    ///
+    /// `before_tick` runs before every fixed step with the scene set still at
+    /// the previous tick's positions. That is where gameplay writes velocity
+    /// (player input, AI, moving platforms driven by a script); the world tick
+    /// then integrates it with collision response. `after_tick` runs after the
+    /// tick and can read the moved bodies — a camera follow belongs there.
+    ///
+    /// [`Runtime::frame_owned_dt`] is this method with an empty `before_tick`
+    /// and its `simulate` callback in `after_tick`, so existing callers keep the
+    /// exact old order.
+    pub fn frame_owned_dt_with<B, Before, After>(
+        &mut self,
+        backend: &mut B,
+        clear_rgba: [f32; 4],
+        asset: u64,
+        dt_ns: u64,
+        mut before_tick: Before,
+        mut after_tick: After,
+    ) -> Result<Option<FrameOutcome>, RuntimeError>
+    where
+        B: ViewBackend,
+        Before: FnMut(&mut WorldSet, Step<'_>),
+        After: FnMut(&mut WorldPos, &WorldSet, Step<'_>),
+    {
         if self.scenes.is_empty() {
             return Err(RuntimeError::NoWorld);
         }
         let instances = self.owned_instances(asset);
         let mut scenes = std::mem::take(&mut self.scenes);
         let result = self.frame_with_dt(backend, &instances, clear_rgba, dt_ns, |camera, step| {
+            before_tick(&mut scenes, step);
             scenes.tick(step.dt_ns);
-            simulate(camera, step);
+            after_tick(camera, &scenes, step);
         });
         self.scenes = scenes;
         result

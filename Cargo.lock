@@ -1368,6 +1368,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "trit-game"
+version = "0.1.0"
+dependencies = [
+ "trit-kernel",
+ "trit-runtime",
+ "trit-spatial",
+ "trit-view-adapter",
+ "trit-world",
+]
+
+[[package]]
 name = "trit-headless"
 version = "0.1.0"
 dependencies = [

@@ -38,6 +38,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("trit-store", &["trit-kernel"]),
     ("trit-headless", &["trit-kernel"]),
     ("trit-check", &["trit-spatial", "trit-world"]),
+    ("trit-game", &["trit-spatial", "trit-world"]),
     (
         "trit-runtime",
         &[
@@ -87,6 +88,19 @@ const FORBIDDEN: &[(&str, &[(&str, &str)])] = &[
             ("trit_runtime", "the inspector must not drive the loop"),
             ("trit_swrast", "the inspector must not know a renderer"),
             ("SceneFrame", "the inspector looks at positions, not frames"),
+        ],
+    ),
+    (
+        "trit-game",
+        &[
+            ("trit_runtime", "gameplay must not know the frame loop"),
+            ("trit_swrast", "gameplay must not know a renderer"),
+            ("trit_check", "gameplay must not run the inspector"),
+            ("SceneFrame", "gameplay writes velocity, not frames"),
+            (
+                "ViewBackend",
+                "gameplay must not know the presentation contract",
+            ),
         ],
     ),
     (

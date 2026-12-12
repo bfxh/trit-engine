@@ -39,6 +39,7 @@
 | L2 | `trit-sim` | body 表、扫掠响应、动量交换、步末接触观察 | spatial | 帧循环、像素、检查器 |
 | L2 | `trit-world` | zone（场景）、body、可移动的带 id 静态体、触发器、接触边沿、空间查询、每 tick 重建的网格 | sim · spatial | 帧循环、渲染器、快照 |
 | L3 | `trit-runtime` | 帧循环、状态机、固定步、提交、输入接 tick、拥有世界 | kernel · latency · view-adapter · input · world（生产）/ sim · check（仅测试） | 像素怎么来、按键从哪个设备来 |
+| L3 | `trit-game` | 玩家规则：输入意图 → 速度，重力/跳跃/落地探测；跑在 `World::tick` 之前 | spatial · world | 帧循环、渲染器、检查器、帧格式 |
 | L3 | `trit-check` | 只看位置的场景体检（可接调用方的体表，也可接循环拥有的世界与关卡几何） | spatial · world | 帧循环、渲染器、怎么 tick |
 | L3 | `trit-store` | Journal / Snapshot / CAS / GC | kernel | 帧内的一切 |
 | L4 | `trit-swrast` | 把 `SceneFrame` 变成真像素 | view-adapter · spatial | body、tick、循环 |
@@ -332,6 +333,17 @@ Boot ──► Running ──► Paused
 - **不覆盖非空目录**：保存拒绝混合旧包，避免 manifest 与残留场景文件不一致；这是包层的保守规则，不是世界层的。
 - **Runtime 仍是适配器**：`with_level_pack` 只把包里的 `WorldSet` 交出去，帧循环不认识 manifest，也不认识资源。
 
+
+
+## 7.26 M1.90 实际动了什么：玩家规则是一层，不是循环里的 if
+
+玩家控制器没有进 `Runtime`，也没有进 `trit-world`：它是一条独立的 L3 规则，只认识世界和几何。
+
+- **写速度的时机是契约**：`PlayerController::step` 必须在 `World::tick` 之前调用；`Runtime::frame_owned_dt_with(before_tick, after_tick)` 就是这个位置。`before_tick` 拿到的场景集仍在上一个 tick 的位置，写入的 velocity 由本 tick 的求解器消费；`after_tick` 读到的是本 tick 的结果，相机跟随放这里。
+- **落地是查询，不是求解器写的标志**：脚下 2 mm 的探针用 `overlaps_filtered(PLAYER_LAYER, WORLD_LAYER)`，玩家自己的 body 因 mask 不匹配被排除。站上箱子、站上墙顶、走下楼沿都走同一条查询，不需要世界长一个 `grounded` 字段。
+- **跳跃是边沿**：控制器记住上一帧的 `jump`，只消费上升沿；按住不会在落地帧自动再跳。重力是每步 `v -= g·dt`，没有浮点，也没有把 `World` 的 tick 拆开。
+- **分层没破**：`trit-game` 只依赖 `spatial · world`；`Runtime` 不认识玩家，`World` 不认识输入，渲染器更不知道有玩家这回事。demo 里渲染关掉后玩家照走、相机照跟，submits 不变。
+- **代价**：玩家是普通 AABB，没有胶囊/台阶自动上台/斜坡；输入映射（按键→`PlayerInput`）仍在调用方，`InputFrame` 没有“按住”语义。
 
 ## 8. 新增一个 crate 的清单
 

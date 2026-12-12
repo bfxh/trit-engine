@@ -3522,6 +3522,29 @@ M1.88 让一个世界能存成文件，但一个关卡通常不止一个场景�
 **缺口**：资源引用只在包级，body / 静态体还没有逐实体 asset 字段；manifest 只有 v1，场景只有 v1→v2 这一条迁移；保存不是事务，写一半失败会留下半个包；没有二进制 / 压缩 / 资源导入。
 
 
+
+#### 5.68 M1.90：玩家规则是一条预 tick 的边，不是循环里的 if
+
+引擎已经能 tick、能碰、能画，但没有任何东西"想走"。这一节补的不是渲染，也不是物理，而是 **gameplay 写速度的时机**。
+
+- **两个钩子，不是一个**：`Runtime::frame_owned_dt_with(before_tick, after_tick)`。`before_tick` 在每个固定步的 `World::tick` **之前**拿到整个 `WorldSet`，这是玩家/AI/脚本写 velocity 的唯一正确位置；`after_tick` 在 tick 之后拿到 `&WorldSet`，相机跟随放这里。原来的 `frame_owned_dt` 仍是 `before = 空`、`simulate` 放 after，逐字保持旧顺序。
+- **玩家是普通 AABB**：`trit-game::PlayerController` 在 `PLAYER_LAYER`（2）上 `spawn_filtered`，mask 只认 `WORLD_LAYER`（1）。走路是 `vx/vz = input * speed`，重力是 `vy -= g·dt`，跳跃只消费 `jump` 的上升沿；墙、地板、箱子都是求解器的答案。
+- **落地是查询**：脚下 2 mm 的薄盒用 `overlaps_filtered(PLAYER_LAYER, WORLD_LAYER)` 查。玩家自己的 body 因 mask 不匹配被排除；站上墙顶、站上箱子、走下楼沿都走同一条查询。没有 `Body::grounded` 字段，也没有让求解器回写玩法标志。
+- **两场景一帧**：`before_tick` 可以按场景顺序驱动两个玩家，两个世界各自 tick；相机只跟随 active 场景的玩家。玩家不拥有循环，循环也不认识玩家。
+- **实测**（`cargo run --release -p trit-game --example player_demo`，120 Hz）：
+
+```text
+fall: 90 frames, centre y 451, grounded true, submits 90
+jump: peak centre y 1509 (+1058 mm), landed y 451, grounded true
+walk: centre x 2850, front x 3000 (wall face 3000), grounded true
+render off: x 2850 -> 450 (-2400 mm), submits 391 -> 391, camera x 450
+runtime: 511 ticks, 391 rendered frames, 120 skipped frames
+```
+
+**测试账**：+5 `trit-game`（落地、撞墙不穿且不爬、跳跃单边沿并落回、`Runtime` 钩子先于 tick 且相机后于 tick、两场景同帧各驱动一个玩家），默认 **481 → 486**、sqlite **486 → 491**。
+
+**缺口**：只有 AABB，没有胶囊/台阶自动上台/斜坡；输入映射（按键→`PlayerInput`）仍在调用方，`InputFrame` 没有"按住"语义；相机跟随是 demo 的 `after_tick` 接线，不是运行时的内建策略；没有动画、没有角色状态机（走/跑/蹲），也没有网络预测。
+
 ## 6. 依据
 
 - Kim et al., *Post-Render Warp with Late Input Sampling Improves Aiming Under High Latency Conditions*, HPG 2020：只做旋转 warp 就能消掉 80ms 额外延迟带来的约 80% 瞄准性能损失。
