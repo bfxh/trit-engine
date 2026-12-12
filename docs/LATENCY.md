@@ -3683,3 +3683,15 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
   - 同一胶囊穿静态薄墙报 **340 mm** `static-pass-through`；斜切静态盒角报 0 条。
 - **测试账**：check 79 → 84（+5 条扫掠胶囊），默认 **531 → 536**、SQLite **536 → 541**、`crc-soft` **531 → 536**；`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - **缺口**：只支持竖直胶囊；胶囊-胶囊扫掠假定另一个胶囊在整段路径上静止（与旧 body sweep 只挑一个 mover 的限制一致）；每对候选最多 140 次 `f64` 距离求值，只发生在通过宽相位的少数 pair 上；没有旋转胶囊，也没有把 `trit-sim` 的保守推进 TOI 搬过来——体检仍是独立实现，保留第二双眼睛。
+
+#### 5.77 M1.99：两边都动时，扫掠要在相对帧里算
+
+- **旧扫掠只挑一个 mover**：`swept_pairs` 产生候选后，旧代码取第一个有 `prev_center_mm` 的体当 mover，另一个体用**当前**位置当靶。两个体相向而行时，各自只扫到对方的新位置，两个扫掠都可能停在空处——两端不重叠，报告却是 `clean`。
+- **相对位移**：`a_prev = a.prev.unwrap_or(now)`、`b_prev` 同理，`a_delta = now - prev`。取位移较大的体当报告主体，扫掠位移是 `a_delta - b_delta`，另一个体固定在 `other_prev`。盒-盒仍用 `sweep_toi`；胶囊仍用 `swept_distance_toi`，只是另一个胶囊/盒的中心取起始位置。
+- **起点和终点都在形状层判**：`pair_depth_at(mover, mover_prev, other, other_prev)` 查起点，`pair_depth_at(..., now, ..., now)` 查终点；只有两头都不叠才扫。包络角仍然只用于宽相位和 `tunneling` 门槛。
+- **`amount_mm` 的口径**：单动时相对位移等于原位移，旧数字逐位不变；双动时它是**相对接近距离**（`|a_delta - b_delta| * toi`），不是某一个体自己走过的路。这样“首次接触前还差多少”在双动场景里仍然可读；文档和测试都按这个口径写。
+- **实测**（`cargo test -p trit-check`，新增 2 条）：
+  - 两个 20 mm 盒子各走 200 mm 相向而行：旧扫掠的 mover 只走 200 mm，靶在对方的新位置，扫不到；相对扫掠闭合 400 mm，在 **180 mm** 处首次接触，报 1 条 `pass-through`（id 1 / other 2）。
+  - 两个半径 10 mm 的胶囊同样各走 200 mm：半径和 20 mm，相对闭合 400 mm，同样在 **180 mm** 处首次接触，报 1 条。
+- **测试账**：check 84 → 86（+2 双动），默认 **536 → 538**、SQLite **541 → 543**、`crc-soft` **536 → 538**；`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- **缺口**：仍只支持竖直胶囊；静态几何没有“两边都动”的问题，路径不变；双动时报告只点名位移较大的体，另一个只在 `other` 里；没有旋转、没有角速度，也没有把求解器的保守推进 TOI 搬过来。

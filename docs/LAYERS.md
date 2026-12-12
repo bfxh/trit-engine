@@ -416,3 +416,10 @@ Boot ──► Running ──► Paused
 - **起点/终点是形状语义，不是包络语义**：`pair_depth_at` 与 `body_aabb_depth_at` 回答“这一对在起点到底叠没叠”，扫掠只在两端都不叠时才有意义。包络仍用于宽相位和 `tunneling` 门槛，不能拿它决定“是不是已经重叠”。
 - **静态几何同层同规则**：`static-pass-through` 与 `pass-through` 共用 `swept_distance_toi` 的判定方式，区别只在静态入口没有 body 的宽相位、几何来自 `StaticBody`。几何仍不会让开，报告仍只是诊断。
 - **没破的边**：`trit-check` 不依赖 `trit-sim` / `trit-game`；`trit-world` 不依赖 `trit-check`；`trit-runtime` 的帧循环仍不调用体检；`SceneFrame` 契约未改，渲染仍只认 flags 里的可选 hint。
+
+## 7.35 M1.99 实际动了什么：相对帧属于 L3 的体检，不属于 L2 的求解器
+
+- **相对位移是检查器的语义**：`trit-check` 自己算 `a_delta - b_delta`、自己挑报告主体；`trit-sim` 仍按每个 mover 的绝对路径推进，不知道体检把两边放进同一个相对帧。求解器的 TOI 和体检的 TOI 继续是两套实现。
+- **形状判仍只有一套入口**：`pair_depth_at` 同时接受两个中心，起点和终点都用它；`pair_sweep_toi` 只接受一个相对位移和另一个体的起始中心，盒-盒/胶囊-盒/盒-胶囊/胶囊-胶囊四种组合共用同一条分派。没有为“双动”新增第二套窄相位。
+- **`amount_mm` 的口径写进 L3**：单动是原位移，双动是相对接近距离。`Finding` 的读法不变，但数字的含义随运动状态变；这条写进 §5.77，避免把双动的 180 mm 误读成某一个体走了 180 mm。
+- **没破的边**：`trit-check` 不依赖 `trit-sim` / `trit-game`；`trit-world` 不依赖 `trit-check`；`trit-runtime` 的帧循环仍不调用体检；静态几何路径与 `SceneFrame` 契约未改。

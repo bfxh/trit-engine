@@ -902,28 +902,42 @@ pub fn check_bounded(
         if a.space != b.space || !interacts(a.layer, a.mask, b.layer, b.mask) {
             continue;
         }
-        let (mover, prev, other) = match (a.prev_center_mm, b.prev_center_mm) {
-            (Some(prev), _) => (a, Some(prev), b),
-            (None, Some(prev)) => (b, Some(prev), a),
-            (None, None) => continue,
-        };
-        let Some(prev) = prev else { continue };
+        let a_prev = a.prev_center_mm.unwrap_or(a.center_mm);
+        let b_prev = b.prev_center_mm.unwrap_or(b.center_mm);
+        let a_delta = center_delta(a_prev, a.center_mm);
+        let b_delta = center_delta(b_prev, b.center_mm);
+        if a_delta == [0, 0, 0] && b_delta == [0, 0, 0] {
+            continue;
+        }
+        // Both bodies can move. Sweeping only one of them against where the
+        // other ended would miss two bodies closing on each other: each one's
+        // own sweep can stop short of the other's *new* position. Work in the
+        // relative frame instead — the faster body moves by `a - b`, the other
+        // stays where it started this tick.
+        let (mover, mover_prev, mover_delta, other, other_prev, other_delta) =
+            if length_sq(a_delta) >= length_sq(b_delta) {
+                (a, a_prev, a_delta, b, b_prev, b_delta)
+            } else {
+                (b, b_prev, b_delta, a, a_prev, a_delta)
+            };
         // Both ends overlapping is the interpenetration case, already reported;
         // starting inside the other body is not a crossing either. The test is
         // shape-aware: a capsule whose *envelope* clips a box corner is not
         // inside it, and skipping the sweep there would hide a real crossing.
-        let other_center = other.center_mm;
-        if pair_depth_at(mover, prev, other, other_center) > config.overlap_eps_mm
-            || pair_depth(mover, other, &mover.aabb(), &other.aabb()) > config.overlap_eps_mm
+        if pair_depth_at(mover, mover_prev, other, other_prev) > config.overlap_eps_mm
+            || pair_depth_at(mover, mover.center_mm, other, other.center_mm) > config.overlap_eps_mm
         {
             continue;
         }
         let delta = [
-            mover.center_mm.x - prev.x,
-            mover.center_mm.y - prev.y,
-            mover.center_mm.z - prev.z,
+            mover_delta[0] - other_delta[0],
+            mover_delta[1] - other_delta[1],
+            mover_delta[2] - other_delta[2],
         ];
-        if let Some(toi) = pair_sweep_toi(mover, prev, other, delta) {
+        if delta == [0, 0, 0] {
+            continue;
+        }
+        if let Some(toi) = pair_sweep_toi(mover, mover_prev, delta, other, other_prev) {
             if toi > 0.0 {
                 let travelled = ((delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2])
                     as f64)
@@ -1186,6 +1200,16 @@ fn depth_from(distance: f64, reach: f64) -> i64 {
     }
 }
 
+fn center_delta(from: Point, to: Point) -> [i64; 3] {
+    [to.x - from.x, to.y - from.y, to.z - from.z]
+}
+
+fn length_sq(delta: [i64; 3]) -> i128 {
+    delta[0] as i128 * delta[0] as i128
+        + delta[1] as i128 * delta[1] as i128
+        + delta[2] as i128 * delta[2] as i128
+}
+
 /// Time of impact for a moving body against another body.
 ///
 /// Box-box keeps the exact slab sweep. Once either side is a capsule the
@@ -1194,18 +1218,26 @@ fn depth_from(distance: f64, reach: f64) -> i64 {
 /// the sweep asks when that distance first falls below the radius (or the sum
 /// of radii) along the path. Box-box is left on `sweep_toi` because an exact
 /// slab answer is both cheaper and less code.
-fn pair_sweep_toi(mover: &Body, prev: Point, other: &Body, delta: [i64; 3]) -> Option<f32> {
+fn pair_sweep_toi(
+    mover: &Body,
+    prev: Point,
+    delta: [i64; 3],
+    other: &Body,
+    other_prev: Point,
+) -> Option<f32> {
     match (mover.shape, other.shape) {
-        (Shape::Box, Shape::Box) => sweep_toi(&mover.aabb_at(prev), delta, &other.aabb()),
+        (Shape::Box, Shape::Box) => {
+            sweep_toi(&mover.aabb_at(prev), delta, &other.aabb_at(other_prev))
+        }
         (Shape::Capsule(capsule), Shape::Box) => {
-            swept_capsule_box_toi(prev, delta, capsule, &other.aabb())
+            swept_capsule_box_toi(prev, delta, capsule, &other.aabb_at(other_prev))
         }
         (Shape::Box, Shape::Capsule(capsule)) => {
             let half = mover.half_mm.max(0) as f64;
             let capsule_center = [
-                other.center_mm.x as f64,
-                other.center_mm.y as f64,
-                other.center_mm.z as f64,
+                other_prev.x as f64,
+                other_prev.y as f64,
+                other_prev.z as f64,
             ];
             let reach = capsule.radius_mm as f64;
             swept_distance_toi(prev, delta, |center| {
@@ -1216,9 +1248,9 @@ fn pair_sweep_toi(mover: &Body, prev: Point, other: &Body, delta: [i64; 3]) -> O
         }
         (Shape::Capsule(a_capsule), Shape::Capsule(b_capsule)) => {
             let other_center = [
-                other.center_mm.x as f64,
-                other.center_mm.y as f64,
-                other.center_mm.z as f64,
+                other_prev.x as f64,
+                other_prev.y as f64,
+                other_prev.z as f64,
             ];
             let reach = (a_capsule.radius_mm + b_capsule.radius_mm) as f64;
             swept_distance_toi(prev, delta, |center| {
@@ -1681,6 +1713,48 @@ mod tests {
             0,
             "{}",
             report.summary()
+        );
+    }
+
+    #[test]
+    fn two_boxes_closing_on_each_other_are_a_pass_through() {
+        // Each box moves 200 mm in opposite directions. Sweeping only the first
+        // against the second's *new* position sees 200 mm of empty space and
+        // misses the crossing; the relative sweep closes 400 mm and meets after
+        // 180 mm, when the 20 mm boxes first touch.
+        let a = cube(1, 100, 500, 0, 10).moved_from(Point::new(-100, 500, 0));
+        let b = cube(2, -100, 500, 0, 10).moved_from(Point::new(100, 500, 0));
+        let report = check(&[a, b], None, &CheckConfig::default());
+        assert_eq!(report.count(Kind::PassThrough), 1, "{}", report.summary());
+        let finding = report
+            .findings()
+            .iter()
+            .find(|f| f.kind == Kind::PassThrough)
+            .expect("pass-through");
+        assert_eq!(finding.id, 1);
+        assert_eq!(finding.other, Some(2));
+        assert!(
+            (175..=185).contains(&finding.amount_mm),
+            "{}",
+            finding.amount_mm
+        );
+    }
+
+    #[test]
+    fn two_capsules_closing_on_each_other_are_a_pass_through() {
+        let a = capsule(1, 100, 20, 0, 10, 10).moved_from(Point::new(-100, 20, 0));
+        let b = capsule(2, -100, 20, 0, 10, 10).moved_from(Point::new(100, 20, 0));
+        let report = check(&[a, b], None, &CheckConfig::default());
+        assert_eq!(report.count(Kind::PassThrough), 1, "{}", report.summary());
+        let finding = report
+            .findings()
+            .iter()
+            .find(|f| f.kind == Kind::PassThrough)
+            .expect("pass-through");
+        assert!(
+            (175..=185).contains(&finding.amount_mm),
+            "{}",
+            finding.amount_mm
         );
     }
 
