@@ -430,3 +430,10 @@ Boot ──► Running ──► Paused
 - **两把半长各管一件事**：`widest_half_mm` 是宽相位格的覆盖半径，必须取包络最大半长；`tunneling_half_mm` 是“一 tick 走了几个身位”的诊断尺度，胶囊取半径、盒子取半长。把两者合成一个数，会让高胶囊的预筛门槛被身高放大。
 - **只动 L3 的预筛**：`tunneling` 仍是 warning，不参与 Gate 的 `clean/resolved/residual/unexplained` 四态，也不改 `pass-through` 的形状判。窄相位、扫掠、越界、地面判定都没有改。
 - **没破的边**：`trit-check` 仍不依赖 `trit-sim` / `trit-game`；`trit-world` 不依赖 `trit-check`；`trit-runtime` 的帧循环不调用体检；`SceneFrame` 契约未改。
+
+## 7.37 M1.101 实际动了什么：Gate 的账本要覆盖“终点干净”的缺陷
+
+- **Gate 是 L3 的验收器，不是检测器**：`Crossed` 不新增任何几何算法，只把 `check_bounded` 已经产出的 `PassThrough` / `StaticPassThrough` 折进 tick 账本。检测仍由 `pass-through` 的扫掠负责，Gate 只回答“这一 tick 能不能放行”。
+- **优先级是语义，不是数值**：越界高于穿越，穿越高于重叠四态。终点干净是穿越最容易骗过 Gate 的形态；把它排在 residual / unexplained 之前，避免一个同时存在的 30 mm 重叠把“穿墙”说成普通残留。
+- **计数器与 verdict 同源**：`crossed` 只在整体 verdict 为 `Crossed` 时加一；`worst_crossed_mm` / `worst_crossed_zone` 也只由该 verdict 更新。一个区穿墙、另一个区残留时，整体仍是穿越，逐区行仍各自保留。
+- **没破的边**：`trit-check` 不依赖 `trit-sim` / `trit-game`；`trit-world` 不依赖 `trit-check`；`Gate` 仍不读 `StaticSweep`；`SceneFrame` 契约未改。

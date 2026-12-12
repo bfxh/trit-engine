@@ -3703,3 +3703,12 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
 - **实测**（`cargo test -p trit-check`，新增 1 条）：胶囊从 x=0 移到 x=700，默认门槛 600，报 1 条 `tunneling`、`amount_mm = 700`；同样形状走 599 mm 不报。旧实现两种都不报。
 - **测试账**：check 86 → 87，默认 **538 → 539**、SQLite **543 → 544**、`crc-soft` **538 → 539**；`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - **边界**：只改诊断门槛，不改 `Body::aabb()`、粗相位、`sunk`/`floating`、越界或扫掠；胶囊仍是竖直的，没有旋转。
+
+#### 5.79 M1.101：Gate 也要看见“穿过去后终点干净”
+
+- **旧账本漏项**：`Gate::judge_source` 只统计 `Interpenetration` / `StaticOverlap` 和 `OutOfBounds`，完全不看 `PassThrough` / `StaticPassThrough`。一次真实穿越可以以“两端都不重叠”收尾，Gate 于是返回 `clean` 或 `resolved`——这正是 Gate 要防的“干净是假象”。
+- **新裁决 `Crossed`**：`GateVerdict::Crossed { crossings, travel_mm, zone }`，`crossings` 是两类 pass-through finding 的条数，`travel_mm` 是最长一次首次接触前的位移，`zone` 是区号。`Gate::crossed()` 计次，`worst_crossed_mm()` / `worst_crossed_zone()` 记住最深一次；`is_ok()` 要求 `crossed == 0`，`summary()` 多一段 `N crossed (worst M mm)`。
+- **优先级**：越界 > 穿越 > 重叠四态。越界仍最高，因为边界不是几何；穿越高于 residual / unexplained，因为终点干净会掩盖它，而重叠至少留下证据。`severity` 同步为 Crossed 4、OutOfBounds 5。
+- **入口收成纯函数**：`verdict_for(zone, &Report, pushed)` 只做台账映射，`judge_source` 只负责逐区收集报告与更新 worst。新增 2 条单元：同一报告里 30 mm `Interpenetration` + 340 mm `PassThrough` + 420 mm `StaticPassThrough` → `Crossed { crossings: 2, travel_mm: 420 }`；再加 12 mm `OutOfBounds` → 仍是 `OutOfBounds`。
+- **测试账**：check 87 → 89，默认 **539 → 541**、SQLite **544 → 546**、`crc-soft` **539 → 541**；`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- **边界**：只改 Gate 的台账，不改 `check_bounded` 的穿越判定；`Gate` 仍逐区调用 `check_bounded`，所以 `StaticSweep` 仍不在这场账里（它由世界桥接单独折进报告）。穿越只是“报告里已有 finding”的聚合，不新增几何检测。

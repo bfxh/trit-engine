@@ -502,6 +502,16 @@ pub enum GateVerdict {
         /// Zone holding the deepest unaccounted overlap.
         zone: Option<u64>,
     },
+    /// A body crossed geometry in one tick. The end state can be clean because
+    /// the body is now on the other side, so overlap counts alone cannot see it.
+    Crossed {
+        /// Pass-through findings (body-body and body-static).
+        crossings: u64,
+        /// Longest single crossing, millimetres.
+        travel_mm: i64,
+        /// Zone holding the longest crossing.
+        zone: Option<u64>,
+    },
     /// A body is outside the zone's bounds. No push can ever account for this:
     /// bounds are not geometry, so nothing in the solver pushes against them.
     OutOfBounds {
@@ -519,12 +529,13 @@ impl GateVerdict {
             GateVerdict::Resolved => "resolved",
             GateVerdict::Residual { .. } => "residual",
             GateVerdict::Unexplained { .. } => "unexplained",
+            GateVerdict::Crossed { .. } => "crossed",
             GateVerdict::OutOfBounds { .. } => "out-of-bounds",
         }
     }
 
-    /// The tick is acceptable: either nothing overlapped, or the solver says it
-    /// fixed exactly that.
+    /// The tick is acceptable: nothing overlapped, no body crossed geometry, and
+    /// the solver either did nothing or fixed exactly the overlap it reports.
     pub fn is_ok(&self) -> bool {
         matches!(self, GateVerdict::Clean | GateVerdict::Resolved)
     }
@@ -535,8 +546,9 @@ impl GateVerdict {
 /// The point is to stop a "clean" verdict from hiding work: a world that ends
 /// every tick with zero overlap can be clean because nothing happened, or because
 /// the solver pushed bodies apart. [`Gate`] separates the two, and calls out the
-/// two cases that should never happen — overlap that survived a push, and overlap
-/// that no push accounts for.
+/// three cases that should never happen — overlap that survived a push, overlap
+/// that no push accounts for, and a body that crossed geometry while the end state
+/// stayed clean.
 ///
 /// Costs one full check per tick, with a reused body list. That is a debug/CI
 /// tool, not a production per-frame gate; [`Checker::observe_next`] is the cheap
@@ -596,13 +608,16 @@ pub struct Gate {
     resolved: u64,
     residual: u64,
     unexplained: u64,
+    crossed: u64,
     out_of_bounds: u64,
     worst_residual_mm: i64,
     worst_unexplained_mm: i64,
+    worst_crossed_mm: i64,
     last_tick: Option<u64>,
     skipped: u64,
     worst_residual_zone: Option<u64>,
     worst_unexplained_zone: Option<u64>,
+    worst_crossed_zone: Option<u64>,
     worst_zone: Option<u64>,
     worst_scene: Option<u32>,
     scenes: Vec<SceneGate>,
@@ -627,13 +642,16 @@ impl Gate {
             resolved: 0,
             residual: 0,
             unexplained: 0,
+            crossed: 0,
             out_of_bounds: 0,
             worst_residual_mm: 0,
             worst_unexplained_mm: 0,
+            worst_crossed_mm: 0,
             last_tick: None,
             skipped: 0,
             worst_residual_zone: None,
             worst_unexplained_zone: None,
+            worst_crossed_zone: None,
             worst_zone: None,
             worst_scene: None,
             scenes: Vec::new(),
@@ -724,56 +742,32 @@ impl Gate {
                     None,
                     &self.config,
                 );
-                let mut pairs = 0u64;
-                let mut depth_mm = 0i64;
-                let mut outside = 0u64;
-                for finding in report.findings() {
-                    if finding.kind == Kind::OutOfBounds {
-                        outside += 1;
-                    }
-                    // Geometry counts the same as a body pair here: a body left inside
-                    // a wall is overlap the solver should have separated, and the whole
-                    // point of the gate is to catch it while the scene looks static.
-                    if matches!(finding.kind, Kind::Interpenetration | Kind::StaticOverlap) {
-                        pairs += 1;
-                        depth_mm = depth_mm.max(finding.amount_mm);
-                    }
-                }
                 let solve = world.zone_solve(zone.id()).unwrap_or_default();
                 let pushed = solve.pushed > 0;
-                let verdict = if outside > 0 {
-                    GateVerdict::OutOfBounds {
-                        bodies: outside,
-                        zone: Some(zone.id()),
-                    }
-                } else {
-                    match (pairs > 0, pushed) {
-                        (false, false) => GateVerdict::Clean,
-                        (false, true) => GateVerdict::Resolved,
-                        (true, true) => {
-                            if depth_mm > self.worst_residual_mm {
-                                self.worst_residual_mm = depth_mm;
-                                self.worst_residual_zone = Some(zone.id());
-                            }
-                            GateVerdict::Residual {
-                                pairs,
-                                depth_mm,
-                                zone: Some(zone.id()),
-                            }
-                        }
-                        (true, false) => {
-                            if depth_mm > self.worst_unexplained_mm {
-                                self.worst_unexplained_mm = depth_mm;
-                                self.worst_unexplained_zone = Some(zone.id());
-                            }
-                            GateVerdict::Unexplained {
-                                pairs,
-                                depth_mm,
-                                zone: Some(zone.id()),
-                            }
+                let verdict = verdict_for(zone.id(), &report, pushed);
+                match verdict {
+                    GateVerdict::Residual { depth_mm, .. } => {
+                        if depth_mm > self.worst_residual_mm {
+                            self.worst_residual_mm = depth_mm;
+                            self.worst_residual_zone = Some(zone.id());
                         }
                     }
-                };
+                    GateVerdict::Unexplained { depth_mm, .. } => {
+                        if depth_mm > self.worst_unexplained_mm {
+                            self.worst_unexplained_mm = depth_mm;
+                            self.worst_unexplained_zone = Some(zone.id());
+                        }
+                    }
+                    GateVerdict::Crossed { travel_mm, .. } => {
+                        if travel_mm > self.worst_crossed_mm {
+                            self.worst_crossed_mm = travel_mm;
+                            self.worst_crossed_zone = Some(zone.id());
+                        }
+                    }
+                    GateVerdict::Clean
+                    | GateVerdict::Resolved
+                    | GateVerdict::OutOfBounds { .. } => {}
+                }
                 self.zones.push(ZoneGate {
                     scene,
                     zone: zone.id(),
@@ -810,6 +804,7 @@ impl Gate {
             GateVerdict::Resolved => self.resolved += 1,
             GateVerdict::Residual { .. } => self.residual += 1,
             GateVerdict::Unexplained { .. } => self.unexplained += 1,
+            GateVerdict::Crossed { .. } => self.crossed += 1,
             GateVerdict::OutOfBounds { .. } => self.out_of_bounds += 1,
         }
         verdict
@@ -891,6 +886,11 @@ impl Gate {
         self.unexplained
     }
 
+    /// Ticks where a body crossed geometry in one step.
+    pub fn crossed(&self) -> u64 {
+        self.crossed
+    }
+
     /// Ticks with a body outside its zone's bounds.
     pub fn out_of_bounds(&self) -> u64 {
         self.out_of_bounds
@@ -906,6 +906,11 @@ impl Gate {
         self.worst_unexplained_mm
     }
 
+    /// Longest single crossing, millimetres.
+    pub fn worst_crossed_mm(&self) -> i64 {
+        self.worst_crossed_mm
+    }
+
     /// Zone holding the deepest residual overlap ever seen.
     pub fn worst_residual_zone(&self) -> Option<u64> {
         self.worst_residual_zone
@@ -916,36 +921,105 @@ impl Gate {
         self.worst_unexplained_zone
     }
 
+    /// Zone holding the longest crossing ever seen.
+    pub fn worst_crossed_zone(&self) -> Option<u64> {
+        self.worst_crossed_zone
+    }
+
     /// Ticks that happened between observations. `0` means every tick was seen.
     pub fn skipped(&self) -> u64 {
         self.skipped
     }
 
-    /// Every tick was seen and none ended in a state the solver cannot account for.
+    /// Every tick was seen and none ended with residual overlap, an unaccounted
+    /// overlap, a crossing, or a body outside its bounds.
     pub fn is_ok(&self) -> bool {
-        self.residual == 0 && self.unexplained == 0 && self.out_of_bounds == 0 && self.skipped == 0
+        self.residual == 0
+            && self.unexplained == 0
+            && self.crossed == 0
+            && self.out_of_bounds == 0
+            && self.skipped == 0
     }
 
     /// One line for a log.
     pub fn summary(&self) -> String {
         if self.is_ok() {
             format!(
-                "{} ticks: {} resolved by the solver, no residual overlap, none skipped",
+                "{} ticks: {} resolved by the solver, no residual overlap, no crossing, none skipped",
                 self.ticks, self.resolved
             )
         } else {
             format!(
-                "{} ticks: {} resolved, {} residual (worst {} mm), {} unexplained (worst {} mm), {} out of bounds, {} skipped",
+                "{} ticks: {} resolved, {} residual (worst {} mm), {} unexplained (worst {} mm), {} crossed (worst {} mm), {} out of bounds, {} skipped",
                 self.ticks,
                 self.resolved,
                 self.residual,
                 self.worst_residual_mm,
                 self.unexplained,
                 self.worst_unexplained_mm,
+                self.crossed,
+                self.worst_crossed_mm,
                 self.out_of_bounds,
                 self.skipped
             ) + &format!(", {} zones dirty", self.dirty_zones())
         }
+    }
+}
+
+/// Judge one zone's report against the solver's own push count.
+///
+/// The order is deliberate: leaving the level beats crossing geometry, and
+/// crossing beats every overlap story. A body can cross a wall and end the tick
+/// outside it — the end state is clean, so overlap counts alone cannot see it.
+fn verdict_for(zone: u64, report: &Report, pushed: bool) -> GateVerdict {
+    let mut pairs = 0u64;
+    let mut depth_mm = 0i64;
+    let mut outside = 0u64;
+    let mut crossings = 0u64;
+    let mut travel_mm = 0i64;
+    for finding in report.findings() {
+        match finding.kind {
+            Kind::OutOfBounds => outside += 1,
+            // Geometry counts the same as a body pair here: a body left inside a
+            // wall is overlap the solver should have separated, and the whole
+            // point of the gate is to catch it while the scene looks static.
+            Kind::Interpenetration | Kind::StaticOverlap => {
+                pairs += 1;
+                depth_mm = depth_mm.max(finding.amount_mm);
+            }
+            Kind::PassThrough | Kind::StaticPassThrough => {
+                crossings += 1;
+                travel_mm = travel_mm.max(finding.amount_mm);
+            }
+            _ => {}
+        }
+    }
+    if outside > 0 {
+        return GateVerdict::OutOfBounds {
+            bodies: outside,
+            zone: Some(zone),
+        };
+    }
+    if crossings > 0 {
+        return GateVerdict::Crossed {
+            crossings,
+            travel_mm,
+            zone: Some(zone),
+        };
+    }
+    match (pairs > 0, pushed) {
+        (false, false) => GateVerdict::Clean,
+        (false, true) => GateVerdict::Resolved,
+        (true, true) => GateVerdict::Residual {
+            pairs,
+            depth_mm,
+            zone: Some(zone),
+        },
+        (true, false) => GateVerdict::Unexplained {
+            pairs,
+            depth_mm,
+            zone: Some(zone),
+        },
     }
 }
 
@@ -957,7 +1031,68 @@ fn severity(verdict: &GateVerdict) -> (u8, i64, u64) {
         GateVerdict::Resolved => (1, 0, 0),
         GateVerdict::Residual { depth_mm, zone, .. } => (2, depth_mm, zone.unwrap_or(0)),
         GateVerdict::Unexplained { depth_mm, zone, .. } => (3, depth_mm, zone.unwrap_or(0)),
+        // Crossing survives a clean end state; overlap at least leaves a witness.
+        GateVerdict::Crossed {
+            travel_mm, zone, ..
+        } => (4, travel_mm, zone.unwrap_or(0)),
         // Leaving the level beats every overlap story: no push can undo it.
-        GateVerdict::OutOfBounds { bodies, zone } => (4, bodies as i64, zone.unwrap_or(0)),
+        GateVerdict::OutOfBounds { bodies, zone } => (5, bodies as i64, zone.unwrap_or(0)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Finding;
+
+    fn finding(kind: Kind, amount_mm: i64) -> Finding {
+        Finding {
+            kind,
+            severity: kind.severity(),
+            id: 1,
+            other: None,
+            amount_mm,
+        }
+    }
+
+    #[test]
+    fn a_crossing_is_not_hidden_by_a_clean_end_state() {
+        let mut report = Report::default();
+        report.record(finding(Kind::Interpenetration, 30), &CheckConfig::default());
+        report.record(finding(Kind::PassThrough, 340), &CheckConfig::default());
+        report.record(
+            finding(Kind::StaticPassThrough, 420),
+            &CheckConfig::default(),
+        );
+        let verdict = verdict_for(7, &report, true);
+        assert_eq!(
+            verdict,
+            GateVerdict::Crossed {
+                crossings: 2,
+                travel_mm: 420,
+                zone: Some(7),
+            }
+        );
+        assert_eq!(verdict.name(), "crossed");
+        assert!(!verdict.is_ok(), "a crossing is never a passing tick");
+
+        let mut gate = Gate::new(CheckConfig::default());
+        assert!(gate.is_ok());
+        gate.crossed += 1;
+        assert!(!gate.is_ok());
+    }
+
+    #[test]
+    fn leaving_the_level_outranks_a_crossing() {
+        let mut report = Report::default();
+        report.record(finding(Kind::PassThrough, 340), &CheckConfig::default());
+        report.record(finding(Kind::OutOfBounds, 12), &CheckConfig::default());
+        assert_eq!(
+            verdict_for(9, &report, true),
+            GateVerdict::OutOfBounds {
+                bodies: 1,
+                zone: Some(9),
+            }
+        );
     }
 }
