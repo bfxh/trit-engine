@@ -562,6 +562,8 @@ mod tests {
             asset: 100,
             position: WorldPos::new(landing, Vec3Mm::new(3_000, -3_500, 9_000)),
             prev_position: Some(WorldPos::new(landing, Vec3Mm::new(3_000, -3_500, 9_000))),
+            rotation_q30: None,
+            prev_rotation_q30: None,
             shape: None,
             flags: 0,
         };

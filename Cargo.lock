@@ -798,8 +798,8 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lssmj-view"
-version = "1.0.0"
-source = "git+https://github.com/bfxh/LSSMJ.git?rev=fe31001457b132c5aa1a53efe03f5d9d3df341c8#fe31001457b132c5aa1a53efe03f5d9d3df341c8"
+version = "2.0.0"
+source = "git+https://github.com/bfxh/LSSMJ.git?rev=35fc3457c475dcad8b259d32825a76bf8a8a1c9f#35fc3457c475dcad8b259d32825a76bf8a8a1c9f"
 
 [[package]]
 name = "md-5"

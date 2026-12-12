@@ -33,9 +33,9 @@ pub use camera_feel::{
     FeelReport, Filter, InputAge, Trace, DEFAULT_SENSITIVITY_DEG_PER_PX,
 };
 pub use lssmj_view::{
-    interpolate, AssetId, CameraState, EntityId, FrameOutput, HitEntry, InputEvent, InputKind,
-    InstanceView, PointerSample, SceneFrame, ShapeView, UiItem, ViewBackend, ViewError,
-    ViewSnapshot, VIEW_API_VERSION,
+    interpolate, interpolate_rotation, AssetId, CameraState, EntityId, FrameOutput, HitEntry,
+    InputEvent, InputKind, InstanceView, PointerSample, SceneFrame, ShapeView, UiItem, ViewBackend,
+    ViewError, ViewSnapshot, VIEW_API_VERSION,
 };
 pub use predict::{PosePredictor, PoseSample, PredictionPolicy};
 pub use predict_eval::{
@@ -300,6 +300,13 @@ pub struct InstanceSpec {
     pub asset: u64,
     pub position: WorldPos,
     pub prev_position: Option<WorldPos>,
+    /// Optional orientation as a unit quaternion `[x, y, z, w]` in Q30.
+    ///
+    /// Kept integral for the same reason as [`ShapeSpec`]: `InstanceSpec` stays
+    /// `Eq` and no precision is lost before the adapter converts to `f32`.
+    pub rotation_q30: Option<[i32; 4]>,
+    /// Previous tick's orientation, for view interpolation.
+    pub prev_rotation_q30: Option<[i32; 4]>,
     /// Exact shape, or `None` to keep the legacy asset/envelope path.
     pub shape: Option<ShapeSpec>,
     /// Backend flags. [`shape_hint`] still reserves bits 8..32 for the legacy
@@ -316,6 +323,8 @@ pub enum AdapterError {
     InvalidPose(CameraPose),
     /// A shape dimension is zero, negative, or otherwise unusable.
     InvalidShape(ShapeSpec),
+    /// A rotation is not a finite unit quaternion in Q30.
+    InvalidRotation([i32; 4]),
 }
 
 impl fmt::Display for AdapterError {
@@ -326,6 +335,9 @@ impl fmt::Display for AdapterError {
             Self::FrameIdExhausted => f.write_str("view frame id exhausted"),
             Self::InvalidPose(pose) => write!(f, "invalid camera pose: {pose:?}"),
             Self::InvalidShape(shape) => write!(f, "invalid instance shape: {shape:?}"),
+            Self::InvalidRotation(rotation) => {
+                write!(f, "invalid instance rotation: {rotation:?}")
+            }
         }
     }
 }
@@ -338,6 +350,7 @@ impl Error for AdapterError {
             Self::FrameIdExhausted => None,
             Self::InvalidPose(_) => None,
             Self::InvalidShape(_) => None,
+            Self::InvalidRotation(_) => None,
         }
     }
 }
@@ -352,6 +365,27 @@ impl From<ViewError> for AdapterError {
     fn from(error: ViewError) -> Self {
         Self::View(error)
     }
+}
+
+/// Q30 is the engine's integral unit-quaternion scale: `1 << 30`.
+const QUAT_ONE: i32 = 1 << 30;
+
+/// Convert a Q30 unit quaternion to the view contract's `f32` components.
+fn q30_to_view(rotation: [i32; 4]) -> Result<[f32; 4], AdapterError> {
+    let norm_sq: i128 = rotation
+        .iter()
+        .map(|value| (*value as i128) * (*value as i128))
+        .sum();
+    let norm = norm_sq.isqrt();
+    if (norm - QUAT_ONE as i128).abs() > QUAT_ONE as i128 / 1_000 {
+        return Err(AdapterError::InvalidRotation(rotation));
+    }
+    Ok([
+        rotation[0] as f32 / QUAT_ONE as f32,
+        rotation[1] as f32 / QUAT_ONE as f32,
+        rotation[2] as f32 / QUAT_ONE as f32,
+        rotation[3] as f32 / QUAT_ONE as f32,
+    ])
 }
 
 /// Engine-side adapter. It owns the kernel frame graph and turns authoritative
@@ -396,11 +430,15 @@ impl ViewAdapter {
                 Some(shape) => return Err(AdapterError::InvalidShape(shape)),
                 None => None,
             };
+            let rotation = spec.rotation_q30.map(q30_to_view).transpose()?;
+            let prev_rotation = spec.prev_rotation_q30.map(q30_to_view).transpose()?;
             views.push(InstanceView {
                 id: EntityId::new(spec.id),
                 asset: AssetId::new(spec.asset),
                 transform_m,
                 prev_transform_m,
+                rotation,
+                prev_rotation,
                 shape,
                 flags: spec.flags,
             });
@@ -574,6 +612,11 @@ impl ViewBackend for HashBackend {
             for value in interpolate(instance, frame.alpha) {
                 mix_f32(&mut hash, value);
             }
+            if let Some(rotation) = interpolate_rotation(instance, frame.alpha) {
+                for value in rotation {
+                    mix_f32(&mut hash, value);
+                }
+            }
             mix_u32(&mut hash, instance.flags);
         }
         let hits = frame
@@ -647,6 +690,8 @@ mod tests {
             asset: 7,
             position: WorldPos::new(planet, Vec3Mm::new(1_000, 2_000, 3_000)),
             prev_position: prev.then(|| WorldPos::new(planet, Vec3Mm::new(-1_000, -2_000, -3_000))),
+            rotation_q30: None,
+            prev_rotation_q30: None,
             shape: None,
             flags: 0b101,
         }

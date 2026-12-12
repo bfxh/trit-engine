@@ -74,6 +74,8 @@ fn scenario() -> (FrameGraph, FrameId, Vec<InstanceSpec>) {
                     Vec3Mm::new(x, (half_m * 1000.0).round() as i64, z),
                 ),
                 prev_position: None,
+                rotation_q30: None,
+                prev_rotation_q30: None,
                 shape: None,
                 flags: if i == 5 { 1 } else { 0 },
             }

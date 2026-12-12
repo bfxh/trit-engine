@@ -37,6 +37,16 @@ use trit_sim::{Sim, SpaceStats, StepStats};
 use trit_spatial::{sweep_toi, Grid};
 pub use trit_spatial::{Aabb, Capsule, Ray, Shape};
 
+/// Q30 scale for [`Body::orientation_q30`]: one means `1 << 30`.
+pub const QUAT_ONE: i32 = 1 << 30;
+/// Identity orientation in Q30, `[x, y, z, w]`.
+pub const IDENTITY_ORIENTATION_Q30: [i32; 4] = [0, 0, 0, QUAT_ONE];
+/// Largest accepted body spin, milliradians per second.
+///
+/// A cap keeps the fixed-point orientation integrator from doing unbounded
+/// sub-steps on a corrupt scene or an absurd gameplay value.
+pub const MAX_BODY_SPIN_MRAD_S: i64 = 100_000;
+
 /// One side of a world query: a body id or a static box's insertion index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HitTarget {
@@ -151,6 +161,23 @@ pub struct Body {
     pub prev_center_mm: [i64; 3],
     /// Velocity the solver ended the tick with (contacts change it).
     pub velocity_mm_s: [i64; 3],
+    /// Orientation of this body's local axes in world space, Q30 unit
+    /// quaternion `[x, y, z, w]`.
+    ///
+    /// Only a sphere (`Shape::Capsule` with `half_height_mm == 0`) may carry a
+    /// non-identity value. A box or a vertical capsule stays at identity: its
+    /// collider is axis-aligned, so drawing it rotated would be a shape the
+    /// solver does not have. This is a kinematic orientation, not a rigid-body
+    /// inertia state.
+    pub orientation_q30: [i32; 4],
+    /// Orientation at the end of the previous tick, for view interpolation.
+    pub prev_orientation_q30: [i32; 4],
+    /// Angular velocity in milliradians per second, world axes.
+    ///
+    /// Set by the kinematic rolling rule while a sphere is supported, or by
+    /// [`World::set_body_spin`] in free flight. There is no torque, inertia
+    /// tensor or angular impulse solve.
+    pub angular_velocity_mrad_s: [i64; 3],
     /// Contact-tangent velocity of the platform carrying this body at the end
     /// of the last tick.
     ///
@@ -183,6 +210,23 @@ pub struct Body {
 }
 
 impl Body {
+    /// Whether this body is a sphere: a capsule with no cylindrical section.
+    ///
+    /// The collider is rotationally symmetric, so a non-identity orientation
+    /// does not describe a shape the solver cannot handle. This is the only
+    /// shape allowed to spin in the current engine.
+    pub fn is_sphere(&self) -> bool {
+        matches!(self.shape, Shape::Capsule(capsule) if capsule.half_height_mm == 0)
+    }
+
+    /// Sphere radius, or `None` for a box or a capsule with a segment.
+    pub fn sphere_radius_mm(&self) -> Option<i64> {
+        match self.shape {
+            Shape::Capsule(capsule) if capsule.half_height_mm == 0 => Some(capsule.radius_mm),
+            _ => None,
+        }
+    }
+
     /// The body as an axis-aligned box.
     ///
     /// For a capsule this is its bounding box; the rounded narrow phase lives in
@@ -204,6 +248,93 @@ impl Body {
             ],
         )
     }
+}
+
+/// Whether a Q30 quaternion is close enough to unit length for the contract.
+fn quat_is_unit(q: [i32; 4]) -> bool {
+    let norm_sq: i128 = q
+        .iter()
+        .map(|value| (*value as i128) * (*value as i128))
+        .sum();
+    let norm = norm_sq.isqrt();
+    (norm - QUAT_ONE as i128).abs() <= QUAT_ONE as i128 / 1_000
+}
+
+/// Normalise a Q30 quaternion, rounding to the nearest Q30 component.
+///
+/// The sign is canonicalised to `w >= 0`; `q` and `-q` are the same rotation,
+/// and a stable sign keeps the scene text deterministic.
+fn normalize_quat(mut q: [i128; 4]) -> [i32; 4] {
+    let norm_sq: i128 = q.iter().map(|value| value * value).sum();
+    if norm_sq == 0 {
+        return IDENTITY_ORIENTATION_Q30;
+    }
+    let norm = norm_sq.isqrt();
+    if norm == 0 {
+        return IDENTITY_ORIENTATION_Q30;
+    }
+    if q[3] < 0 {
+        for value in &mut q {
+            *value = -*value;
+        }
+    }
+    let scale = QUAT_ONE as i128;
+    [
+        ((q[0] * scale + norm / 2) / norm) as i32,
+        ((q[1] * scale + norm / 2) / norm) as i32,
+        ((q[2] * scale + norm / 2) / norm) as i32,
+        ((q[3] * scale + norm / 2) / norm) as i32,
+    ]
+}
+
+/// Multiply two Q30 quaternions and normalise the result.
+fn quat_mul(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
+    let (ax, ay, az, aw) = (a[0] as i128, a[1] as i128, a[2] as i128, a[3] as i128);
+    let (bx, by, bz, bw) = (b[0] as i128, b[1] as i128, b[2] as i128, b[3] as i128);
+    let scale = QUAT_ONE as i128;
+    normalize_quat([
+        (aw * bx + ax * bw + ay * bz - az * by) / scale,
+        (aw * by - ax * bz + ay * bw + az * bx) / scale,
+        (aw * bz + ax * by - ay * bx + az * bw) / scale,
+        (aw * bw - ax * bx - ay * by - az * bz) / scale,
+    ])
+}
+
+/// Integrate a world-axis angular velocity into a Q30 orientation.
+///
+/// The tick is split so each sub-step is at most 50 mrad. At that size the
+/// small-angle delta `[θx/2, θy/2, θz/2, 1]` is accurate enough for a visual
+/// orientation while staying pure integer arithmetic (no `sin`/`cos` platform
+/// drift). This is a kinematic integrator, not a rigid-body inertia solve.
+fn integrate_orientation(mut orientation: [i32; 4], spin: [i64; 3], dt_ns: u64) -> [i32; 4] {
+    if dt_ns == 0 || spin == [0; 3] {
+        return orientation;
+    }
+    let speed_sq: i128 = spin
+        .iter()
+        .map(|value| (*value as i128) * (*value as i128))
+        .sum();
+    let speed = speed_sq.isqrt();
+    if speed == 0 {
+        return orientation;
+    }
+    let max_step_ns = (50_i128 * 1_000_000_000 / speed).max(1) as u64;
+    let mut remaining = dt_ns;
+    while remaining > 0 {
+        let step = remaining.min(max_step_ns);
+        let ax = spin[0] as i128 * step as i128 / 1_000_000_000;
+        let ay = spin[1] as i128 * step as i128 / 1_000_000_000;
+        let az = spin[2] as i128 * step as i128 / 1_000_000_000;
+        let delta = normalize_quat([
+            ax * QUAT_ONE as i128 / 2_000,
+            ay * QUAT_ONE as i128 / 2_000,
+            az * QUAT_ONE as i128 / 2_000,
+            QUAT_ONE as i128,
+        ]);
+        orientation = quat_mul(delta, orientation);
+        remaining -= step;
+    }
+    orientation
 }
 
 /// The solver's counters for one zone's last step.
@@ -1644,6 +1775,9 @@ impl World {
                 center_mm: center,
                 prev_center_mm: center,
                 velocity_mm_s,
+                orientation_q30: IDENTITY_ORIENTATION_Q30,
+                prev_orientation_q30: IDENTITY_ORIENTATION_Q30,
+                angular_velocity_mrad_s: [0; 3],
                 support_velocity_mm_s: [0; 3],
                 mass,
                 layer,
@@ -1690,6 +1824,9 @@ impl World {
                 center_mm: center,
                 prev_center_mm: center,
                 velocity_mm_s,
+                orientation_q30: IDENTITY_ORIENTATION_Q30,
+                prev_orientation_q30: IDENTITY_ORIENTATION_Q30,
+                angular_velocity_mrad_s: [0; 3],
                 support_velocity_mm_s: [0; 3],
                 mass,
                 layer,
@@ -1827,6 +1964,37 @@ impl World {
         found && self.sim.space_mut(zone).set_velocity(id, velocity_mm_s)
     }
 
+    /// Set a sphere's angular velocity, milliradians per second, world axes.
+    ///
+    /// Returns `false` for a missing body or a shape whose collider would
+    /// change under rotation (a box or a capsule with a non-zero segment).
+    /// Values are clamped to [`MAX_BODY_SPIN_MRAD_S`] per component. While the
+    /// sphere is supported, the kinematic rolling rule overwrites this on the
+    /// next tick; in free flight the value persists.
+    pub fn set_body_spin(&mut self, zone: u64, id: u64, spin_mrad_s: [i64; 3]) -> bool {
+        let spin =
+            spin_mrad_s.map(|value| value.clamp(-MAX_BODY_SPIN_MRAD_S, MAX_BODY_SPIN_MRAD_S));
+        let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == zone) else {
+            return false;
+        };
+        let Some(body) = zone_ref.bodies.iter_mut().find(|body| body.id == id) else {
+            return false;
+        };
+        if !body.is_sphere() {
+            return false;
+        }
+        body.angular_velocity_mrad_s = spin;
+        true
+    }
+
+    /// A sphere's current spin, or `None` for a non-sphere or missing body.
+    pub fn body_spin(&self, zone: u64, id: u64) -> Option<[i64; 3]> {
+        self.zone(zone)
+            .and_then(|zone| zone.body(id))
+            .filter(|body| body.is_sphere())
+            .map(|body| body.angular_velocity_mrad_s)
+    }
+
     /// Move a body to a new centre and forget the old one.
     ///
     /// This is a teleport, not a velocity: the next [`World::tick`] starts the
@@ -1894,6 +2062,11 @@ impl World {
             body.center_mm[1] = feet + half_mm[1];
             body.prev_center_mm = body.center_mm;
             body.support_velocity_mm_s = [0; 3];
+            if !matches!(shape, Shape::Capsule(capsule) if capsule.half_height_mm == 0) {
+                body.orientation_q30 = IDENTITY_ORIENTATION_Q30;
+                body.prev_orientation_q30 = IDENTITY_ORIENTATION_Q30;
+                body.angular_velocity_mrad_s = [0; 3];
+            }
             (body.aabb(), body.center_mm)
         };
         match shape {
@@ -1950,6 +2123,7 @@ impl World {
         }
         self.grid_rebuilds += rebuilds;
         self.rebuild_support(support_before, dt_ns > 0);
+        self.integrate_spins(dt_ns);
         self.observe_triggers();
         let stats = WorldStats {
             ticks: self.ticks,
@@ -2057,8 +2231,9 @@ impl World {
     /// horizontal part of the platform velocity is projected onto the contact
     /// tangent plane. The vertical part still lifts the rider because the carry
     /// is positional. The projection can give the recorded velocity a vertical
-    /// component; that is the down-slope exit from the cap, not a body angular
-    /// velocity. Bodies have no orientation state.
+    /// component; that is the down-slope exit from the cap. A sphere's spin is
+    /// separate: [`World::rolling_spin`] turns this tangent velocity into an
+    /// angular velocity, while a box or segmented capsule never rotates.
     fn support_velocity(
         body: &Body,
         platform: &StaticBody,
@@ -2251,8 +2426,65 @@ impl World {
     /// supported keeps its own solver velocity and only records the platform
     /// velocity, so the next carry cannot double-apply it. `inherit` is false
     /// for a zero-dt tick, which must not invent momentum.
+    /// Kinematic rolling spin for a supported sphere.
+    ///
+    /// The effective centre velocity is the body's own velocity plus the
+    /// platform tangent velocity already recorded by [`Self::support_velocity`].
+    /// For a sphere of radius `R` on a surface with unit normal `n`, rolling
+    /// without slipping gives `ω = (n × v_t) / R`; this is the same expression
+    /// in milliradians per second. It is a visual/kinematic rule, not a friction
+    /// impulse: there is no torque, no moment of inertia and no relative-slip
+    /// solve. A non-sphere returns zero because its collider is not
+    /// rotationally symmetric.
+    fn rolling_spin(body: &Body, platform: &StaticBody, support_velocity: [i64; 3]) -> [i64; 3] {
+        let Some(radius) = body.sphere_radius_mm() else {
+            return [0; 3];
+        };
+        let normal: [i128; 3] = match platform.shape() {
+            Shape::Box => [0, 1, 0],
+            Shape::Capsule(capsule) => {
+                let top = platform.aabb();
+                let center = top.center();
+                let top_y = center[1] as i128 + capsule.half_height_mm as i128;
+                [
+                    body.center_mm[0] as i128 - center[0] as i128,
+                    body.center_mm[1] as i128 - top_y,
+                    body.center_mm[2] as i128 - center[2] as i128,
+                ]
+            }
+        };
+        let norm_sq = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
+        if norm_sq == 0 || radius <= 0 {
+            return [0; 3];
+        }
+        let velocity = Self::add_velocity(body.velocity_mm_s, support_velocity);
+        let vx = velocity[0] as i128;
+        let vy = velocity[1] as i128;
+        let vz = velocity[2] as i128;
+        let dot = vx * normal[0] + vy * normal[1] + vz * normal[2];
+        let tx = vx - dot * normal[0] / norm_sq;
+        let ty = vy - dot * normal[1] / norm_sq;
+        let tz = vz - dot * normal[2] / norm_sq;
+        let cross = [
+            normal[1] * tz - normal[2] * ty,
+            normal[2] * tx - normal[0] * tz,
+            normal[0] * ty - normal[1] * tx,
+        ];
+        let denominator = radius as i128 * norm_sq.isqrt();
+        if denominator == 0 {
+            return [0; 3];
+        }
+        cross.map(|value| {
+            (value * 1_000 / denominator).clamp(
+                -(MAX_BODY_SPIN_MRAD_S as i128),
+                MAX_BODY_SPIN_MRAD_S as i128,
+            ) as i64
+        })
+    }
+
     fn rebuild_support(&mut self, before: HashMap<(u64, u64), [i64; 3]>, inherit: bool) {
         let mut after = HashMap::new();
+        let mut rolling = HashMap::new();
         let mut ids: Vec<u64> = self.platforms.keys().copied().collect();
         ids.sort_unstable();
         for id in ids {
@@ -2270,15 +2502,19 @@ impl World {
                     continue;
                 }
                 if Self::rides_platform(body, wall) {
-                    after.insert(
-                        (platform.zone, body.id),
-                        Self::support_velocity(
-                            body,
-                            wall,
-                            platform.velocity_mm_s,
-                            platform.friction_permille,
-                        ),
+                    let support = Self::support_velocity(
+                        body,
+                        wall,
+                        platform.velocity_mm_s,
+                        platform.friction_permille,
                     );
+                    after.insert((platform.zone, body.id), support);
+                    if body.is_sphere() {
+                        rolling.insert(
+                            (platform.zone, body.id),
+                            Self::rolling_spin(body, wall, support),
+                        );
+                    }
                 }
             }
         }
@@ -2290,6 +2526,9 @@ impl World {
                 let was = before.get(&key).copied().unwrap_or([0; 3]);
                 let now = after.get(&key).copied().unwrap_or([0; 3]);
                 body.support_velocity_mm_s = now;
+                if let Some(spin) = rolling.get(&key) {
+                    body.angular_velocity_mrad_s = *spin;
+                }
                 if inherit && was != [0; 3] && !after.contains_key(&key) {
                     body.velocity_mm_s = Self::add_velocity(body.velocity_mm_s, was);
                     inherited.push((zone.id, body.id, body.velocity_mm_s));
@@ -2298,6 +2537,30 @@ impl World {
         }
         for (zone, body, velocity) in inherited {
             self.sim.space_mut(zone).set_velocity(body, velocity);
+        }
+    }
+
+    /// Advance every sphere's orientation by its spin and remember the previous
+    /// sample for view interpolation.
+    ///
+    /// Non-spheres are pinned to identity here, not just at spawn: their
+    /// collider has no orientation, so a stray scene value cannot leak into a
+    /// rendered box or capsule that the solver does not match.
+    fn integrate_spins(&mut self, dt_ns: u64) {
+        for zone in &mut self.zones {
+            for body in &mut zone.bodies {
+                body.prev_orientation_q30 = body.orientation_q30;
+                if body.is_sphere() {
+                    body.orientation_q30 = integrate_orientation(
+                        body.orientation_q30,
+                        body.angular_velocity_mrad_s,
+                        dt_ns,
+                    );
+                } else {
+                    body.orientation_q30 = IDENTITY_ORIENTATION_Q30;
+                    body.angular_velocity_mrad_s = [0; 3];
+                }
+            }
         }
     }
 

@@ -17,11 +17,11 @@
 //!   long it took, which is exactly what the `submit` stage of the latency budget
 //!   needs to know. The rasterizer itself stays single-threaded; running it off
 //!   the loop thread is [`RenderThread`]'s job, not its own.
-//! - Instances are positions only (the view contract carries no orientation or
-//!   mesh): a box hint draws its real three-axis half extents, a capsule hint
-//!   draws a tessellated capsule, and an unhinted instance falls back to the
-//!   asset-sized cube. Enough to see motion, occlusion and interpolation, not a
-//!   production mesh.
+//! - Instances carry a position and, for spheres, a rotation. A box hint draws
+//!   its real three-axis half extents, a capsule hint draws a tessellated
+//!   capsule, and an unhinted instance falls back to the asset-sized cube. A
+//!   floating-sphere marker makes a rolling sphere visibly rotate. Enough to see
+//!   motion, occlusion and interpolation, not a production mesh.
 //! - No clipping: a triangle with any vertex behind `near` is dropped. Cubes
 //!   clipping the camera pop out instead of being cut.
 //! - UI is not composed and no hit testing happens here — `FrameOutput::hits` is
@@ -187,6 +187,7 @@ impl Swrast {
         );
         for instance in &frame.snapshot.instances {
             let position = trit_view_adapter::interpolate(instance, frame.alpha);
+            let rotation = trit_view_adapter::interpolate_rotation(instance, frame.alpha);
             let tint = tint(instance.asset.get(), instance.flags);
             // The formal shape slot is authoritative. The `flags` hint is only
             // consulted for producers that still speak view-api/0; when both are
@@ -229,8 +230,9 @@ impl Swrast {
                     culled += 1;
                     continue;
                 }
-                let (wrote, drawn) =
-                    self.draw_capsule(position, radius, half, right, up, fwd, aspect, f, tint);
+                let (wrote, drawn) = self.draw_capsule(
+                    position, radius, half, right, up, fwd, aspect, f, tint, rotation,
+                );
                 triangles += drawn;
                 covered += wrote;
                 continue;
@@ -418,6 +420,11 @@ impl Swrast {
     /// Rasterize a vertical capsule as a triangle mesh: a cylinder plus two
     /// hemispherical caps. It is still the flat-shaded reference look, but the
     /// silhouette and depth now follow the rounded shape.
+    ///
+    /// A sphere (`half_height == 0`) uses the rotation to tint two orthogonal
+    /// bands on its surface. The silhouette alone cannot show a roll, because
+    /// every sphere looks the same from every angle; the bands make the
+    /// orientation visible without changing the collider.
     #[allow(clippy::too_many_arguments)]
     fn draw_capsule(
         &mut self,
@@ -430,6 +437,7 @@ impl Swrast {
         aspect: f32,
         f: f32,
         tint: [f32; 3],
+        rotation: Option<[f32; 4]>,
     ) -> (u32, u32) {
         let light = normalize3([0.42, 0.82, 0.38]);
         let mut written = 0u32;
@@ -465,7 +473,24 @@ impl Swrast {
                 screen.swap(1, 2);
             }
             let shade = 0.32 + 0.68 * dot3(normal, light).max(0.0);
-            let rgb = [tint[0] * shade, tint[1] * shade, tint[2] * shade];
+            let mut rgb = [tint[0] * shade, tint[1] * shade, tint[2] * shade];
+            if half_height <= f32::EPSILON {
+                if let Some(q) = rotation {
+                    let local = rotate_quat([-q[0], -q[1], -q[2], q[3]], normalize3(outward));
+                    let band_x = local[0].abs() < 0.18;
+                    let band_y = local[1].abs() < 0.18;
+                    if band_x || band_y {
+                        let marker = if band_x && band_y {
+                            [1.0, 1.0, 0.92]
+                        } else if band_x {
+                            [1.0, 0.72, 0.18]
+                        } else {
+                            [0.18, 0.82, 1.0]
+                        };
+                        rgb = [marker[0] * shade, marker[1] * shade, marker[2] * shade];
+                    }
+                }
+            }
             written += self.fill_triangle(screen[0], screen[1], screen[2], rgb);
             drawn += 1;
         }
@@ -604,6 +629,15 @@ fn project_box(
     Some(out)
 }
 
+/// Rotate `v` by the unit quaternion `q` (`[x, y, z, w]`).
+fn rotate_quat(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let qv = [q[0], q[1], q[2]];
+    let t = cross(qv, v);
+    let t = [t[0] * 2.0, t[1] * 2.0, t[2] * 2.0];
+    let w_t = [t[0] * q[3], t[1] * q[3], t[2] * q[3]];
+    add3(v, add3(w_t, cross(qv, t)))
+}
+
 /// Project one camera-relative point. `None` means it is behind the near plane.
 #[allow(clippy::too_many_arguments)]
 fn project_point(
@@ -692,6 +726,10 @@ fn capsule_ring(center: [f32; 3], radius: f32, y: f32) -> Vec<[f32; 3]> {
         ]);
     }
     ring
+}
+
+fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
 fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -817,6 +855,8 @@ mod tests {
             asset,
             position: WorldPos::new(frame, Vec3Mm::new(at_mm[0], at_mm[1], at_mm[2])),
             prev_position: prev_mm.map(|p| WorldPos::new(frame, Vec3Mm::new(p[0], p[1], p[2]))),
+            rotation_q30: None,
+            prev_rotation_q30: None,
             shape: None,
             flags: 0,
         }
@@ -972,6 +1012,52 @@ mod tests {
         assert!(
             near_cap < centre,
             "the top cap must narrow: {near_cap} vs {centre}"
+        );
+    }
+
+    #[test]
+    fn a_rotated_sphere_shows_its_bands() {
+        let (mut adapter, landing) = setup();
+        let camera = WorldPos::new(landing, Vec3Mm::ZERO);
+        let mut backend = Swrast::new(W, H);
+        let mut sphere = spec(landing, 1, 100, [0, 0, 6_000], None);
+        sphere.shape = Some(ShapeSpec::Capsule {
+            radius_mm: 2_000,
+            half_height_mm: 0,
+        });
+        sphere.flags = shape_hint::with_capsule(0, 2_000, 0);
+        sphere.rotation_q30 = Some([0, 0, 0, 1_073_741_824]);
+        sphere.prev_rotation_q30 = sphere.rotation_q30;
+        submit(&mut adapter, &mut backend, camera, 0.0, &[sphere], 0.0);
+        let flat = backend.pixels().to_vec();
+        assert!(backend.stats().covered_px > 0);
+        let flat = flat.as_chunks::<4>().0;
+
+        let angle = std::f32::consts::FRAC_PI_4 * 0.5;
+        let q30 = [
+            0,
+            0,
+            (angle.sin() * 1_073_741_824.0).round() as i32,
+            (angle.cos() * 1_073_741_824.0).round() as i32,
+        ];
+        let mut rotated = spec(landing, 1, 100, [0, 0, 6_000], None);
+        rotated.shape = Some(ShapeSpec::Capsule {
+            radius_mm: 2_000,
+            half_height_mm: 0,
+        });
+        rotated.flags = shape_hint::with_capsule(0, 2_000, 0);
+        rotated.rotation_q30 = Some(q30);
+        rotated.prev_rotation_q30 = Some(q30);
+        submit(&mut adapter, &mut backend, camera, 0.0, &[rotated], 0.0);
+
+        let changed = flat
+            .iter()
+            .zip(backend.pixels().as_chunks::<4>().0)
+            .filter(|(before, after)| before != after)
+            .count();
+        assert!(
+            changed > 10,
+            "the rotation bands must move: {changed} pixels"
         );
     }
 

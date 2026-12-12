@@ -57,6 +57,8 @@ fn blocks(landing: FrameId) -> Vec<InstanceSpec> {
                 Vec3Mm::new(3_000 + i as i64 * 2_500, 0, 9_000 + i as i64 * 2_000),
             ),
             prev_position: None,
+            rotation_q30: None,
+            prev_rotation_q30: None,
             shape: None,
             flags: 0,
         })

@@ -600,3 +600,13 @@ Boot ──► Running ──► Paused
 - **v7 是 L2 的持久化，不是渲染契约**：`SCENE_VERSION = 7` 只在 platform 行尾加 `friction:<permille>`；解析器接受 6 或 7 字段，旧 v1–v6 按 `1_000` 读，写出总是 v7。`trit-pack 2`、LSSMJ `view-api/1`、`SceneFrame` / `InstanceView` 没有新字段，`trit-runtime` 的 `owned_instances` 也不需要新分支。
 - **没有破的边**：`trit-world` 仍不依赖 `trit-check` / `trit-runtime` / 渲染；`trit-runtime` 的帧循环仍不调用体检；`trit-check` 仍不依赖 `trit-sim` / `trit-game`；`trit-swrast` 仍只认 `SceneFrame`。
 - **边界**：这不是 Coulomb 静 / 动摩擦，没有法向力、μ、静摩擦阈值或切向相对速度求解；仍在台上的乘员只按缩减后的平台 delta 平移，不会在台上额外滑动。`Body` 仍没有角速度、朝向、转动惯量或扭矩，所以不是带自转的滚动。轴对齐盒 + 竖直胶囊仍是没有旋转/OBB 的形状集。
+
+## 7.58 M1.122 实际动了什么：朝向归球体，旋转槽归视图契约，求解器仍只认轴对齐 / 竖直形状
+
+- **为什么朝向只放在 `Body` 上**：`orientation_q30` / `prev_orientation_q30` / `angular_velocity_mrad_s` 是 `trit-world` 的运行时状态，和 `center_mm`、`velocity_mm_s` 一样不进入求解器。`trit-sim` 仍只处理 box 与竖直 capsule；球体在求解器里仍是 `Capsule(r, 0)`，朝向由世界层单独积分。这样不会让求解器出现“有朝向但窄相位不会算”的半截形状。
+- **为什么只允许球体**：球体旋转对称，非单位朝向不改变碰撞体；盒和竖直胶囊的碰撞体轴对齐，画出旋转就是假形状。`is_sphere()` 是唯一放行条件，`set_body_spin` 拒绝非球体，`set_body_shape_keep_feet` 把非球体换形时清零，`integrate_spins` 每 tick 再钉一次 identity。场景解析也执行同一条规则，非球体带 spin / 非 identity quat 直接报错。
+- **滚动规则归世界，不归 L1/L2 求解器**：`rolling_spin` 只用 `Body`、`StaticBody` 的 `Shape` / `Aabb` 和 `support_velocity` 算切向速度与法线，结果是 `Body::angular_velocity_mrad_s`；`trit-spatial` 不知道“滚动”，`trit-sim` 不接收角速度。`support_velocity` 仍是 M1.120/M1.121 的切平面速度，没有摩擦系数或角冲量。
+- **旋转槽是视图契约，不是求解器契约**：LSSMJ `view-api/2` 的 `InstanceView.rotation` / `prev_rotation` 只描述“画出来的朝向”，`SceneFrame::validate` 只校验有限 / 单位长度，不校验形状。`trit-view-adapter` 用 `rotation_q30` 保持整数 `Eq`，`Runtime::owned_instances` 只给球体填；`trit-swrast` 读这个槽画色带，盒 / 竖直胶囊的 `None` 仍走原路径。
+- **场景 v8 是 L2 持久化**：`trit-world 8` 在 body 行尾追加 `spin:` 与 `quat:`，球体用 `sphere:<r>` token；v1–v7 缺省 identity / 零自旋。`trit-pack 2` 不变，`LevelPack` 只是搬运文本；`SCENE_VERSION` 的升级不改变 `trit-pack`。
+- **没有破的边**：`trit-world` 仍不依赖 `trit-check` / `trit-runtime` / 渲染；`trit-runtime` 的帧循环仍不调用体检；`trit-check` 仍不依赖 `trit-sim` / `trit-game`；`trit-swrast` 仍只认 `SceneFrame`。球体在体检与玩法里仍是各向同性形状，`orientation_q30` 还没有被它们读取。
+- **边界**：没有 OBB、角动量、转动惯量、扭矩、角冲量或摩擦系数；`ω=(n×v_t)/R` 是运动学规则，不是刚体动力学。球体在平台上的位置仍按平台 delta 搬运，自旋是事后由支撑速度推导；自由飞行自旋不衰减。旋转槽只对球体有值，盒 / 竖直胶囊仍是 identity。

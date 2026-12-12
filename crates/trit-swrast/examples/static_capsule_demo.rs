@@ -42,6 +42,8 @@ fn main() {
             asset: 7,
             position: WorldPos::new(world, Vec3Mm::new(-1_200, 0, 8_000)),
             prev_position: None,
+            rotation_q30: None,
+            prev_rotation_q30: None,
             shape: Some(ShapeSpec::Capsule {
                 radius_mm: 400,
                 half_height_mm: 1_200,
@@ -53,6 +55,8 @@ fn main() {
             asset: 8,
             position: WorldPos::new(world, Vec3Mm::new(1_200, 0, 8_000)),
             prev_position: None,
+            rotation_q30: None,
+            prev_rotation_q30: None,
             shape: Some(ShapeSpec::Capsule {
                 radius_mm: 500,
                 half_height_mm: 1_000,
@@ -64,6 +68,8 @@ fn main() {
             asset: 9,
             position: WorldPos::new(world, Vec3Mm::new(0, -1_900, 8_000)),
             prev_position: None,
+            rotation_q30: None,
+            prev_rotation_q30: None,
             shape: Some(ShapeSpec::Box {
                 half_mm: [3_600, 200, 1_600],
             }),

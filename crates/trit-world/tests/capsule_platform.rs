@@ -471,7 +471,7 @@ fn a_capsule_platform_releases_a_rider_with_its_tangent_velocity() {
 }
 
 #[test]
-fn a_capsule_platform_round_trips_scene_version_seven() {
+fn a_capsule_platform_round_trips_scene_version_eight() {
     let mut world = World::new(1_000);
     let id = world.add_capsule_platform(
         1,
@@ -484,7 +484,7 @@ fn a_capsule_platform_round_trips_scene_version_seven() {
     assert!(world.set_platform_friction(id, 250));
 
     let text = world.to_scene_text();
-    assert!(text.starts_with("trit-world 7\n"), "{text}");
+    assert!(text.starts_with("trit-world 8\n"), "{text}");
     assert!(
         text.contains("static 1 1 -200 200 -200 200 800 200 1 65535 0 capsule:200:100"),
         "{text}"

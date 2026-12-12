@@ -137,6 +137,8 @@ fn instances(frames: &FrameGraph) -> Vec<InstanceSpec> {
             asset: 100 + i,
             position: WorldPos::new(landing, Vec3Mm::new(12_000 + i as i64 * 500, 0, 0)),
             prev_position: None,
+            rotation_q30: None,
+            prev_rotation_q30: None,
             shape: None,
             flags: 0,
         })

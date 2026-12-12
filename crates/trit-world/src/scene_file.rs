@@ -25,6 +25,7 @@ const WORLD_HEADER_V4: &str = "trit-world 4";
 const WORLD_HEADER_V5: &str = "trit-world 5";
 const WORLD_HEADER_V6: &str = "trit-world 6";
 const WORLD_HEADER_V7: &str = "trit-world 7";
+const WORLD_HEADER_V8: &str = "trit-world 8";
 
 /// Current world scene-text version written by [`World::to_scene_text`].
 ///
@@ -35,10 +36,13 @@ const WORLD_HEADER_V7: &str = "trit-world 7";
 /// appends a per-static `asset` id. Version 6 appends a per-static shape token,
 /// so a level can hold a vertical capsule as well as a box. Version 7 appends
 /// a per-platform sideways friction token, `friction:<permille>`, so a
-/// frictionless platform survives a save. Versions 1-6 still load with full
-/// friction and box statics where the older format had no shape; the next save
-/// writes version 7.
-pub const SCENE_VERSION: u32 = 7;
+/// frictionless platform survives a save. Version 8 appends a sphere's
+/// `spin:<x>:<y>:<z>` (milliradians per second) and
+/// `quat:<x>:<y>:<z>:<w>` (Q30) after the shape token. A spherical body writes
+/// the readable `sphere:<radius>` shape; a non-sphere writes zero spin and
+/// identity orientation. Versions 1-7 still load with identity orientation
+/// and zero spin; the next save writes version 8.
+pub const SCENE_VERSION: u32 = 8;
 const SET_HEADER: &str = "trit-scenes 1";
 
 /// Why a scene file could not be read or written.
@@ -195,6 +199,71 @@ fn box_from_center(center: [i64; 3], half: [i64; 3], line: usize) -> Result<Aabb
     Ok(Aabb { min, max })
 }
 
+fn parse_spin(token: &str, line: usize) -> Result<[i64; 3], SceneError> {
+    let Some(rest) = token.strip_prefix("spin:") else {
+        return Err(parse_error(
+            line,
+            format!("expected `spin:<x>:<y>:<z>`, found `{token}`"),
+        ));
+    };
+    let mut parts = rest.split(':');
+    let (Some(x), Some(y), Some(z), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(parse_error(line, format!("malformed spin `{token}`")));
+    };
+    let parse = |value: &str, axis: &str| {
+        value
+            .parse::<i64>()
+            .map_err(|_| parse_error(line, format!("malformed spin {axis} `{token}`")))
+    };
+    let spin = [parse(x, "x")?, parse(y, "y")?, parse(z, "z")?];
+    if spin
+        .iter()
+        .any(|value| *value < -crate::MAX_BODY_SPIN_MRAD_S || *value > crate::MAX_BODY_SPIN_MRAD_S)
+    {
+        return Err(parse_error(line, format!("spin out of range `{token}`")));
+    }
+    Ok(spin)
+}
+
+fn parse_quat(token: &str, line: usize) -> Result<[i32; 4], SceneError> {
+    let Some(rest) = token.strip_prefix("quat:") else {
+        return Err(parse_error(
+            line,
+            format!("expected `quat:<x>:<y>:<z>:<w>`, found `{token}`"),
+        ));
+    };
+    let mut parts = rest.split(':');
+    let (Some(x), Some(y), Some(z), Some(w), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return Err(parse_error(line, format!("malformed quat `{token}`")));
+    };
+    let parse = |value: &str, axis: &str| {
+        value
+            .parse::<i32>()
+            .map_err(|_| parse_error(line, format!("malformed quat {axis} `{token}`")))
+    };
+    let quat = [
+        parse(x, "x")?,
+        parse(y, "y")?,
+        parse(z, "z")?,
+        parse(w, "w")?,
+    ];
+    if !crate::quat_is_unit(quat) {
+        return Err(parse_error(
+            line,
+            format!("quat is not unit length `{token}`"),
+        ));
+    }
+    Ok(quat)
+}
+
 /// Read a body shape token and check it agrees with the stored half extents.
 ///
 /// The half extents stay on the line for every older reader; the token only
@@ -203,6 +272,22 @@ fn box_from_center(center: [i64; 3], half: [i64; 3], line: usize) -> Result<Aabb
 fn parse_shape(token: &str, half: [i64; 3], line: usize) -> Result<Shape, SceneError> {
     if token == "box" {
         return Ok(Shape::Box);
+    }
+    if let Some(rest) = token.strip_prefix("sphere:") {
+        let radius: i64 = rest
+            .parse()
+            .map_err(|_| parse_error(line, format!("malformed sphere `{token}`")))?;
+        if radius <= 0 {
+            return Err(parse_error(line, format!("sphere out of range `{token}`")));
+        }
+        let capsule = Capsule::new(radius, 0);
+        if capsule.half_extents() != half {
+            return Err(parse_error(
+                line,
+                format!("sphere `{token}` does not match half extents {half:?}"),
+            ));
+        }
+        return Ok(Shape::Capsule(capsule));
     }
     let Some(rest) = token.strip_prefix("capsule:") else {
         return Err(parse_error(line, format!("unknown body shape `{token}`")));
@@ -307,7 +392,7 @@ impl World {
     /// body after a load cannot reuse a live id.
     pub fn to_scene_text(&self) -> String {
         let mut out = String::new();
-        let _ = writeln!(out, "{WORLD_HEADER_V7}");
+        let _ = writeln!(out, "{WORLD_HEADER_V8}");
         write_world_lines(self, &mut out);
         out
     }
@@ -325,10 +410,11 @@ impl World {
             && header != WORLD_HEADER_V5
             && header != WORLD_HEADER_V6
             && header != WORLD_HEADER_V7
+            && header != WORLD_HEADER_V8
         {
             return Err(parse_error(
                 line,
-                format!("expected `{WORLD_HEADER_V1}` to `{WORLD_HEADER_V7}`"),
+                format!("expected `{WORLD_HEADER_V1}` to `{WORLD_HEADER_V8}`"),
             ));
         }
         let world = parse_world(&mut reader, line)?;
@@ -452,13 +538,29 @@ fn write_world_lines(world: &World, out: &mut String) {
     for (zone, body) in bodies {
         let shape = match body.shape {
             Shape::Box => "box".to_string(),
+            Shape::Capsule(capsule) if capsule.half_height_mm == 0 => {
+                format!("sphere:{}", capsule.radius_mm)
+            }
             Shape::Capsule(capsule) => {
                 format!("capsule:{}:{}", capsule.radius_mm, capsule.half_height_mm)
             }
         };
+        let spin = format!(
+            "spin:{}:{}:{}",
+            body.angular_velocity_mrad_s[0],
+            body.angular_velocity_mrad_s[1],
+            body.angular_velocity_mrad_s[2]
+        );
+        let quat = format!(
+            "quat:{}:{}:{}:{}",
+            body.orientation_q30[0],
+            body.orientation_q30[1],
+            body.orientation_q30[2],
+            body.orientation_q30[3]
+        );
         let _ = writeln!(
             out,
-            "body {zone} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {shape}",
+            "body {zone} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {shape} {spin} {quat}",
             body.id,
             body.half_mm[0],
             body.half_mm[1],
@@ -617,10 +719,13 @@ fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World, SceneErro
                 world.zone_mut(id);
             }
             "body" => {
-                if !(19..=21).contains(&fields.len()) {
+                if !matches!(fields.len(), 19..=21 | 23) {
                     return Err(parse_error(
                         line,
-                        format!("expected 19 to 21 fields on `body`, found {}", fields.len()),
+                        format!(
+                            "expected 19 to 21 or 23 fields on `body`, found {}",
+                            fields.len()
+                        ),
                     ));
                 }
                 let zone = u64_at(&fields, 1, line, "zone")?;
@@ -656,17 +761,36 @@ fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World, SceneErro
                 } else {
                     0
                 };
-                let shape = if fields.len() == 21 {
+                let shape = if fields.len() >= 21 {
                     parse_shape(fields[20], half, line)?
                 } else {
                     Shape::Box
                 };
+                let (angular_velocity, orientation) = if fields.len() == 23 {
+                    (parse_spin(fields[21], line)?, parse_quat(fields[22], line)?)
+                } else {
+                    ([0; 3], crate::IDENTITY_ORIENTATION_Q30)
+                };
+                let spherical =
+                    matches!(shape, Shape::Capsule(capsule) if capsule.half_height_mm == 0);
+                if !spherical
+                    && (angular_velocity != [0; 3]
+                        || orientation != crate::IDENTITY_ORIENTATION_Q30)
+                {
+                    return Err(parse_error(
+                        line,
+                        "only a sphere may carry orientation or spin",
+                    ));
+                }
                 let body = Body {
                     id,
                     half_mm: half,
                     center_mm: center,
                     prev_center_mm: prev,
                     velocity_mm_s: velocity,
+                    orientation_q30: orientation,
+                    prev_orientation_q30: orientation,
+                    angular_velocity_mrad_s: angular_velocity,
                     support_velocity_mm_s: [0; 3],
                     mass: u32_at(&fields, 15, line, "mass")?,
                     layer: u16_at(&fields, 16, line, "layer")?,

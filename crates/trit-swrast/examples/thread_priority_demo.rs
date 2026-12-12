@@ -84,6 +84,8 @@ fn scenario() -> (FrameGraph, FrameId, Vec<InstanceSpec>) {
                     ),
                 ),
                 prev_position: None,
+                rotation_q30: None,
+                prev_rotation_q30: None,
                 shape: None,
                 flags: if i == 5 { 1 } else { 0 },
             }

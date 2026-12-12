@@ -1101,7 +1101,8 @@ impl Runtime {
     /// A body or static with a package asset id draws with it; 0 falls back to
     /// the frame's default. Static entity ids are namespaced by
     /// [`static_instance_id`], so a static box cannot alias a body or a static in
-    /// another zone. Only moving platforms carry a previous pose.
+    /// another zone. Only moving platforms carry a previous pose; a sphere also
+    /// carries its orientation and the previous orientation for interpolation.
     fn owned_instances(&self, asset: u64) -> Vec<InstanceSpec> {
         let Some(world) = self
             .scenes
@@ -1137,12 +1138,17 @@ impl Runtime {
                     half_height_mm: capsule.half_height_mm,
                 },
             };
+            let rotation = body
+                .is_sphere()
+                .then_some((body.orientation_q30, body.prev_orientation_q30));
             instances.push(InstanceSpec {
                 id: body.id,
                 // A body's package asset wins; 0 means the frame default.
                 asset: if body.asset == 0 { asset } else { body.asset },
                 position: WorldPos::new(frame, at),
                 prev_position: Some(WorldPos::new(frame, was)),
+                rotation_q30: rotation.map(|rotation| rotation.0),
+                prev_rotation_q30: rotation.map(|rotation| rotation.1),
                 shape: Some(shape),
                 flags,
             });
@@ -1185,6 +1191,8 @@ impl Runtime {
                         let centre = previous.center();
                         WorldPos::new(frame, Vec3Mm::new(centre[0], centre[1], centre[2]))
                     }),
+                    rotation_q30: None,
+                    prev_rotation_q30: None,
                     shape: Some(shape),
                     flags,
                 });
@@ -1709,6 +1717,35 @@ mod tests {
         assert_eq!(capsule.asset, 10);
     }
 
+    #[test]
+    fn owned_instances_carry_a_sphere_rotation_and_its_previous_sample() {
+        let frames = graph();
+        let camera = camera_pos(&frames);
+        let mut world = World::new(1_000);
+        let body = world.spawn_capsule_filtered(
+            1,
+            [0, 16_000, 0],
+            Capsule::new(4_000, 0),
+            [0; 3],
+            1,
+            1,
+            u16::MAX,
+        );
+        assert!(world.set_body_spin(1, body, [0, 0, 5_000]));
+        world.tick(100_000_000);
+        let expected = world.zone(1).unwrap().body(body).unwrap();
+        let orientation = expected.orientation_q30;
+        let previous = expected.prev_orientation_q30;
+
+        let runtime = Runtime::new(frames, camera, 0.022, 89.0).with_world(world);
+        let specs = runtime.owned_instances(0);
+        let spec = specs.iter().find(|spec| spec.id == body).expect("sphere");
+
+        assert_eq!(spec.rotation_q30, Some(orientation));
+        assert_eq!(spec.prev_rotation_q30, Some(previous));
+        assert_ne!(orientation, previous, "the tick must produce a new sample");
+    }
+
     fn key_event(frame_id: u64, text: &str) -> trit_view_adapter::InputEvent {
         trit_view_adapter::InputEvent {
             frame_id,
@@ -2139,6 +2176,8 @@ mod tests {
             asset: 9,
             position,
             prev_position: None,
+            rotation_q30: None,
+            prev_rotation_q30: None,
             shape: None,
             flags: 0,
         }

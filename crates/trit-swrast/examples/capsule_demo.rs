@@ -39,6 +39,8 @@ fn main() {
         asset: 7,
         position: WorldPos::new(world, Vec3Mm::new(0, 0, 8_000)),
         prev_position: None,
+        rotation_q30: None,
+        prev_rotation_q30: None,
         shape: None,
         flags: shape_hint::with_capsule(0, 400, 1_200),
     };

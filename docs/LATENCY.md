@@ -3987,3 +3987,21 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
   - 胶囊平台 `Capsule(200,100)` 中心 y=500、速度 `[200,0,0]`、friction 500；胶囊乘员 `Capsule(100,100)` 初始 `[200,923,0]`。平台 delta 20 mm，乘员中心 x 落在 210..220，支撑速度 x 50..65、y −55..−45：半摩擦后仍保留球冠下坡分量。
 - **测试账**：默认 **622 → 625**、SQLite **627 → 630**、`crc-soft` **622 → 625**；world **126 → 129**（平台 12 → 14、胶囊平台 12 → 13），其余 crate 计数不变。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - **边界**：这是“平台横向 delta 传给乘员的比例”，不是 Coulomb 静 / 动摩擦：没有法向力、摩擦系数 μ、静摩擦阈值，也没有切向相对速度求解。仍在台上的乘员只按缩减后的平台 delta 平移，不会因为摩擦在台上多滑一段；`support_velocity_mm_s` 仍是瞬时状态，不进入场景文本。`Body` 仍没有角速度、朝向、转动惯量或扭矩，因此这不是带自转的滚动。旧 v1–v6 场景缺省 `1_000`，下次保存自动写 v7；`trit-pack 2` 与 LSSMJ `view-api/1` 未改。
+
+#### 5.100 M1.122：球体角速度、朝向与视图旋转槽
+
+- **为什么只让球体转**：盒和竖直胶囊的碰撞体是轴对齐 / 竖直的，给它们一个非单位朝向，画面会画出求解器根本没有的形状。`Body::is_sphere()` 把“球”定义为 `Shape::Capsule` 且 `half_height_mm == 0`；只有它接受 `set_body_spin`、只有它会积分 `orientation_q30`。`set_body_shape_keep_feet` 把非球体换形时把朝向和自旋一起清零，`integrate_spins` 每 tick 也把非球体钉回 identity。
+- **整数 Q30 四元数**：新增 `QUAT_ONE = 1 << 30`、`IDENTITY_ORIENTATION_Q30`、`quat_is_unit` / `normalize_quat` / `quat_mul` / `integrate_orientation`。积分把 `spin`（mrad/s）乘 `dt_ns` 再除 `1e9` 得到本子步角度，每子步最多 50 mrad，四元数增量用 `[θx/2, θy/2, θz/2, 1]` 的小角近似；没有 `sin/cos`，避免跨平台浮点差异。`normalize_quat` 把 `w < 0` 翻成正，保证场景文本符号稳定。
+- **滚动规则是运动学，不是刚体动力学**：球体在平台上时 `rolling_spin` 取有效中心速度 `body.velocity_mm_s + support_velocity_mm_s`，投到接触切平面得到 `v_t`，再用 `ω = (n × v_t) / R` 转成 mrad/s。盒平台法线是 `[0,1,0]`；胶囊平台法线是平台顶部球心到球体中心。自由飞行保留最后一次自旋，不衰减；没有角动量、转动惯量、扭矩、角冲量或 Coulomb 摩擦。
+- **场景 v8**：`SCENE_VERSION = 8`，头 `trit-world 8`；body 行从 21 字段扩到 23 字段，`shape` 后追加 `spin:<x>:<y>:<z>` 与 `quat:<x>:<y>:<z>:<w>`。球体写可读的 `sphere:<radius>`，解析时校验 `half_extents == [r,r,r]` 并映射成 `Capsule::new(r, 0)`；旧 `capsule:<r>:0` 仍可读。v1–v7 的 body 行缺省零自旋 / identity；非球体带非零 spin 或非 identity 朝向直接报错“only a sphere may carry orientation or spin”。
+- **LSSMJ view-api/2**：`lssmj-view` 新增 `InstanceView.rotation` / `prev_rotation: Option<[f32;4]>`（单位四元数 `[x,y,z,w]`），`interpolate_rotation` 用短弧 nlerp（dot<0 先翻转），`SceneFrame::validate` 新增 `ViewError::InvalidRotation`。`VIEW_API_VERSION` 从 `view-api/1` 升到 `view-api/2`，crate 版本 `2.0.0`；commit `35fc345`、tag `lssmj-view-v2.0.0`。引擎两个 pin 已指向该 rev。
+- **适配器与运行时**：`trit-view-adapter::InstanceSpec` 新增 `rotation_q30` / `prev_rotation_q30: Option<[i32;4]>`，保持 `Eq` 和整数精度；`q30_to_view` 转 f32，并校验单位长度容差 0.1%，否则 `AdapterError::InvalidRotation`。`build_snapshot` 映射到 `InstanceView`；`Runtime::owned_instances` 只对球体填 `Some(...)`，盒 / 竖直胶囊仍是 `None`。帧哈希把插值后的 rotation 也混进去，旋转变化不再只改位置哈希。
+- **swrast 的可见性**：球体轮廓在任何角度都一样，只画圆看不出滚。`draw_capsule` 接受可选旋转，对 `half_height == 0` 的球体把三角形局部方向反旋到 body 空间，在 `|local.x| < 0.18` 与 `|local.y| < 0.18` 两条正交带上涂黄 / 青色，重叠处近白。没有增加三角形或新的深度 pass，色带就在球面三角形上，深度仍由同一个球体写入。
+- **实测**：
+  - 自由球 `r=100`、自旋 `[0,0,5000]` mrad/s、100 ms：`orientation` 的 `z≈+0.2656e9`、`w≈+1.0404e9`，对应约 +500 mrad；`prev` 是 identity。
+  - 胶囊平台 `Capsule(200,100)` 中心 y=500、速度 `[500,0,0]`、friction 1000；球 `r=100` 在 `[0,900,0]`。100 ms 后球 x 在 45..55，`support_velocity=[500,0,0]`，`angular_velocity=[0,0,-5000]`，`orientation.z≈-0.2656e9`：跟着平台走的那 50 mm 变成了滚动，不是纯平移。
+  - 同一平台 friction 0：球 x 仍 0、支撑速度为 0、自旋为 0、朝向 identity：平台从脚下滑走。
+  - 场景往返：`sphere:100 spin:0:0:5000 quat:...` 读回后 `orientation` / `prev_orientation` / `spin` 逐位保留，`to_scene_text()` 与原文本相同；盒行带 spin 报“only a sphere”，非单位 quat 报“not unit length”。
+  - swrast 64×48 下，同半径球转 45° 后与 identity 帧有超过 10 个像素不同，色带确实随朝向移动。
+- **测试账**：默认 **625 → 635**、SQLite **630 → 640**、`crc-soft` **625 → 635**；world **129 → 137**（新增 8 条 `sphere_roll.rs`），runtime **78 → 79**，swrast **24 → 25**，其余 crate 计数不变。`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- **边界**：没有 OBB、角动量、转动惯量、扭矩、角冲量或摩擦系数；滚动是 `ω=(n×v_t)/R` 的运动学规则，不是刚体求解。球体在平台上时位置仍由平台 delta 搬运，自旋由支撑速度事后推导；自由飞行自旋不衰减。`InstanceView.rotation` 只对球体有值，盒 / 竖直胶囊仍是 identity；`trit-check` / `trit-game` 还没有读 `orientation_q30`，体检与玩法仍把球当各向同性形状。`trit-pack 2` 不变。
