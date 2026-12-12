@@ -162,7 +162,7 @@ body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0\nend\n";
 }
 
 #[test]
-fn version_one_migrates_to_version_five_and_keeps_empty_zones() {
+fn version_one_migrates_to_version_seven_and_keeps_empty_zones() {
     let v1 = "trit-world 1\ncell_mm 2000\nticks 3\nnext 2 1 1\n\
 body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0\nend\n";
     let mut world = World::from_scene_text(v1).expect("v1 loads");
@@ -170,7 +170,7 @@ body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0\nend\n";
     assert_eq!(world.body_count(), 1);
 
     let upgraded = world.to_scene_text();
-    assert!(upgraded.starts_with("trit-world 6\n"), "{upgraded}");
+    assert!(upgraded.starts_with("trit-world 7\n"), "{upgraded}");
     assert!(upgraded.contains("zone 1\n"), "{upgraded}");
     assert_eq!(
         World::from_scene_text(&upgraded)

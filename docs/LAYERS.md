@@ -591,3 +591,12 @@ Boot ──► Running ──► Paused
 - **两个入口共用**：搬运前的 `riding_before` 和求解后的 `after` 都调用同一个函数；`rebuild_support` 仍只负责“还在台上就更新、刚离开才继承一次”，没有把切向速度写进 `velocity_mm_s` 的持续状态。
 - **契约不动**：`Body::support_velocity_mm_s` 仍是瞬时状态，不进入 `to_scene_text`；场景 `trit-world 6`、`trit-pack 2`、LSSMJ `view-api/1`、`SceneFrame` / `InstanceView` 没有新字段。
 - **边界**：没有摩擦系数、切向相对速度、静摩擦阈值、角速度、转动惯量或扭矩；乘员台上的位置仍按平台 delta 搬运，切向速度只在支撑记录和离开继承里出现；`trit-check` 仍只把平台当静态几何，`trit-runtime` 仍不调用体检。
+
+## 7.57 M1.121 实际动了什么：平台侧向摩擦归 L2 数据与规则，求解器和渲染契约不动
+
+- **参数归 `Platform`，不归求解器**：`friction_permille` 是平台动画自己的数据，`trit-sim::StaticBody` 仍不知道“摩擦”这件事；`World::set_platform_friction` 只改平台表，求解器的静态窄相位、层过滤和胶囊形状一行未改。
+- **搬运仍在 `trit-world`**：`advance_platforms` 只把乘员 AABB 的水平位移乘 `friction/1000`，垂直位移仍全量；平台自身的位移仍由速度积分完整给出。乘员仍通过 `place_body` 搬运，不写 `velocity_mm_s`，所以不会把“跟随比例”变成持续速度。
+- **支撑速度仍走 M1.120 的规则**：`support_velocity` 先把平台水平速度乘同一比例，再做球冠切平面投影；垂直平台速度仍原样保留。它仍只在 `riding_before` / `after` 两个入口调用，仍是瞬时状态，不进入场景文本。
+- **v7 是 L2 的持久化，不是渲染契约**：`SCENE_VERSION = 7` 只在 platform 行尾加 `friction:<permille>`；解析器接受 6 或 7 字段，旧 v1–v6 按 `1_000` 读，写出总是 v7。`trit-pack 2`、LSSMJ `view-api/1`、`SceneFrame` / `InstanceView` 没有新字段，`trit-runtime` 的 `owned_instances` 也不需要新分支。
+- **没有破的边**：`trit-world` 仍不依赖 `trit-check` / `trit-runtime` / 渲染；`trit-runtime` 的帧循环仍不调用体检；`trit-check` 仍不依赖 `trit-sim` / `trit-game`；`trit-swrast` 仍只认 `SceneFrame`。
+- **边界**：这不是 Coulomb 静 / 动摩擦，没有法向力、μ、静摩擦阈值或切向相对速度求解；仍在台上的乘员只按缩减后的平台 delta 平移，不会在台上额外滑动。`Body` 仍没有角速度、朝向、转动惯量或扭矩，所以不是带自转的滚动。轴对齐盒 + 竖直胶囊仍是没有旋转/OBB 的形状集。

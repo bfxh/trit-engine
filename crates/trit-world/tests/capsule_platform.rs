@@ -351,6 +351,52 @@ fn a_capsule_platform_projects_a_horizontal_push_onto_the_cap() {
 }
 
 #[test]
+fn a_partial_friction_capsule_platform_carries_half_the_push() {
+    let mut world = World::new(1_000);
+    let platform = world.add_capsule_platform(
+        7,
+        [0, 500, 0],
+        Capsule::new(200, 100),
+        [200, 0, 0],
+        1,
+        u16::MAX,
+    );
+    assert!(world.set_platform_friction(platform, 500));
+    let rider = world.spawn_capsule_filtered(
+        7,
+        [200, 923, 0],
+        Capsule::new(100, 100),
+        [0, 0, 0],
+        1,
+        1,
+        u16::MAX,
+    );
+
+    world.tick(DT);
+
+    let aabb = body_aabb(&world, rider);
+    assert!(
+        (210..=220).contains(&aabb.center()[0]),
+        "half of the 20 mm platform delta: {aabb:?}"
+    );
+    let support = world
+        .zone(7)
+        .unwrap()
+        .body(rider)
+        .unwrap()
+        .support_velocity_mm_s;
+    assert!(
+        (50..=65).contains(&support[0]),
+        "half the tangent push: {support:?}"
+    );
+    assert!(
+        (-55..=-45).contains(&support[1]),
+        "the cap tangent still points down-slope: {support:?}"
+    );
+    assert_eq!(support[2], 0);
+}
+
+#[test]
 fn a_capsule_platform_projects_a_box_push_onto_the_nearest_cap_point() {
     let mut world = World::new(1_000);
     world.add_capsule_platform(
@@ -425,7 +471,7 @@ fn a_capsule_platform_releases_a_rider_with_its_tangent_velocity() {
 }
 
 #[test]
-fn a_capsule_platform_round_trips_scene_version_six() {
+fn a_capsule_platform_round_trips_scene_version_seven() {
     let mut world = World::new(1_000);
     let id = world.add_capsule_platform(
         1,
@@ -435,17 +481,22 @@ fn a_capsule_platform_round_trips_scene_version_six() {
         1,
         u16::MAX,
     );
+    assert!(world.set_platform_friction(id, 250));
 
     let text = world.to_scene_text();
-    assert!(text.starts_with("trit-world 6\n"), "{text}");
+    assert!(text.starts_with("trit-world 7\n"), "{text}");
     assert!(
         text.contains("static 1 1 -200 200 -200 200 800 200 1 65535 0 capsule:200:100"),
         "{text}"
     );
-    assert!(text.contains("platform 1 1 0 1000 0"), "{text}");
+    assert!(
+        text.contains("platform 1 1 0 1000 0 friction:250"),
+        "{text}"
+    );
 
     let back = World::from_scene_text(&text).expect("parse");
-    assert!(back.platform(id).is_some());
+    let platform = back.platform(id).expect("platform");
+    assert_eq!(platform.friction_permille, 250);
     assert_eq!(
         back.zones()[0].statics()[0].shape(),
         Shape::Capsule(Capsule::new(200, 100))

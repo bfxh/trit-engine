@@ -155,12 +155,13 @@ pub struct Body {
     /// of the last tick.
     ///
     /// Zero when the body is not riding. A platform translates its rider by its
-    /// own delta, so this value is not added to `velocity_mm_s` while the ride
-    /// lasts; when the support ends, it is added once so a jump or a step off
-    /// keeps the platform's momentum. On a capsule platform the horizontal part
-    /// is projected onto the spherical cap, so the recorded value can point
-    /// down-slope instead of copying the platform's horizontal velocity. It is
-    /// transient state, not scene data.
+    /// own delta, with the sideways part scaled by the platform's
+    /// `friction_permille`, so this value is not added to `velocity_mm_s` while
+    /// the ride lasts; when the support ends, it is added once so a jump or a
+    /// step off keeps the platform's momentum. On a capsule platform the
+    /// horizontal part is projected onto the spherical cap, so the recorded
+    /// value can point down-slope instead of copying the platform's horizontal
+    /// velocity. It is transient state, not scene data.
     pub support_velocity_mm_s: [i64; 3],
     /// Mass; 0 means immovable.
     pub mass: u32,
@@ -728,8 +729,9 @@ pub struct StuckBody {
 ///
 /// This is the first thing in the world that moves without being pushed: its
 /// velocity is level animation, not physics. A rider is translated by the same
-/// delta the platform moves (no friction, no torque, no standing still while the
-/// floor slides out), and a body the platform sweeps through is recorded as a
+/// delta the platform moves, with the sideways part scaled by the platform's
+/// `friction_permille`; there is still no torque and no relative-velocity
+/// solver. A body the platform sweeps through is recorded as a
 /// [`StaticSweep`] exactly like a hand-moved door. The static body keeps its own
 /// shape: a capsule platform moves as a capsule, not as its envelope box.
 ///
@@ -745,6 +747,10 @@ pub struct Platform {
     pub id: u64,
     /// Velocity, millimetres per second.
     pub velocity_mm_s: [i64; 3],
+    /// Fraction of the platform's horizontal delta that reaches a rider, per
+    /// mille: 1000 is static friction (full carry), 0 is a frictionless top.
+    /// Vertical motion is always carried; only the sideways component slips.
+    pub friction_permille: u16,
 }
 
 impl World {
@@ -861,6 +867,7 @@ impl World {
                 zone,
                 id,
                 velocity_mm_s,
+                friction_permille: 1_000,
             },
         );
     }
@@ -869,6 +876,18 @@ impl World {
     pub fn set_platform_velocity(&mut self, id: u64, velocity_mm_s: [i64; 3]) -> bool {
         if let Some(platform) = self.platforms.get_mut(&id) {
             platform.velocity_mm_s = velocity_mm_s;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Change a platform's sideways friction, per mille. Values above 1000 are
+    /// clamped; 1000 is full static carry, 0 is frictionless. `false` for an id
+    /// that is not a platform.
+    pub fn set_platform_friction(&mut self, id: u64, friction_permille: u16) -> bool {
+        if let Some(platform) = self.platforms.get_mut(&id) {
+            platform.friction_permille = friction_permille.min(1_000);
             true
         } else {
             false
@@ -2033,19 +2052,27 @@ impl World {
 
     /// The platform velocity a rider can inherit at its contact.
     ///
-    /// A box platform's top is flat, so the whole velocity is tangent and this
-    /// is just `platform.velocity_mm_s`. A capsule platform's cap is curved:
-    /// the horizontal part of the platform velocity is projected onto the
-    /// contact tangent plane. The vertical part still lifts the rider because
-    /// the carry is positional. The projection can give the recorded velocity
-    /// a vertical component; that is the down-slope exit from the cap, not a
-    /// body angular velocity. Bodies have no orientation state.
-    fn support_velocity(body: &Body, platform: &StaticBody, velocity: [i64; 3]) -> [i64; 3] {
+    /// A box platform's top is flat, so the whole velocity is tangent after
+    /// `friction_permille` scales it. A capsule platform's cap is curved: the
+    /// horizontal part of the platform velocity is projected onto the contact
+    /// tangent plane. The vertical part still lifts the rider because the carry
+    /// is positional. The projection can give the recorded velocity a vertical
+    /// component; that is the down-slope exit from the cap, not a body angular
+    /// velocity. Bodies have no orientation state.
+    fn support_velocity(
+        body: &Body,
+        platform: &StaticBody,
+        velocity: [i64; 3],
+        friction_permille: u16,
+    ) -> [i64; 3] {
+        let friction = friction_permille.min(1_000) as i128;
+        let hx = velocity[0] as i128 * friction / 1_000;
+        let hz = velocity[2] as i128 * friction / 1_000;
         let Shape::Capsule(capsule) = platform.shape() else {
-            return velocity;
+            return [hx as i64, velocity[1], hz as i64];
         };
-        if velocity[0] == 0 && velocity[2] == 0 {
-            return velocity;
+        if hx == 0 && hz == 0 {
+            return [0, velocity[1], 0];
         }
         let top = platform.aabb();
         let center = top.center();
@@ -2076,8 +2103,6 @@ impl World {
         if norm_sq == 0 {
             return velocity;
         }
-        let hx = velocity[0] as i128;
-        let hz = velocity[2] as i128;
         let dot = hx * nx + hz * nz;
         [
             (hx - dot * nx / norm_sq) as i64,
@@ -2092,8 +2117,10 @@ impl World {
     /// surface and whose centre is over the rideable footprint (a rectangle for
     /// a box platform, a spherical cap for a capsule platform). They move by the
     /// platform's delta, not by its velocity — the carry is positional, and the
-    /// solver still integrates each body's own velocity on top. A body the
-    /// platform sweeps through without standing on it is not carried; it becomes
+    /// solver still integrates each body's own velocity on top. The sideways
+    /// part of that delta is scaled by `friction_permille`; vertical motion is
+    /// always carried. A body the platform sweeps through without standing on
+    /// it is not carried; it becomes
     /// a [`StaticSweep`].
     ///
     /// Returns the support map as it was at the start of the tick. The map is
@@ -2153,12 +2180,23 @@ impl World {
                 if Self::rides_platform(body, &previous) {
                     riding_before.insert(
                         (platform.zone, body.id),
-                        Self::support_velocity(body, &previous, platform.velocity_mm_s),
+                        Self::support_velocity(
+                            body,
+                            &previous,
+                            platform.velocity_mm_s,
+                            platform.friction_permille,
+                        ),
                     );
+                    let friction = platform.friction_permille.min(1_000) as i128;
+                    let carried_delta = [
+                        (delta[0] as i128 * friction / 1_000) as i64,
+                        delta[1],
+                        (delta[2] as i128 * friction / 1_000) as i64,
+                    ];
                     let mut carried = body.aabb();
                     for axis in 0..3 {
-                        carried.min[axis] += delta[axis];
-                        carried.max[axis] += delta[axis];
+                        carried.min[axis] += carried_delta[axis];
+                        carried.max[axis] += carried_delta[axis];
                     }
                     riders.push((body.id, carried));
                 }
@@ -2234,7 +2272,12 @@ impl World {
                 if Self::rides_platform(body, wall) {
                     after.insert(
                         (platform.zone, body.id),
-                        Self::support_velocity(body, wall, platform.velocity_mm_s),
+                        Self::support_velocity(
+                            body,
+                            wall,
+                            platform.velocity_mm_s,
+                            platform.friction_permille,
+                        ),
                     );
                 }
             }

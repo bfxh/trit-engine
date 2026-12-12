@@ -3973,3 +3973,17 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
   - 删除平台后再 tick 一次，胶囊乘员继承 `[278,-248,0]`，横向分量小于平台 500，竖直分量为负，说明它沿球冠切平面离开而不是从平顶飞出。
 - **测试账**：默认 **619 → 622**、SQLite **624 → 627**、`crc-soft` **619 → 622**；world **123 → 126**（胶囊平台 9 → 12），其余 crate 计数不变。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - **边界**：只投影水平平台速度；垂直速度仍原样抬升，不区分“平台推”与“表面法向推”。没有摩擦系数、切向相对速度、静摩擦阈值、角速度或扭矩；台上的位置仍是平台 delta，切向速度只在支撑记录和离开继承里可见。场景格式 `trit-world 6`、`trit-pack 2`、LSSMJ `view-api/1` 都没有改；`trit-check` / `trit-runtime` 仍不知道“乘员”概念。
+
+#### 5.99 M1.121：平台侧向摩擦参数，仍不是带自转的滚动
+
+- **旧缺口**：`advance_platforms` 对乘员的横向搬运一直是“平台 delta 全量复制”，`support_velocity` 也把平台水平速度原样记录后再投球冠切平面。平台没有“抓不住脚”的表达：无摩擦冰面、半抓地传送带都只能靠调用方在 tick 后改 body 位置，且离开平台时仍会继承完整的平台横向速度。
+- **参数**：`Platform` 新增 `friction_permille: u16`，默认 `1_000`；`1_000` 表示横向 delta 完整传给乘员，`0` 表示平台从乘员脚下滑走、乘员不被横向搬运。`World::set_platform_friction(id, value)` 只接受平台 id，值大于 `1_000` 时夹到 `1_000`。垂直运动不受影响，始终全量搬运。
+- **搬运**：`advance_platforms` 的乘员 AABB 位移从 `delta` 改成 `[delta.x * f / 1000, delta.y, delta.z * f / 1000]`；平台自身的位移仍是完整 `delta`。所以半摩擦平台走 50 mm，乘员只走 25 mm；零摩擦平台走 50 mm，乘员 x 不动，但仍站在平台上。
+- **支撑速度**：`support_velocity(body, platform, velocity, friction_permille)` 先把平台水平速度乘同一个比例，再走 M1.120 的球冠切平面投影；垂直平台速度仍原样保留。这样无摩擦平台离开时不会把平台横向速度继承给乘员，胶囊平台也只继承“抓得住的那一半”再投影。
+- **场景格式**：`SCENE_VERSION = 7`，头 `trit-world 7`；platform 行从 6 个字段变成 7 个，末尾是 `friction:<permille>`。解析器接受 6 或 7 字段：6 字段旧行按 `1_000` 读，7 字段必须是 `friction:` 且值不超过 `1_000`，未知 token 或超界都是解析错误；写文件总是 v7。`trit-pack 2`、LSSMJ `view-api/1`、`SceneFrame` / `InstanceView` 未改。
+- **实测**：
+  - 盒平台 500 mm/s、100 ms、friction 500：平台走 50 mm，乘员从 x=0 到 25，支撑速度 `[250,0,0]`；垂直 40 mm 仍完整搬运。
+  - 同一平台 friction 0：平台走 50 mm，乘员 x 仍 0，支撑速度 `[0,0,0]`，下一 tick 仍满足 `rides_platform`。
+  - 胶囊平台 `Capsule(200,100)` 中心 y=500、速度 `[200,0,0]`、friction 500；胶囊乘员 `Capsule(100,100)` 初始 `[200,923,0]`。平台 delta 20 mm，乘员中心 x 落在 210..220，支撑速度 x 50..65、y −55..−45：半摩擦后仍保留球冠下坡分量。
+- **测试账**：默认 **622 → 625**、SQLite **627 → 630**、`crc-soft` **622 → 625**；world **126 → 129**（平台 12 → 14、胶囊平台 12 → 13），其余 crate 计数不变。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- **边界**：这是“平台横向 delta 传给乘员的比例”，不是 Coulomb 静 / 动摩擦：没有法向力、摩擦系数 μ、静摩擦阈值，也没有切向相对速度求解。仍在台上的乘员只按缩减后的平台 delta 平移，不会因为摩擦在台上多滑一段；`support_velocity_mm_s` 仍是瞬时状态，不进入场景文本。`Body` 仍没有角速度、朝向、转动惯量或扭矩，因此这不是带自转的滚动。旧 v1–v6 场景缺省 `1_000`，下次保存自动写 v7；`trit-pack 2` 与 LSSMJ `view-api/1` 未改。

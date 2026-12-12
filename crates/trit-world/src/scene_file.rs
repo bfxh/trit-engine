@@ -24,6 +24,7 @@ const WORLD_HEADER_V3: &str = "trit-world 3";
 const WORLD_HEADER_V4: &str = "trit-world 4";
 const WORLD_HEADER_V5: &str = "trit-world 5";
 const WORLD_HEADER_V6: &str = "trit-world 6";
+const WORLD_HEADER_V7: &str = "trit-world 7";
 
 /// Current world scene-text version written by [`World::to_scene_text`].
 ///
@@ -32,9 +33,12 @@ const WORLD_HEADER_V6: &str = "trit-world 6";
 /// `asset` id, so a level package can point one body at one asset. Version 4
 /// appends a shape token: `box` or `capsule:<radius>:<half-height>`. Version 5
 /// appends a per-static `asset` id. Version 6 appends a per-static shape token,
-/// so a level can hold a vertical capsule as well as a box. Versions 1-4 still
-/// load with box statics and the frame default; the next save writes version 6.
-pub const SCENE_VERSION: u32 = 6;
+/// so a level can hold a vertical capsule as well as a box. Version 7 appends
+/// a per-platform sideways friction token, `friction:<permille>`, so a
+/// frictionless platform survives a save. Versions 1-6 still load with full
+/// friction and box statics where the older format had no shape; the next save
+/// writes version 7.
+pub const SCENE_VERSION: u32 = 7;
 const SET_HEADER: &str = "trit-scenes 1";
 
 /// Why a scene file could not be read or written.
@@ -303,7 +307,7 @@ impl World {
     /// body after a load cannot reuse a live id.
     pub fn to_scene_text(&self) -> String {
         let mut out = String::new();
-        let _ = writeln!(out, "{WORLD_HEADER_V6}");
+        let _ = writeln!(out, "{WORLD_HEADER_V7}");
         write_world_lines(self, &mut out);
         out
     }
@@ -320,10 +324,11 @@ impl World {
             && header != WORLD_HEADER_V4
             && header != WORLD_HEADER_V5
             && header != WORLD_HEADER_V6
+            && header != WORLD_HEADER_V7
         {
             return Err(parse_error(
                 line,
-                format!("expected `{WORLD_HEADER_V1}` to `{WORLD_HEADER_V6}`"),
+                format!("expected `{WORLD_HEADER_V1}` to `{WORLD_HEADER_V7}`"),
             ));
         }
         let world = parse_world(&mut reader, line)?;
@@ -510,12 +515,13 @@ fn write_world_lines(world: &World, out: &mut String) {
     for platform in platforms {
         let _ = writeln!(
             out,
-            "platform {} {} {} {} {}",
+            "platform {} {} {} {} {} friction:{}",
             platform.zone,
             platform.id,
             platform.velocity_mm_s[0],
             platform.velocity_mm_s[1],
-            platform.velocity_mm_s[2]
+            platform.velocity_mm_s[2],
+            platform.friction_permille
         );
     }
 
@@ -719,7 +725,15 @@ fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World, SceneErro
                 push_static_shape(&mut world, zone, id, aabb, shape, layer, mask, asset);
             }
             "platform" => {
-                expect(&fields, 6, line)?;
+                if !(6..=7).contains(&fields.len()) {
+                    return Err(parse_error(
+                        line,
+                        format!(
+                            "expected 6 to 7 fields on `platform`, found {}",
+                            fields.len()
+                        ),
+                    ));
+                }
                 let zone = u64_at(&fields, 1, line, "zone")?;
                 let id = u64_at(&fields, 2, line, "platform id")?;
                 if zone == 0 || id == 0 {
@@ -733,12 +747,34 @@ fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World, SceneErro
                     i64_at(&fields, 4, line, "velocity y")?,
                     i64_at(&fields, 5, line, "velocity z")?,
                 ];
+                let friction_permille = if fields.len() == 7 {
+                    let token = fields[6];
+                    let Some(rest) = token.strip_prefix("friction:") else {
+                        return Err(parse_error(
+                            line,
+                            format!("unknown platform token `{token}`"),
+                        ));
+                    };
+                    let value: u16 = rest.parse().map_err(|_| {
+                        parse_error(line, format!("malformed platform friction `{token}`"))
+                    })?;
+                    if value > 1_000 {
+                        return Err(parse_error(
+                            line,
+                            format!("platform friction `{token}` exceeds 1000"),
+                        ));
+                    }
+                    value
+                } else {
+                    1_000
+                };
                 platforms.push((
                     line,
                     Platform {
                         zone,
                         id,
                         velocity_mm_s,
+                        friction_permille,
                     },
                 ));
             }

@@ -59,6 +59,39 @@ fn a_rider_is_carried_sideways() {
 }
 
 #[test]
+fn a_partial_friction_platform_carries_only_part_of_the_sideways_delta() {
+    let mut world = World::new(1_000);
+    let body = world.spawn(7, rider(), [0; 3], 1);
+    let platform = world.add_platform(7, slab(), [500, 0, 0], 1, u16::MAX);
+    assert!(world.set_platform_friction(platform, 500));
+
+    // 100 ms at 500 mm/s: the platform moves 50 mm, a half-grip rider 25 mm.
+    world.tick(100_000_000);
+
+    let aabb = body_aabb(&world, body);
+    assert_eq!(aabb.center()[0], 25, "half the platform delta");
+    assert_eq!(aabb.min[1], 40, "vertical motion is still carried");
+    let rider = world.zone(7).unwrap().body(body).unwrap();
+    assert_eq!(rider.support_velocity_mm_s, [250, 0, 0]);
+}
+
+#[test]
+fn a_frictionless_platform_slides_under_the_rider() {
+    let mut world = World::new(1_000);
+    let body = world.spawn(7, rider(), [0; 3], 1);
+    let platform = world.add_platform(7, slab(), [500, 0, 0], 1, u16::MAX);
+    assert!(world.set_platform_friction(platform, 0));
+
+    world.tick(100_000_000);
+
+    let aabb = body_aabb(&world, body);
+    assert_eq!(aabb.center()[0], 0, "the rider stays, the slab slides");
+    assert_eq!(aabb.min[1], 40);
+    let rider = world.zone(7).unwrap().body(body).unwrap();
+    assert_eq!(rider.support_velocity_mm_s, [0, 0, 0]);
+}
+
+#[test]
 fn a_body_above_the_platform_is_not_carried() {
     let mut world = World::new(1_000);
     let body = world.spawn(7, cube([0, 1_000, 0], 100), [0; 3], 1);
