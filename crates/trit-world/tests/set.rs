@@ -78,8 +78,10 @@ fn adopting_a_world_keeps_its_history() {
     world.tick(16_666_667);
     let mut set = WorldSet::new();
     assert_eq!(set.add(world), 0);
+    assert_eq!(set.ticks(), 1, "the set clock covers the adopted history");
     assert_eq!(set.get(0).expect("scene").ticks(), 1);
     let stats = set.tick(16_666_667);
+    assert_eq!(set.ticks(), 2);
     assert_eq!(set.get(0).expect("scene").ticks(), 2);
     assert_eq!(stats.bodies, 1);
 }

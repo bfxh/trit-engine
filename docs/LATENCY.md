@@ -3844,3 +3844,16 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
   - LSSMJ 自身 6 条测试通过：新增 1 条覆盖盒/胶囊尺寸、零尺寸与 NaN 拒绝，`VIEW_API_VERSION == "view-api/1"`。
 - **测试账**：默认 **565 → 571**、SQLite **570 → 576**、`crc-soft` **565 → 571**；view-adapter 66 → 68，swrast 21 → 24，runtime 76 → 77，world 仍 95、check 仍 93。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过；LSSMJ `crates/lssmj-view` 的 `cargo test` / `fmt` / `clippy -D warnings` 同样通过。
 - **边界**：仍然只有轴对齐盒和竖直胶囊，没有旋转/OBB、角速度或斜面；形状槽只进画面，不改变 `trit-sim` 的碰撞、`trit-check` 的判定或场景格式；旧 `flags` hint 仍写入以兼容 view-api/0 后端，超范围时 hint 仍会缺失，但精确槽不受影响。
+
+#### 5.90 M1.112：包时钟不得落后于场景，收养已跑世界会抬高集合时钟
+
+- **旧缺口**：`LevelPack::load` 先 `parse_manifest` 把 `ticks` 写进 `WorldSet`，再逐个 `World::load_scene` + `add`，从不比较 manifest tick 与场景自己的 tick。于是 `ticks 2` 的包可以装一个已经跑到 3 的场景；`save_set` 也只写集合 tick，不检查场景是否已经跑到前面。`WorldSet::add` 不抬时钟，`ticks()` 的文档却写着“等于每个场景”，两者矛盾。
+- **集合时钟是上界，不是等号**：`WorldSet::add` 现在执行 `self.ticks = self.ticks.max(world.ticks())`。收养一个已经跑过 1 tick 的世界，集合 tick 从 0 抬到 1；再 `set.tick` 一次，集合与场景都到 2。后挂的场景仍可以从 0 开始，集合只保证“不落后于任何场景”，不强迫每个场景同 tick——严格相等会拒绝合法的增量装卸。
+- **一个错误，三个入口**：`PackError::TickMismatch { manifest, scene, scene_ticks }` 文案是 `pack tick 2 is behind scene scenes/old.trit at tick 3`。`LevelPack::load` 在 `add` 之前比较，避免 `add` 的抬钟把坏包悄悄修好；`save_package`（`save` 与 `save_set` 共用）在写任何文件或创建目录之前比较；`manifest_text` 也在返回文本之前比较，所以直接 tick 过场景的包不会生成一份“自己都读不回来”的 manifest。
+- **实测**：
+  - manifest `ticks 2` + 场景 `ticks 3`：`LevelPack::load` 返回 `TickMismatch { manifest: 2, scene_ticks: 3 }`，不再接受。
+  - 新建场景集后绕过 `set.tick` 直接 `World::tick` 一次：集合仍 0，场景 1；`save_set` 返回 `TickMismatch { manifest: 0, scene_ticks: 1 }` 且目标目录不存在；`LevelPack::manifest_text` 对同样的包返回同一错误。
+  - 收养一个已经跑过 1 tick 的世界：`set.ticks() == 1`，保存出的 manifest 写 `ticks 1`，重新加载后集合与场景都是 1。
+  - 既有的 manifest 7 / 场景 3 的 v1 升级测试仍通过：包时钟领先是合法的，不强行改成相等。
+- **测试账**：默认 **571 → 575**、SQLite **576 → 580**、`crc-soft` **571 → 575**；world 95 → 99（关卡包 14 → 18），runtime 仍 77、view-adapter 仍 68、swrast 仍 24、check 仍 93。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- **边界**：包格式仍是 `trit-pack 2` / `trit-world 5`，不记录逐场景 tick，也不新增 manifest v3；规则只查“场景是否跑到包前面”，不证明场景与包从同一 tick 开始。`WorldSet::get_mut` 仍允许调用方直接 tick 一个场景，保存/`manifest_text` 会拒绝这种不一致，但读取方在内存里仍能看见集合落后于场景的瞬时状态。

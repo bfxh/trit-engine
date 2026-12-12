@@ -85,6 +85,95 @@ body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0\nend\n",
 }
 
 #[test]
+fn a_pack_refuses_a_scene_ahead_of_the_manifest_clock() {
+    let dir = temp_dir("tick-ahead");
+    write(
+        dir.join("level.manifest"),
+        "trit-pack 1\nname ahead\nticks 2\nscene scenes/old.trit\nend\n",
+    );
+    write(
+        dir.join("scenes/old.trit"),
+        "trit-world 1\ncell_mm 2000\nticks 3\nnext 2 1 1\n\
+body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0\nend\n",
+    );
+
+    let error = LevelPack::load(&dir).expect_err("scene ahead of pack");
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(
+        matches!(
+            error,
+            PackError::TickMismatch {
+                manifest: 2,
+                scene_ticks: 3,
+                ..
+            }
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn save_set_refuses_a_scene_ahead_of_the_loop_clock() {
+    let mut scenes = WorldSet::new();
+    scenes.add(World::new(2_000));
+    scenes.get_mut(0).expect("scene").tick(DT);
+    assert_eq!(scenes.ticks(), 0, "direct scene ticking bypasses the set");
+    let dir = temp_dir("save-tick-ahead");
+    let error = LevelPack::save_set(&LevelPack::new("ahead").meta(), &scenes, &dir)
+        .expect_err("scene ahead of pack");
+    assert!(
+        matches!(
+            error,
+            PackError::TickMismatch {
+                manifest: 0,
+                scene_ticks: 1,
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert!(!dir.exists(), "a refused save creates nothing");
+}
+
+#[test]
+fn manifest_text_refuses_a_scene_ahead_of_the_pack_clock() {
+    let mut pack = LevelPack::new("inconsistent");
+    pack.add_world(World::new(2_000)).expect("scene");
+    pack.worlds_mut().get_mut(0).expect("scene").tick(DT);
+    assert_eq!(pack.worlds().ticks(), 0);
+    let error = pack.manifest_text().expect_err("scene ahead of pack");
+    assert!(
+        matches!(
+            error,
+            PackError::TickMismatch {
+                manifest: 0,
+                scene_ticks: 1,
+                ..
+            }
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn adopting_a_simulated_world_raises_the_pack_clock() {
+    let mut world = World::new(2_000);
+    world.tick(DT);
+    let mut scenes = WorldSet::new();
+    scenes.add(world);
+    assert_eq!(scenes.ticks(), 1);
+
+    let dir = temp_dir("adopted-clock");
+    LevelPack::save_set(&LevelPack::new("adopted").meta(), &scenes, &dir).expect("save");
+    let manifest = std::fs::read_to_string(dir.join("level.manifest")).expect("manifest");
+    assert!(manifest.contains("ticks 1"), "{manifest}");
+    let loaded = LevelPack::load(&dir).expect("load");
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(loaded.worlds().ticks(), 1);
+    assert_eq!(loaded.worlds().get(0).expect("scene").ticks(), 1);
+}
+
+#[test]
 fn a_manifest_cannot_escape_the_package_or_repeat_names() {
     let dir = temp_dir("bad");
     write(

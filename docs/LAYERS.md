@@ -522,3 +522,10 @@ Boot ──► Running ──► Paused
 - **旧 hint 降级为兼容层**：`shape_hint` 仍写 `flags` 的 8..32 位，因为可能还有只懂 view-api/0 的后端。`trit-swrast` 先读形状槽，`None` 才解码 hint；两者冲突时槽胜出。这不是“双权威”：槽是权威，hint 是回退。
 - **静态体只多一个字段**：`owned_instances` 给静态盒填 `ShapeSpec::Box`，不解算器、不改 `StaticBox`、不改场景格式。静态体仍只有盒，没有静态胶囊。
 - **没破的边**：`trit-world` 不依赖 `trit-check`；`trit-runtime` 的帧循环不调用体检；`trit-check` 不依赖 `trit-sim` / `trit-game`；`trit-swrast` 仍只认 `SceneFrame`，不知道 body、zone 或 tick。盒/胶囊仍轴对齐、胶囊仍竖直，没有旋转/OBB。
+
+## 7.48 M1.112 实际动了什么：包时钟的规则留在 L2，运行时不参与
+
+- **集合时钟归 `WorldSet`**：`add` 在 L2 内抬高 `ticks`，因为“集合不落后于被收养的世界”是场景集自己的不变量，不需要 `Runtime` 或 `LevelPack` 替它维护。`Runtime::attach_scene` 仍只是把世界交给 `WorldSet`，没有新字段、没有新回调。
+- **包校验归 `LevelPack`**：`TickMismatch` 与 `unknown_asset_refs` 一样，是包层对“这份 manifest 与这些场景文件是否自洽”的回答；它不读求解器、不读渲染，也不把 tick 写进 `SceneFrame`。`load` 在收养前查，`save_package` 在落盘前查，`manifest_text` 在返回文本前查，三处用同一个 `tick_mismatch` 辅助函数。
+- **为什么不是严格相等**：场景可以在循环跑过之后才挂进来，要求 manifest tick 等于每个场景 tick 会拒绝这种合法状态。包时钟是上界；只有“场景比包新”才是坏数据。格式因此不需要 v3，也不需要逐场景 tick 记录。
+- **没破的边**：`trit-world` 仍不依赖 `trit-check` / `trit-runtime` / 渲染；`trit-runtime` 的帧循环仍不调用体检；`trit-check` 仍不依赖 `trit-sim` / `trit-game`；`LevelPack` 仍只依赖 `trit-world`。`WorldSet::get_mut` 的直接 tick 逃生口保留，但保存与 manifest 文本会拒绝由此产生的不一致。

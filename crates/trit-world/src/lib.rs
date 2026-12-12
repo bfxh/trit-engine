@@ -1818,7 +1818,13 @@ impl WorldSet {
     }
 
     /// Adopt an already-built world as a scene.
+    ///
+    /// The set clock is raised to the adopted world's tick count when that is
+    /// higher. A world can arrive already simulated; the set must not claim to
+    /// be behind a scene it owns. Adopting a younger world leaves the clock
+    /// alone, because scenes may be attached after the loop has already run.
     pub fn add(&mut self, world: World) -> usize {
+        self.ticks = self.ticks.max(world.ticks());
         self.worlds.push(world);
         self.worlds.len() - 1
     }
@@ -1868,7 +1874,10 @@ impl WorldSet {
 
     /// Game ticks this set has run.
     ///
-    /// Equal to every scene's own tick count: one set tick ticks every scene once.
+    /// One set tick ticks every scene once, so scenes present since their zero
+    /// have the same count. The set clock is never behind a scene: [`WorldSet::add`]
+    /// raises it to an adopted world's tick count, while a scene attached later
+    /// can still be behind after the set has advanced.
     pub fn ticks(&self) -> u64 {
         self.ticks
     }

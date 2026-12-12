@@ -94,6 +94,15 @@ pub enum PackError {
     NotEmpty(String),
     /// A body points at an asset id the manifest does not define.
     UnknownAsset(u64),
+    /// The package clock is behind one of its scene files.
+    TickMismatch {
+        /// Tick count written in the manifest.
+        manifest: u64,
+        /// Scene file that is ahead.
+        scene: String,
+        /// Tick count stored in that scene.
+        scene_ticks: u64,
+    },
 }
 
 impl std::fmt::Display for PackError {
@@ -104,6 +113,14 @@ impl std::fmt::Display for PackError {
             Self::Scene(error) => write!(f, "pack scene: {error}"),
             Self::NotEmpty(path) => write!(f, "pack directory is not empty: {path}"),
             Self::UnknownAsset(id) => write!(f, "scene references unknown asset {id}"),
+            Self::TickMismatch {
+                manifest,
+                scene,
+                scene_ticks,
+            } => write!(
+                f,
+                "pack tick {manifest} is behind scene {scene} at tick {scene_ticks}"
+            ),
         }
     }
 }
@@ -262,6 +279,11 @@ impl LevelPack {
 
     /// The manifest text this package would write.
     pub fn manifest_text(&self) -> Result<String, PackError> {
+        if let Some(error) =
+            tick_mismatch(&self.scene_files, self.worlds.worlds(), self.worlds.ticks())
+        {
+            return Err(error);
+        }
         manifest_text_for(
             &self.name,
             &self.assets,
@@ -334,6 +356,13 @@ impl LevelPack {
         let mut package = parse_manifest(&text)?;
         for path in &package.scene_files {
             let world = World::load_scene(root.join(path))?;
+            if world.ticks() > package.worlds.ticks() {
+                return Err(PackError::TickMismatch {
+                    manifest: package.worlds.ticks(),
+                    scene: path.clone(),
+                    scene_ticks: world.ticks(),
+                });
+            }
             package.worlds.add(world);
         }
         if let Some(id) = package.unknown_asset_refs().first() {
@@ -406,6 +435,20 @@ fn unknown_asset_refs_for<'a>(
     unknown
 }
 
+fn tick_mismatch<'a>(
+    scene_files: &[String],
+    worlds: impl IntoIterator<Item = &'a World>,
+    ticks: u64,
+) -> Option<PackError> {
+    scene_files.iter().zip(worlds).find_map(|(path, world)| {
+        (world.ticks() > ticks).then(|| PackError::TickMismatch {
+            manifest: ticks,
+            scene: path.clone(),
+            scene_ticks: world.ticks(),
+        })
+    })
+}
+
 fn save_package(
     name: &str,
     assets: &[Asset],
@@ -418,6 +461,9 @@ fn save_package(
         return Err(PackError::Io(
             "scene file list and world count disagree".to_string(),
         ));
+    }
+    if let Some(error) = tick_mismatch(scene_files, worlds.iter().copied(), ticks) {
+        return Err(error);
     }
     if let Some(id) = unknown_asset_refs_for(assets, worlds.iter().copied()).first() {
         return Err(PackError::UnknownAsset(*id));
