@@ -303,6 +303,50 @@ fn a_player_crouches_under_a_ceiling_and_stands_only_when_clear() {
 }
 
 #[test]
+fn a_floor_corner_outside_the_round_foot_is_not_ground() {
+    let mut world = World::new(2_000);
+    // Under the AABB probe's corner, but outside the bottom hemisphere. The
+    // spawn point is the feet corner, so the body centre is (150, 450, 150).
+    world.add_static(1, Aabb::new([290, -10, 290], [300, 0, 300]));
+    let player = PlayerController::spawn(&mut world, 1, [0, 0, 0]);
+
+    let state = player.state(&world).expect("body");
+    assert!(
+        !state.grounded,
+        "a corner under the envelope is not under the round foot"
+    );
+}
+
+#[test]
+fn a_ceiling_corner_the_box_hits_does_not_block_standing() {
+    let (mut world, mut player) = floor_world();
+    for _ in 0..5 {
+        tick(
+            &mut world,
+            &mut player,
+            PlayerInput::default().with_crouch(),
+        );
+    }
+    assert!(player.crouched());
+
+    // The standing AABB would hit this block at x 290..300, y 880..900, but
+    // the capsule's top hemisphere passes 41 mm clear of its nearest corner.
+    world.add_static(1, Aabb::new([290, 880, -500], [450, 900, 500]));
+    for _ in 0..5 {
+        tick(&mut world, &mut player, PlayerInput::default());
+    }
+
+    let state = player.state(&world).expect("body");
+    assert_eq!(
+        state.half_mm,
+        [150, 450, 150],
+        "the capsule clears the corner, so standing must succeed"
+    );
+    assert!(!player.crouched());
+    assert_eq!(state.motion, PlayerMotion::Idle);
+}
+
+#[test]
 fn a_stair_ramp_is_walked_by_step_up() {
     use trit_game::add_stair_ramp;
 

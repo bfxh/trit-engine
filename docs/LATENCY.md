@@ -3933,4 +3933,13 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
   - 静态侧同样分形状：盒静态 `[80,370,80]..[95,390,95]` 不返回，盒静态 `[80,0,0]..[95,10,10]` 返回；静态胶囊 `[180,290,0]` 在原点 query 下不返回，在 `[100,180,0]` 下返回。
   - 层过滤：body A `layer=1, mask=2`、body B `layer=2, mask=1`，query `layer=1, mask=2` 只返回 B；未过滤查询返回 A、B。
 - **测试账**：默认 **610 → 615**、SQLite **615 → 620**、`crc-soft` **610 → 615**；world 117 → 121（查询 9 → 13），spatial 18 → 19（胶囊形状 4 → 5），check 101、runtime 78、sim 51、view-adapter 68、swrast 24、game 15、input 15 不变。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
-- **边界**：query 仍是竖直胶囊，不支持旋转/OBB；宽相位仍用 query 的 AABB，圆角外的候选会在窄相位被过滤，不改变索引；没有胶囊形 raycast，也没有把 `overlaps_capsule` 接进 `trit-check` / `trit-runtime` / `trit-game`；`trit-world 6`、`trit-pack 2`、LSSMJ `view-api/1` 都没有改。
+- **边界**：query 仍是竖直胶囊，不支持旋转/OBB；宽相位仍用 query 的 AABB，圆角外的候选会在窄相位被过滤，不改变索引；没有胶囊形 raycast；M1.117 时 `overlaps_capsule` 还没有接进 `trit-check` / `trit-runtime` / `trit-game`（`trit-game` 的接入在 M1.118）；`trit-world 6`、`trit-pack 2`、LSSMJ `view-api/1` 都没有改。
+
+#### 5.96 M1.118：玩家探针改问胶囊形状
+
+- **站起**：旧路径用 `box_at` 造站立 AABB，再 `World::overlaps_filtered`。AABB 的顶角比胶囊半球宽，天花板只在包络角里时，玩家会一直蹲着。新路径 `capsule_hits_at` 把脚底位置换成 `[x, feet + half_y, z]` 的胶囊中心，调 `overlaps_capsule_filtered`；层仍是 `PLAYER_LAYER` / `WORLD_LAYER`，自己的 body 被 mask 排除。测试里方块占 x 290..300、y 880..900，站立 AABB 在 x 290..300 命中，胶囊顶半球最近点 191 mm > 150 mm，站起成功。
+- **地面**：旧路径是脚底上方 2 mm 的整块 AABB 薄片，AABB 四角下的几何会报 grounded。新路径 `probe_grounded` 取 `body.shape.capsule()`，用半径 `r - 1` 的零半高胶囊（球）做探针，球心在 `feet + (r - 1) - 2`，球底比脚底低 2 mm。测试在 `[290, -10, 290]..[300, 0, 300]` 放一个只压 AABB 角的小方块，球心到角点 246 mm > 149 mm，不报 grounded；真实地板仍在球底 2 mm 内，落地测试通过。
+- **step-up**：旧路径把 body AABB 的 x/z 各探 2 mm、y 抬到 `feet + step_height`；新路径把同一个 x/z 探针交给 `capsule_hits_at`，抬起循环也按胶囊查。初始探针从 `feet + 1` 开始，避免把“脚陷进地板 1 mm”当成台阶；抬起中心仍比最终 teleport 低 1 mm，保持保守。300 mm 台阶、楼梯坡道、蹲伏、推箱测试都通过。
+- **成本**：站起每次释放蹲伏一次 query；地面每次 `state()` 一次 query；step-up 最多 30 次抬起 query（10 mm 步长 × 300 mm）。都是单玩家、单 zone 的小常数，宽相位仍由 body/static grid 裁剪。
+- **测试账**：默认 **615 → 617**、SQLite **620 → 622**、`crc-soft` **615 → 617**；game **15 → 17**，其余 crate 计数不变。`fmt` / `clippy -D warnings` 通过。
+- **边界**：地面探针只覆盖脚底正下方，不覆盖脚底外沿；半径内缩 1 mm 是为了避免贴墙时把墙面当 ground，代价是足底边缘 1 mm 不敏感；step-up 初始探针会看到台阶上方的天花板，但抬起检查同样会拒绝，只是多几次 query；`trit-check` / `trit-runtime` 还没有用 `overlaps_capsule`；场景格式、`trit-pack`、LSSMJ 契约未动。

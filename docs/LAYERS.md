@@ -569,3 +569,10 @@ Boot ──► Running ──► Paused
 - **层规则不分裂**：body 走 `interacts`，静态走 `interacts_with`，与 `overlaps` / `raycast_filtered` 同一个判断；返回顺序仍是表顺序，调用方可以继续按 id 或索引解释结果。
 - **契约不动**：场景格式仍是 `trit-world 6`，`trit-pack 2`、LSSMJ `view-api/1`、`SceneFrame` / `InstanceView` 都没有新字段；查询 API 只返回 `ZoneOverlap`，不把形状送进渲染层。
 - **没有破的边**：`trit-world` 仍不依赖 `trit-check` / `trit-runtime` / 渲染；`trit-check` 仍不依赖 `trit-world`；`trit-runtime` 的帧循环仍不调用体检；轴对齐盒 + 竖直胶囊仍是没有旋转/OBB 的形状集。
+
+## 7.54 M1.118 实际动了什么：玩家探针成为形状 query 的第一个消费者
+
+- **L3 → L2 的一次真实调用**：`trit-game` 的 `capsule_hits_at` 只是把脚底位置换算成胶囊中心，然后调 `World::overlaps_capsule_filtered`；`trit-game` 没有复制窄相位，也没有新增几何。站起、地面、step-up 三条探针都走这条路径，说明 M1.117 的 API 不是只为测试存在。
+- **三条探针的分工**：站起用站立胶囊整体查天花板；地面用半径内缩 1 mm 的零半高胶囊（球）查脚底 2 mm；step-up 用当前 body 胶囊在 x/z 各探 2 mm，再按 10 mm 抬到 `step_height_mm`。它们仍只认 `PLAYER_LAYER` / `WORLD_LAYER`，自己的 body 被 mask 排除。
+- **行为变化**：AABB 顶角外的天花板不再阻止站起；AABB 角下但圆形足底外的几何不再报 grounded；台阶前探从包络收缩到真实胶囊，300 mm 台阶与楼梯坡道仍通过。没有改 solver、没有改重力/速度/跳跃参数。
+- **契约仍不动**：场景格式 `trit-world 6`、`trit-pack 2`、LSSMJ `view-api/1`、`SceneFrame` / `InstanceView` 都没有新字段；`trit-check` 和 `trit-runtime` 仍未用 `overlaps_capsule`，体检与帧循环的边界没变。

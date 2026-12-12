@@ -3,8 +3,8 @@
 //! The engine below this crate already answers "where is everything after a
 //! tick" and "what is in the way". What it deliberately does not answer is
 //! *why* a body should move: that is a game rule. This crate is the smallest
-//! useful game rule — a player box with walk, run, crouch, gravity, jump and a
-//! step-up — and it is still a value-level citizen of the layer below:
+//! useful game rule — a player capsule with walk, run, crouch, gravity, jump and
+//! a step-up — and it is still a value-level citizen of the layer below:
 //!
 //! ```text
 //! input (PlayerInput) -> PlayerController::step -> World::set_velocity
@@ -21,12 +21,11 @@
 //! [`WORLD_LAYER`]. Its own body is excluded from the ground probe by that mask,
 //! so "standing on the floor" is a query result, not a flag the solver wrote.
 //!
-//! The body stays a box. A capsule would need a second shape in the solver, and
-//! pretending an AABB is a capsule makes every corner lie. What a platformer
-//! actually needs from a capsule — not catching on a 10 cm lip — is supplied by
-//! [`PlayerController::with_step_height`], which lifts the box over a low
-//! obstacle before the tick. Slopes are level geometry's job: build them as
-//! shallow stair boxes, and the same step-up walks them.
+//! The player is a vertical capsule, and its ground, stand-up and step-up probes
+//! ask `World::overlaps_capsule_filtered` instead of the capsule's envelope. A
+//! box corner outside the round foot is not ground, and a ceiling corner outside
+//! the round top does not block standing. Slopes are level geometry's job: build
+//! them as shallow stair boxes, and the same step-up walks them.
 //!
 //! No renderer, no frame loop, no checker: this crate only knows `trit-world` and
 //! `trit-spatial`.
@@ -42,9 +41,9 @@ pub const PLAYER_LAYER: u16 = 0x0002;
 /// The layer level geometry and ordinary props live on.
 pub const WORLD_LAYER: u16 = 0x0001;
 
-/// Default half extents of a standing player box: 300 × 900 × 300 mm.
+/// Default envelope half extents of a standing player capsule: 300 × 900 × 300 mm.
 pub const DEFAULT_HALF_MM: [i64; 3] = [150, 450, 150];
-/// Half extents while crouching: 300 × 500 × 300 mm.
+/// Half the envelope while crouching: 300 × 500 × 300 mm.
 pub const CROUCH_HALF_MM: [i64; 3] = [150, 250, 150];
 /// Default walking speed, millimetres per second.
 pub const DEFAULT_SPEED_MM_S: i64 = 2_400;
@@ -73,7 +72,7 @@ pub const STEP_PROBE_MM: i64 = 10;
 /// boxes extend 1 m below `from.y`, so the ramp is solid even when it stands on
 /// a floor. Returns the number of boxes added.
 ///
-/// A smooth slope is not a shape the AABB solver has; a stair ramp is the same
+/// A smooth slope is not a shape the axis-aligned solver has; a stair ramp is the same
 /// slope expressed in shapes it does have, and the player's step-up walks it.
 pub fn add_stair_ramp(
     world: &mut World,
@@ -471,8 +470,8 @@ impl PlayerController {
         self.jump_held = input.jump;
 
         // Crouch / stand before the ground probe: both keep the feet planted, so
-        // the same floor answers. Standing is refused when the taller box would
-        // enter a ceiling; the controller stays crouched instead of clipping.
+        // the same floor answers. Standing is refused when the taller capsule
+        // would enter a ceiling; the controller stays crouched instead of clipping.
         if input.crouch && !self.crouched {
             if world.set_body_capsule_keep_feet(
                 self.zone,
@@ -485,23 +484,20 @@ impl PlayerController {
             }
         } else if !input.crouch && self.crouched {
             let feet = body.center_mm[1] - body.half_mm[1];
-            let proposed = self.box_at(
+            // The player is a capsule. Asking the envelope would refuse a stand
+            // under a ceiling corner that the round top would clear; ask the
+            // shape that will actually occupy the space.
+            if !self.capsule_hits_at(
+                world,
                 body.center_mm[0],
                 feet,
                 body.center_mm[2],
                 self.stand_half_mm,
-            );
-            // The player's own layer is excluded by the mask, so this is only
-            // level geometry and props.
-            if world
-                .overlaps_filtered(self.zone, proposed, PLAYER_LAYER, WORLD_LAYER)
-                .is_empty()
-                && world.set_body_capsule_keep_feet(
-                    self.zone,
-                    self.body,
-                    capsule_for_half(self.stand_half_mm),
-                )
-            {
+            ) && world.set_body_capsule_keep_feet(
+                self.zone,
+                self.body,
+                capsule_for_half(self.stand_half_mm),
+            ) {
                 self.crouched = false;
                 self.half_mm = self.stand_half_mm;
                 body = self.body(world).expect("body survived resize");
@@ -576,80 +572,71 @@ impl PlayerController {
             .copied()
     }
 
-    fn box_at(&self, x: i64, feet_y: i64, z: i64, half_mm: [i64; 3]) -> Aabb {
-        let center_y = feet_y + half_mm[1];
-        let center = [x, center_y, z];
-        Aabb::new(
-            [
-                center[0] - half_mm[0],
-                center[1] - half_mm[1],
-                center[2] - half_mm[2],
-            ],
-            [
-                center[0] + half_mm[0],
-                center[1] + half_mm[1],
-                center[2] + half_mm[2],
-            ],
-        )
+    /// Whether the player capsule at this foot position overlaps anything the
+    /// player reacts to.
+    fn capsule_hits_at(
+        &self,
+        world: &World,
+        x: i64,
+        feet_y: i64,
+        z: i64,
+        half_mm: [i64; 3],
+    ) -> bool {
+        let capsule = capsule_for_half(half_mm);
+        let center = [x, feet_y.saturating_add(half_mm[1]), z];
+        // The player's own layer is excluded by the mask, so this is only
+        // level geometry and props.
+        !world
+            .overlaps_capsule_filtered(self.zone, center, capsule, PLAYER_LAYER, WORLD_LAYER)
+            .is_empty()
     }
 
     fn try_step_up(&self, world: &mut World, body: &Body, input: &PlayerInput) -> bool {
-        let aabb = body.aabb();
+        let feet = body.center_mm[1] - body.half_mm[1];
         // Only a lip that is actually against the body is a step. Extending the
         // probe by a whole tick would lift the player off the floor a frame
         // before it reaches the wall, then drop it, and repeat. Two millimetres
-        // matter because `Aabb::overlaps` is strict: a body resting flush at
-        // `face - 1` with a one-millimetre probe lands exactly on the face and
-        // sees nothing.
+        // matter because the capsule query treats surface contact as overlap: a
+        // body resting flush at `face - 1` with a one-millimetre probe lands
+        // exactly on the face and sees nothing.
         let dx = input.move_x.signum() as i64;
         let dz = input.move_z.signum() as i64;
         const REACH_MM: i64 = 2;
 
-        let mut probe = aabb;
+        let reach_x = body.center_mm[0].saturating_add(dx * REACH_MM);
+        let reach_z = body.center_mm[2].saturating_add(dz * REACH_MM);
+
         // Start above the feet: the solver may rest a millimetre inside the
-        // floor, and that overlap is not a step to climb.
-        probe.min[1] = probe.min[1].saturating_add(1);
-        if dx > 0 {
-            probe.max[0] = probe.max[0].saturating_add(dx * REACH_MM);
-        } else if dx < 0 {
-            probe.min[0] = probe.min[0].saturating_add(dx * REACH_MM);
-        }
-        if dz > 0 {
-            probe.max[2] = probe.max[2].saturating_add(dz * REACH_MM);
-        } else if dz < 0 {
-            probe.min[2] = probe.min[2].saturating_add(dz * REACH_MM);
-        }
-        probe.max[1] = aabb.min[1].saturating_add(self.step_height_mm);
-        let hits = world.overlaps_filtered(self.zone, probe, PLAYER_LAYER, WORLD_LAYER);
-        if hits.is_empty() {
+        // floor, and that overlap is not a step to climb. The probe is the
+        // player's actual capsule, not its envelope, so a lip that only touches
+        // the envelope corner is not a step.
+        if !self.capsule_hits_at(
+            world,
+            reach_x,
+            feet.saturating_add(1),
+            reach_z,
+            body.half_mm,
+        ) {
             return false;
         }
 
         // The lowest clear lift is the step height. Searching in 10 mm units
         // keeps a 150 mm stair from making the body hop 300 mm and fall back.
         for lift in (STEP_PROBE_MM..=self.step_height_mm).step_by(STEP_PROBE_MM as usize) {
-            let mut raised = aabb.translated([0, lift, 0]);
             // Look one millimetre *into* the lip at the raised height. Checking
-            // only the current box would accept a 900 mm wall whose face merely
-            // touches the raised box, then drop the player back down.
-            if dx > 0 {
-                raised.max[0] = raised.max[0].saturating_add(dx * REACH_MM);
-            } else if dx < 0 {
-                raised.min[0] = raised.min[0].saturating_add(dx * REACH_MM);
-            }
-            if dz > 0 {
-                raised.max[2] = raised.max[2].saturating_add(dz * REACH_MM);
-            } else if dz < 0 {
-                raised.min[2] = raised.min[2].saturating_add(dz * REACH_MM);
-            }
-            if world
-                .overlaps_filtered(self.zone, raised, PLAYER_LAYER, WORLD_LAYER)
-                .is_empty()
-            {
+            // only the current capsule would accept a 900 mm wall whose face
+            // merely touches the raised capsule, then drop the player back down.
+            if !self.capsule_hits_at(
+                world,
+                reach_x,
+                feet.saturating_add(lift),
+                reach_z,
+                body.half_mm,
+            ) {
                 let center = [
-                    body.center_mm[0].saturating_add(dx * REACH_MM),
+                    reach_x,
                     body.center_mm[1].saturating_add(lift).saturating_add(1),
-                    body.center_mm[2].saturating_add(dz * REACH_MM),
+                    reach_z,
                 ];
                 return world.teleport_body(self.zone, self.body, center);
             }
@@ -658,15 +645,38 @@ impl PlayerController {
     }
 
     fn probe_grounded(&self, world: &World, body: &Body) -> bool {
-        let aabb = body.aabb();
-        let probe = Aabb {
-            min: [aabb.min[0], aabb.min[1] - GROUND_PROBE_MM, aabb.min[2]],
-            max: [aabb.max[0], aabb.min[1], aabb.max[2]],
+        let Some(capsule) = body.shape.capsule() else {
+            let aabb = body.aabb();
+            let probe = Aabb {
+                min: [aabb.min[0], aabb.min[1] - GROUND_PROBE_MM, aabb.min[2]],
+                max: [aabb.max[0], aabb.min[1], aabb.max[2]],
+            };
+            let hits = world.overlaps_filtered(self.zone, probe, PLAYER_LAYER, WORLD_LAYER);
+            return !hits.bodies.is_empty() || !hits.statics.is_empty();
         };
+
+        // A capsule's bottom is a hemisphere, not a flat slab. Probe with a
+        // slightly inset sphere whose bottom is `GROUND_PROBE_MM` below the
+        // feet: a box under the envelope corner but outside the round foot is
+        // not ground, and a wall flush against the side does not count either.
+        let feet = body.center_mm[1] - body.half_mm[1];
+        let foot_radius = (capsule.radius_mm - 1).max(1);
+        let foot_center = [
+            body.center_mm[0],
+            feet.saturating_add(foot_radius - GROUND_PROBE_MM),
+            body.center_mm[2],
+        ];
         // The query's mask is WORLD_LAYER, so the player's own PLAYER_LAYER body
         // never participates. Statics and ordinary props do.
-        let hits = world.overlaps_filtered(self.zone, probe, PLAYER_LAYER, WORLD_LAYER);
-        !hits.bodies.is_empty() || !hits.statics.is_empty()
+        !world
+            .overlaps_capsule_filtered(
+                self.zone,
+                foot_center,
+                Capsule::new(foot_radius, 0),
+                PLAYER_LAYER,
+                WORLD_LAYER,
+            )
+            .is_empty()
     }
 }
 
