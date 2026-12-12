@@ -497,3 +497,11 @@ Boot ──► Running ──► Paused
 - **上一姿态只属于平台**：`static_prev` 只在 `advance_platforms` 写入，`move_static` 明确清掉。这样平台是动画、滑门是瞬移；渲染层不需要判断“这个静态到底会不会动”，它只看 `prev_transform_m` 有没有值。
 - **v5 是存档版本，不是求解器版本**：static 行末尾的 asset 只在 `scene_file` 解析/写出；`trit-world` 的内存模型、`SceneFrame`、LSSMJ `InstanceView` 都没有新字段。旧 v1–v4 文件照读，asset 补 0。
 - **没破的边**：`trit-world` 不依赖 `trit-check`；`trit-runtime` 的帧循环不调用体检；`trit-check` 不依赖 `trit-sim` / `trit-game`；平台乘客规则、`Gate` 判定和渲染契约都未改。
+
+
+## 7.45 M1.109 实际动了什么：包校验读 L2 的静态 asset，不读求解器
+
+- **校验面扩大，规则不变**：`LevelPack::unknown_asset_refs` 仍只回答“这个数字在 manifest 里有没有声明”，现在把 `zone.statics()` 也纳入同一遍扫描。静态 asset 从 `World::static_asset(id)` 读，`StaticBox` / `trit-sim` 仍不知道包。
+- **同一个 id 空间**：body 与 static 共用 manifest 的 asset 表；这不是把两个命名空间合并，而是承认它们本来就在同一个包资源表里取号。`add_asset` 的分配、`unknown_asset_refs` 的排序去重和 `save`/`load` 的拒绝点都没有分叉。
+- **错误文案不再偏 body**：`UnknownAsset` 改成“scene references unknown asset”，因为触发者可能是地板。错误类型、返回时机和目录不被创建的保证都没变。
+- **没破的边**：`LevelPack` 仍只依赖 `trit-world`；`trit-world` 不依赖渲染；场景格式仍是 v5；静态 asset 仍不参与碰撞、平台搬运或 `Gate`。

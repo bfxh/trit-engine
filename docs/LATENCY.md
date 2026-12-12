@@ -3806,3 +3806,14 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
   - `statics.rs` 的 asset 生命周期：设置、清零、按错误 zone 设置失败、删除后清空；场景往返保留 asset 9。
 - **测试账**：默认 **556 → 558**、SQLite **561 → 563**、`crc-soft` **556 → 558**；world 89 → 90，runtime 73 → 74，view-adapter 仍 66、swrast 仍 21、check 仍 93。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - **边界**：asset 是视图元数据，不参与碰撞、求解器或 `Gate`；平台只做位置插值，仍不给乘客摩擦、加速度或相对滑动；静态体仍没有旋转/OBB、没有逐实体材质和动画；`SceneFrame` 与 LSSMJ `InstanceView` 契约未改，仍用既有的 `prev_transform_m` 与 `asset` 字段。
+
+#### 5.87 M1.109：关卡包也校验静态体的 asset
+
+- **旧缺口**：M1.108 让静态体能写 `asset`，但 `LevelPack::unknown_asset_refs` 只遍历 `zone.bodies()`。一个 manifest 只声明了箱子资源、地板却指向 id 99 的包，保存和加载都会放行；运行到画面时才发现这个 id 没有路径。
+- **同一条规则覆盖两类实体**：`unknown_asset_refs` 现在同时扫 body 和 `zone.statics()`，静态体通过 `world.static_asset(wall.id())` 读 id。两类实体共用 manifest 的 asset id 空间，所以“地板和箱子一样要声明”不是新增契约，而是把 M1.93 的规则补全。
+- **错误文案改成中性**：`PackError::UnknownAsset` 从“body references”改成“scene references”，不再暗示只有 body；`save` 与 `load` 继续在写文件/返回包之前拒绝，并保持排序去重。
+- **实测**：
+  - 一个静态体指向 99、manifest 没声明：`unknown_asset_refs()` 返回 `[99]`，`save` 返回 `UnknownAsset(99)`，目标目录不存在。
+  - manifest 声明 wall 资源（id 1）、静态体也写 1：引用为空，保存后重新加载仍为空；说明静态 asset 与 body asset 走同一张表。
+- **测试账**：默认 **558 → 560**、SQLite **563 → 565**、`crc-soft` **558 → 560**；world 90 → 92（关卡包 9 → 11），runtime 仍 74，view-adapter 仍 66、swrast 仍 21、check 仍 93。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- **边界**：这里只校验“id 有没有声明”，不检查文件是否存在——后者仍是 `missing_assets` 的职责；也不把静态 asset 写进求解器或 `Gate`。场景 v5 的格式与 M1.108 相同，没有 v6。

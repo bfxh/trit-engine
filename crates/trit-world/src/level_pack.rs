@@ -64,7 +64,7 @@ impl std::fmt::Display for PackError {
             Self::Io(message) => write!(f, "pack io: {message}"),
             Self::Scene(error) => write!(f, "pack scene: {error}"),
             Self::NotEmpty(path) => write!(f, "pack directory is not empty: {path}"),
-            Self::UnknownAsset(id) => write!(f, "body references unknown asset {id}"),
+            Self::UnknownAsset(id) => write!(f, "scene references unknown asset {id}"),
         }
     }
 }
@@ -228,10 +228,11 @@ impl LevelPack {
         Ok(out)
     }
 
-    /// Asset ids referenced by bodies but not defined by this package.
+    /// Asset ids referenced by bodies or static boxes but not defined here.
     ///
     /// Returned sorted and unique. A standalone scene may carry any id; only a
-    /// package promises that an id resolves to a path.
+    /// package promises that an id resolves to a path. Both kinds share the same
+    /// asset id space, so a floor or a door must be declared just like a crate.
     pub fn unknown_asset_refs(&self) -> Vec<u64> {
         let mut unknown: Vec<u64> = Vec::new();
         for world in self.worlds.worlds() {
@@ -242,6 +243,15 @@ impl LevelPack {
                         && !unknown.contains(&body.asset)
                     {
                         unknown.push(body.asset);
+                    }
+                }
+                for wall in zone.statics() {
+                    let asset = world.static_asset(wall.id()).unwrap_or(0);
+                    if asset != 0
+                        && !self.assets.iter().any(|known| known.id == asset)
+                        && !unknown.contains(&asset)
+                    {
+                        unknown.push(asset);
                     }
                 }
             }

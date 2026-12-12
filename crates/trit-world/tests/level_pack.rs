@@ -186,6 +186,36 @@ fn an_unknown_body_asset_is_refused_before_a_file_is_written() {
 }
 
 #[test]
+fn an_unknown_static_asset_is_refused_before_a_file_is_written() {
+    let mut pack = LevelPack::new("unknown-static");
+    let mut world = World::new(2_000);
+    world.add_static_asset(1, cube([0, 0, 0], 500), 99);
+    pack.add_world(world).expect("scene");
+
+    assert_eq!(pack.unknown_asset_refs(), vec![99]);
+    let dir = temp_dir("unknown-static");
+    let error = pack.save(&dir).expect_err("unknown static asset");
+    assert!(matches!(error, PackError::UnknownAsset(99)), "{error}");
+    assert!(!dir.exists(), "a refused save creates nothing");
+}
+
+#[test]
+fn a_declared_static_asset_resolves_like_a_body_asset() {
+    let mut pack = LevelPack::new("static-asset");
+    let wall = pack.add_asset("wall", "assets/wall.glb").expect("asset");
+    let mut world = World::new(2_000);
+    world.add_static_asset(1, cube([0, 0, 0], 500), wall);
+    pack.add_world(world).expect("scene");
+
+    assert!(pack.unknown_asset_refs().is_empty());
+    let dir = temp_dir("static-asset");
+    pack.save(&dir).expect("save");
+    let loaded = LevelPack::load(&dir).expect("load");
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(loaded.unknown_asset_refs(), Vec::<u64>::new());
+}
+
+#[test]
 fn save_stages_and_leaves_no_temporary_directory() {
     let mut pack = LevelPack::new("staged");
     pack.add_world(World::new(2_000)).expect("scene");

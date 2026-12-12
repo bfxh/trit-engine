@@ -1064,9 +1064,10 @@ impl Runtime {
 
     /// One instance per body, then one per static box, in zone order.
     ///
-    /// Static boxes carry the frame's default asset; they have no per-entity
-    /// asset yet. Their entity ids are namespaced by [`static_instance_id`], so a
-    /// static box cannot alias a body or a static in another zone.
+    /// A body or static with a package asset id draws with it; 0 falls back to
+    /// the frame's default. Static entity ids are namespaced by
+    /// [`static_instance_id`], so a static box cannot alias a body or a static in
+    /// another zone. Only moving platforms carry a previous pose.
     fn owned_instances(&self, asset: u64) -> Vec<InstanceSpec> {
         let Some(world) = self
             .scenes
