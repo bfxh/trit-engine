@@ -908,12 +908,14 @@ pub fn check_bounded(
             (None, None) => continue,
         };
         let Some(prev) = prev else { continue };
-        let start = mover.aabb_at(prev);
-        let now = mover.aabb();
-        let target = other.aabb();
         // Both ends overlapping is the interpenetration case, already reported;
-        // starting inside the other body is not a crossing either.
-        if start.overlaps(&target) || now.overlaps(&target) {
+        // starting inside the other body is not a crossing either. The test is
+        // shape-aware: a capsule whose *envelope* clips a box corner is not
+        // inside it, and skipping the sweep there would hide a real crossing.
+        let other_center = other.center_mm;
+        if pair_depth_at(mover, prev, other, other_center) > config.overlap_eps_mm
+            || pair_depth(mover, other, &mover.aabb(), &other.aabb()) > config.overlap_eps_mm
+        {
             continue;
         }
         let delta = [
@@ -921,7 +923,7 @@ pub fn check_bounded(
             mover.center_mm.y - prev.y,
             mover.center_mm.z - prev.z,
         ];
-        if let Some(toi) = sweep_toi(&start, delta, &target) {
+        if let Some(toi) = pair_sweep_toi(mover, prev, other, delta) {
             if toi > 0.0 {
                 let travelled = ((delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2])
                     as f64)
@@ -971,12 +973,13 @@ pub fn check_bounded(
             let Some(prev_center) = body.prev_center_mm else {
                 continue;
             };
-            let Some(prev) = body.prev_aabb() else {
+            let Some(prev_box) = body.prev_aabb() else {
                 continue;
             };
             // Starting inside the geometry is the overlap case, not a crossing —
             // and if it was reported last tick, this tick would only repeat it.
-            if prev.overlaps(&geometry.aabb) {
+            // Shape-aware, so a capsule grazing a rounded corner still sweeps.
+            if body_aabb_depth_at(body, prev_center, &geometry.aabb) > config.overlap_eps_mm {
                 continue;
             }
             let delta = [
@@ -987,7 +990,13 @@ pub fn check_bounded(
             if delta == [0, 0, 0] {
                 continue;
             }
-            if let Some(toi) = sweep_toi(&prev, delta, &geometry.aabb) {
+            let toi = match body.shape {
+                Shape::Box => sweep_toi(&prev_box, delta, &geometry.aabb),
+                Shape::Capsule(capsule) => {
+                    swept_capsule_box_toi(prev_center, delta, capsule, &geometry.aabb)
+                }
+            };
+            if let Some(toi) = toi {
                 if toi > 0.0 {
                     let travelled =
                         ((delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]) as f64)
@@ -1054,11 +1063,30 @@ fn pair_depth(a: &Body, b: &Body, a_box: &Aabb, b_box: &Aabb) -> i64 {
     }
 }
 
+/// [`pair_depth`] with explicit centres: the swept pass asks what the pair
+/// looked like at the start of the tick, when both envelopes may have moved.
+fn pair_depth_at(a: &Body, a_center: Point, b: &Body, b_center: Point) -> i64 {
+    let a_box = a.aabb_at(a_center);
+    let b_box = b.aabb_at(b_center);
+    match (a.shape, b.shape) {
+        (Shape::Box, Shape::Box) => a_box.penetration(&b_box),
+        (Shape::Capsule(capsule), Shape::Box) => capsule_box_depth(a_center, capsule, &b_box),
+        (Shape::Box, Shape::Capsule(capsule)) => capsule_box_depth(b_center, capsule, &a_box),
+        (Shape::Capsule(a_capsule), Shape::Capsule(b_capsule)) => {
+            capsule_capsule_depth(a_center, a_capsule, b_center, b_capsule)
+        }
+    }
+}
+
 /// Overlap depth between one body and a static box.
 fn body_aabb_depth(body: &Body, boxed: &Aabb) -> i64 {
+    body_aabb_depth_at(body, body.center_mm, boxed)
+}
+
+fn body_aabb_depth_at(body: &Body, center: Point, boxed: &Aabb) -> i64 {
     match body.shape {
-        Shape::Box => body.aabb().penetration(boxed),
-        Shape::Capsule(capsule) => capsule_box_depth(body.center_mm, capsule, boxed),
+        Shape::Box => body.aabb_at(center).penetration(boxed),
+        Shape::Capsule(capsule) => capsule_box_depth(center, capsule, boxed),
     }
 }
 
@@ -1067,42 +1095,85 @@ fn body_aabb_depth(body: &Body, boxed: &Aabb) -> i64 {
 /// and the reported depth is only the radius: the checker wants a signal and a
 /// relative severity, not a minimum translation vector.
 fn capsule_box_depth(center: Point, capsule: Capsule, boxed: &Aabb) -> i64 {
-    let dx = axis_gap(center.x, boxed.min[0], boxed.max[0]) as f64;
-    let dz = axis_gap(center.z, boxed.min[2], boxed.max[2]) as f64;
-    let low = center.y - capsule.half_height_mm;
-    let high = center.y + capsule.half_height_mm;
-    let dy = if high < boxed.min[1] {
-        (boxed.min[1] - high) as f64
-    } else if low > boxed.max[1] {
-        (low - boxed.max[1]) as f64
+    let bounds = [
+        [
+            boxed.min[0] as f64,
+            boxed.min[1] as f64,
+            boxed.min[2] as f64,
+        ],
+        [
+            boxed.max[0] as f64,
+            boxed.max[1] as f64,
+            boxed.max[2] as f64,
+        ],
+    ];
+    let distance = capsule_box_axis_distance(
+        [center.x as f64, center.y as f64, center.z as f64],
+        capsule,
+        bounds[0],
+        bounds[1],
+    );
+    depth_from(distance, capsule.radius_mm as f64)
+}
+
+/// Distance from the capsule's axis segment to a box. Subtracting the radius
+/// turns it into overlap depth; the swept pass instead asks whether this
+/// distance falls below the radius somewhere along the path.
+fn capsule_box_axis_distance(
+    center: [f64; 3],
+    capsule: Capsule,
+    min: [f64; 3],
+    max: [f64; 3],
+) -> f64 {
+    let dx = axis_gap_f64(center[0], min[0], max[0]);
+    let dz = axis_gap_f64(center[2], min[2], max[2]);
+    let low = center[1] - capsule.half_height_mm as f64;
+    let high = center[1] + capsule.half_height_mm as f64;
+    let dy = if high < min[1] {
+        min[1] - high
+    } else if low > max[1] {
+        low - max[1]
     } else {
         0.0
     };
-    let distance = (dx * dx + dy * dy + dz * dz).sqrt();
-    depth_from(distance, capsule.radius_mm as f64)
+    (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
 /// Two vertical capsules: horizontal axis distance plus the gap between their
 /// cylinder segments, compared with the two radii.
 fn capsule_capsule_depth(a_center: Point, a: Capsule, b_center: Point, b: Capsule) -> i64 {
-    let dx = (a_center.x - b_center.x) as f64;
-    let dz = (a_center.z - b_center.z) as f64;
-    let a_low = a_center.y - a.half_height_mm;
-    let a_high = a_center.y + a.half_height_mm;
-    let b_low = b_center.y - b.half_height_mm;
-    let b_high = b_center.y + b.half_height_mm;
-    let gap_y = (b_low - a_high).max(a_low - b_high).max(0) as f64;
-    let distance = (dx * dx + dz * dz + gap_y * gap_y).sqrt();
+    let distance = capsule_capsule_axis_distance(
+        [a_center.x as f64, a_center.y as f64, a_center.z as f64],
+        a,
+        [b_center.x as f64, b_center.y as f64, b_center.z as f64],
+        b,
+    );
     depth_from(distance, (a.radius_mm + b.radius_mm) as f64)
 }
 
-fn axis_gap(value: i64, min: i64, max: i64) -> i64 {
+fn capsule_capsule_axis_distance(
+    a_center: [f64; 3],
+    a: Capsule,
+    b_center: [f64; 3],
+    b: Capsule,
+) -> f64 {
+    let dx = a_center[0] - b_center[0];
+    let dz = a_center[2] - b_center[2];
+    let a_low = a_center[1] - a.half_height_mm as f64;
+    let a_high = a_center[1] + a.half_height_mm as f64;
+    let b_low = b_center[1] - b.half_height_mm as f64;
+    let b_high = b_center[1] + b.half_height_mm as f64;
+    let gap_y = (b_low - a_high).max(a_low - b_high).max(0.0);
+    (dx * dx + dz * dz + gap_y * gap_y).sqrt()
+}
+
+fn axis_gap_f64(value: f64, min: f64, max: f64) -> f64 {
     if value < min {
         min - value
     } else if value > max {
         value - max
     } else {
-        0
+        0.0
     }
 }
 
@@ -1113,6 +1184,125 @@ fn depth_from(distance: f64, reach: f64) -> i64 {
     } else {
         depth.floor() as i64
     }
+}
+
+/// Time of impact for a moving body against another body.
+///
+/// Box-box keeps the exact slab sweep. Once either side is a capsule the
+/// envelope sweep is too pessimistic at the rounded corners: it would call a
+/// near miss a crossing. The rounded narrow phase is a distance function, so
+/// the sweep asks when that distance first falls below the radius (or the sum
+/// of radii) along the path. Box-box is left on `sweep_toi` because an exact
+/// slab answer is both cheaper and less code.
+fn pair_sweep_toi(mover: &Body, prev: Point, other: &Body, delta: [i64; 3]) -> Option<f32> {
+    match (mover.shape, other.shape) {
+        (Shape::Box, Shape::Box) => sweep_toi(&mover.aabb_at(prev), delta, &other.aabb()),
+        (Shape::Capsule(capsule), Shape::Box) => {
+            swept_capsule_box_toi(prev, delta, capsule, &other.aabb())
+        }
+        (Shape::Box, Shape::Capsule(capsule)) => {
+            let half = mover.half_mm.max(0) as f64;
+            let capsule_center = [
+                other.center_mm.x as f64,
+                other.center_mm.y as f64,
+                other.center_mm.z as f64,
+            ];
+            let reach = capsule.radius_mm as f64;
+            swept_distance_toi(prev, delta, |center| {
+                let min = [center[0] - half, center[1] - half, center[2] - half];
+                let max = [center[0] + half, center[1] + half, center[2] + half];
+                capsule_box_axis_distance(capsule_center, capsule, min, max) - reach
+            })
+        }
+        (Shape::Capsule(a_capsule), Shape::Capsule(b_capsule)) => {
+            let other_center = [
+                other.center_mm.x as f64,
+                other.center_mm.y as f64,
+                other.center_mm.z as f64,
+            ];
+            let reach = (a_capsule.radius_mm + b_capsule.radius_mm) as f64;
+            swept_distance_toi(prev, delta, |center| {
+                capsule_capsule_axis_distance(center, a_capsule, other_center, b_capsule) - reach
+            })
+        }
+    }
+}
+
+/// Capsule against one static box, using the same rounded distance as the
+/// overlap pass instead of the box envelope.
+fn swept_capsule_box_toi(
+    prev: Point,
+    delta: [i64; 3],
+    capsule: Capsule,
+    boxed: &Aabb,
+) -> Option<f32> {
+    let min = [
+        boxed.min[0] as f64,
+        boxed.min[1] as f64,
+        boxed.min[2] as f64,
+    ];
+    let max = [
+        boxed.max[0] as f64,
+        boxed.max[1] as f64,
+        boxed.max[2] as f64,
+    ];
+    let reach = capsule.radius_mm as f64;
+    swept_distance_toi(prev, delta, |center| {
+        capsule_box_axis_distance(center, capsule, min, max) - reach
+    })
+}
+
+/// First time the gap crosses zero along a linear path.
+///
+/// The gap is a distance to a convex shape minus a constant, hence convex in
+/// the travel parameter. Ternary search finds its minimum, and a bisection on
+/// the monotone half finds the first crossing. This is a diagnostic sweep, not
+/// the solver's TOI: 80 + 60 steps of `f64` on the handful of pairs that
+/// survive the broad phase is cheaper than a wrong verdict at a rounded corner.
+fn swept_distance_toi<F>(prev: Point, delta: [i64; 3], mut gap: F) -> Option<f32>
+where
+    F: FnMut([f64; 3]) -> f64,
+{
+    if delta == [0, 0, 0] {
+        return None;
+    }
+    let at = |t: f64| {
+        [
+            prev.x as f64 + delta[0] as f64 * t,
+            prev.y as f64 + delta[1] as f64 * t,
+            prev.z as f64 + delta[2] as f64 * t,
+        ]
+    };
+    if gap(at(0.0)) <= 0.0 || gap(at(1.0)) <= 0.0 {
+        return Some(0.0);
+    }
+
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..80 {
+        let third = (high - low) / 3.0;
+        let left = low + third;
+        let right = high - third;
+        if gap(at(left)) < gap(at(right)) {
+            high = right;
+        } else {
+            low = left;
+        }
+    }
+    let closest = (low + high) * 0.5;
+    if gap(at(closest)) >= 0.0 {
+        return None;
+    }
+
+    let (mut low, mut high) = (0.0, closest);
+    for _ in 0..60 {
+        let middle = (low + high) * 0.5;
+        if gap(at(middle)) <= 0.0 {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    Some(high as f32)
 }
 
 /// Pairs whose swept volumes share a cell. Same grid as the static phase, but
@@ -1409,6 +1599,89 @@ mod tests {
         let report = check(&[alone], None, &CheckConfig::default());
         assert_eq!(report.count(Kind::PassThrough), 0);
         assert_eq!(report.count(Kind::Tunneling), 1);
+    }
+
+    #[test]
+    fn a_capsule_sweep_past_a_rounded_corner_is_not_a_pass_through() {
+        // The envelope sweep grazes the box: the diagonal path misses the
+        // nearest corner by 170 mm while the envelope reaches 212 mm across.
+        // The rounded capsule needs 150 mm, so there is no contact — the old
+        // envelope sweep called this a crossing.
+        let body = capsule(1, 500, 450, 900, 150, 300).moved_from(Point::new(-500, 450, -100));
+        let wall = cube(2, 80, 80, 80, 80);
+        let report = check(&[body, wall], None, &CheckConfig::default());
+        assert_eq!(report.count(Kind::PassThrough), 0, "{}", report.summary());
+        assert_eq!(report.count(Kind::Interpenetration), 0);
+    }
+
+    #[test]
+    fn a_capsule_that_crosses_a_thin_wall_still_reports_the_travel() {
+        // The capsule axis starts 490 mm from the wall and ends 490 mm past it;
+        // first contact is at 150 mm before the wall face, 340 mm of travel.
+        let body = capsule(1, 500, 450, 0, 150, 300).moved_from(Point::new(-500, 450, 0));
+        let wall = cube(2, 0, 450, 0, 10);
+        let report = check(&[body, wall], None, &CheckConfig::default());
+        assert_eq!(report.count(Kind::PassThrough), 1, "{}", report.summary());
+        let finding = report
+            .findings()
+            .iter()
+            .find(|f| f.kind == Kind::PassThrough)
+            .expect("pass-through");
+        assert!(
+            (335..=345).contains(&finding.amount_mm),
+            "{}",
+            finding.amount_mm
+        );
+    }
+
+    #[test]
+    fn two_capsules_can_sweep_past_each_other_without_touching() {
+        // Axis distance at the closest point is 354 mm; two 150 mm capsules
+        // need 300. Their 300 mm envelopes overlap along the diagonal, which
+        // is exactly the corner the envelope sweep used to over-report.
+        let mover = capsule(1, 500, 450, 1000, 150, 300).moved_from(Point::new(-500, 450, 0));
+        let still = capsule(2, 300, 450, 300, 150, 300);
+        let report = check(&[mover, still], None, &CheckConfig::default());
+        assert_eq!(report.count(Kind::PassThrough), 0, "{}", report.summary());
+        assert_eq!(report.count(Kind::Interpenetration), 0);
+    }
+
+    #[test]
+    fn a_capsule_that_crosses_static_geometry_reports_the_travel() {
+        let geometry = StaticBody::new(9, 1, Aabb::cube([0, 450, 0], 10));
+        let body = capsule(1, 500, 450, 0, 150, 300).moved_from(Point::new(-500, 450, 0));
+        let report = check_with(&[body], &[geometry], None, &CheckConfig::default());
+        assert_eq!(
+            report.count(Kind::StaticPassThrough),
+            1,
+            "{}",
+            report.summary()
+        );
+        let finding = report
+            .findings()
+            .iter()
+            .find(|f| f.kind == Kind::StaticPassThrough)
+            .expect("static pass-through");
+        assert!(
+            (335..=345).contains(&finding.amount_mm),
+            "{}",
+            finding.amount_mm
+        );
+    }
+
+    #[test]
+    fn a_capsule_grazing_static_geometry_at_its_corner_is_not_a_crossing() {
+        // Same diagonal miss as the body pair; the static path must use the
+        // rounded distance too, not `sweep_toi` on the envelope.
+        let geometry = StaticBody::new(9, 1, Aabb::cube([80, 80, 80], 80));
+        let body = capsule(1, 500, 450, 900, 150, 300).moved_from(Point::new(-500, 450, -100));
+        let report = check_with(&[body], &[geometry], None, &CheckConfig::default());
+        assert_eq!(
+            report.count(Kind::StaticPassThrough),
+            0,
+            "{}",
+            report.summary()
+        );
     }
 
     #[test]

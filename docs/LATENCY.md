@@ -3668,3 +3668,18 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
   - 两胶囊斜放、包络各叠 50 mm、轴距 353 mm：报 0；轴距 250 mm 时报 50 mm。
 - **测试账**：check 74 → 79（+4 胶囊窄相位 +1 world 桥接），默认 **526 → 531**、SQLite **531 → 536**、`crc-soft` **531**。
 - **缺口**：`pass-through` / `static-pass-through` 仍用包络扫掠，圆角切过薄墙的角仍可能保守报；体检的窄相位是独立实现，和 `trit-sim` 的圆角公式不共享代码，二者可能各自漂移（这是有意的第二双眼睛，不是复用）；只支持竖直胶囊，静态几何仍只有盒子。
+
+#### 5.76 M1.98：穿模判定也走胶囊窄相位
+
+- **盒-盒仍是精确 slab**：`pair_sweep_toi` 在两侧都是盒子时直接调 `sweep_toi`，公式、数值和旧报告一行未改；胶囊只在“任一侧是胶囊”时接管，所以这次没有把已经稳定的盒子扫掠换成近似求根。
+- **胶囊对盒是距离求根**：把胶囊看成竖直线段，`capsule_box_axis_distance` 给出线段到 AABB 的最近距离；碰撞条件是 `distance - radius <= 0`。沿线性路径这个间隙是凸函数（到凸集的距离是凸的），`swept_distance_toi` 先用 80 步三分找最小值，若最小值仍大于 0 就判无接触；否则在 `[0, t_min]` 上 60 步二分找首次过零，返回的 `toi` 再乘路径长度就是首次接触前的位移。
+- **胶囊对胶囊同一条路**：`capsule_capsule_axis_distance` 算两竖直段水平轴距与 Y 向间隙，阈值是两半径之和；盒对胶囊则反过来把胶囊固定、盒子中心沿路径走，仍用同一个 `capsule_box_axis_distance`。三种组合共用一个 `swept_distance_toi`，没有为每种组合各写一套 TOI。
+- **起点判定改成形状判**：旧代码用 `start.overlaps(&target)` 跳过“起点已重叠”，胶囊的包络在圆角外可能重叠而实际形状没有；这会挡住一次真实的穿越。现在 body-body 用 `pair_depth_at`，body-static 用 `body_aabb_depth_at`，只有形状真的叠了才跳过。终点仍由逐帧 `interpenetration` / `static-overlap` 负责，sweep 不会重复报。
+- **静态几何也分派**：`static-pass-through` 的盒子路径继续 `sweep_toi`，胶囊路径走 `swept_capsule_box_toi`；静态入口没有“另一个 body”的宽相位，逐 body 循环不变。
+- **实测**（`cargo test -p trit-check`，新增 5 条单元）：
+  - 胶囊斜着切过盒角：路径到最近角 170 mm，胶囊半径 150 mm，包络扫掠跨 212 mm；旧包络会报穿越，新距离判 0 条 `pass-through`。
+  - 胶囊正面穿 20 mm 薄墙：轴从 −500 到 +500，首次接触在墙面前 150 mm，报 **340 mm** 位移，与解析值一致。
+  - 两胶囊斜着擦过：最近轴距 354 mm，半径和 300 mm；包络在斜向跨 424 mm，旧判会报，新判 0 条。
+  - 同一胶囊穿静态薄墙报 **340 mm** `static-pass-through`；斜切静态盒角报 0 条。
+- **测试账**：check 79 → 84（+5 条扫掠胶囊），默认 **531 → 536**、SQLite **536 → 541**、`crc-soft` **531 → 536**；`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- **缺口**：只支持竖直胶囊；胶囊-胶囊扫掠假定另一个胶囊在整段路径上静止（与旧 body sweep 只挑一个 mover 的限制一致）；每对候选最多 140 次 `f64` 距离求值，只发生在通过宽相位的少数 pair 上；没有旋转胶囊，也没有把 `trit-sim` 的保守推进 TOI 搬过来——体检仍是独立实现，保留第二双眼睛。

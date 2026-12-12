@@ -408,3 +408,11 @@ Boot ──► Running ──► Paused
 - **包络用于粗筛和地面，形状用于窄相位**：`aabb()` 是胶囊的真包围盒，粗相位、越界、sunk/floating、扫掠粗筛都读它；只有“这两个东西到底叠没叠”才走线段距离。这样不会为了圆角正确而让粗相位漏 pair。
 - **`pass-through` 仍保守**：它问的是“这一 tick 有没有从另一侧穿过去”，扫掠仍按包络；圆角切过薄墙角可能多报一条。重叠判定已经精确，穿模判定仍是保守近似，这个差异写在 §5.75 的缺口里。
 - **没破的边**：`trit-check` 仍不依赖 `trit-sim` / `trit-game`；`trit-world` 仍不依赖 `trit-check`；`trit-runtime` 的帧循环仍不调用体检；`SceneFrame` 契约未改。
+
+## 7.34 M1.98 实际动了什么：扫掠是 L3 的距离，不是 L2 的推进器
+
+- **`trit-check` 仍不借 `trit-sim`**：胶囊扫掠用的是检查器自己的 `capsule_box_axis_distance` / `capsule_capsule_axis_distance`，不是求解器的 `capsule_toi`。两条实现会各自漂移，这是有意的：求解器算错时，体检必须还能独立说“不对”。共享的只有 L1 的 `Capsule` / `Aabb` / `sweep_toi`。
+- **盒-盒走 L1 的精确扫掠**：`sweep_toi` 仍在 `trit-spatial`，检查器只在两种形状都还是盒子时调用它。胶囊的圆角让 slab 法不再精确，才换成凸距离求根；这不是把 L1 的扫掠整体替换。
+- **起点/终点是形状语义，不是包络语义**：`pair_depth_at` 与 `body_aabb_depth_at` 回答“这一对在起点到底叠没叠”，扫掠只在两端都不叠时才有意义。包络仍用于宽相位和 `tunneling` 门槛，不能拿它决定“是不是已经重叠”。
+- **静态几何同层同规则**：`static-pass-through` 与 `pass-through` 共用 `swept_distance_toi` 的判定方式，区别只在静态入口没有 body 的宽相位、几何来自 `StaticBody`。几何仍不会让开，报告仍只是诊断。
+- **没破的边**：`trit-check` 不依赖 `trit-sim` / `trit-game`；`trit-world` 不依赖 `trit-check`；`trit-runtime` 的帧循环仍不调用体检；`SceneFrame` 契约未改，渲染仍只认 flags 里的可选 hint。
