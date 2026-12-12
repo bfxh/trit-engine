@@ -47,12 +47,12 @@ mod state;
 pub use pacing::{PaceReport, Pacer, Pacing};
 pub use state::{GameState, StateMachine, TransitionError};
 pub use trit_input::{InputFrame as FrameInput, InputSource as FrameInputSource};
-pub use trit_world::{Body, LevelPack, PackError, SceneError, World, WorldSet};
+pub use trit_world::{Body, LevelPack, PackError, SceneError, Shape, World, WorldSet};
 
 use trit_input::{InputFrame, InputSource};
 use trit_view_adapter::{
-    CameraDrive, CameraPoll, CameraPose, FrameOutput, InputEvent, InstanceSpec, PointerSample,
-    SceneFrame, ViewAdapter, ViewBackend,
+    shape_hint, CameraDrive, CameraPoll, CameraPose, FrameOutput, InputEvent, InstanceSpec,
+    PointerSample, SceneFrame, ViewAdapter, ViewBackend,
 };
 
 /// How many frames the report keeps.
@@ -1070,13 +1070,21 @@ impl Runtime {
                 body.prev_center_mm[1],
                 body.prev_center_mm[2],
             );
+            let flags = match body.shape {
+                Shape::Box => 0,
+                Shape::Capsule(capsule) => shape_hint::with_capsule(
+                    0,
+                    u32::try_from(capsule.radius_mm).unwrap_or(u32::MAX),
+                    u32::try_from(capsule.half_height_mm).unwrap_or(u32::MAX),
+                ),
+            };
             instances.push(InstanceSpec {
                 id: body.id,
                 // A body's package asset wins; 0 means the frame default.
                 asset: if body.asset == 0 { asset } else { body.asset },
                 position: WorldPos::new(frame, at),
                 prev_position: Some(WorldPos::new(frame, was)),
-                flags: 0,
+                flags,
             });
         }
         instances

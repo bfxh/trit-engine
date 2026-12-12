@@ -3638,3 +3638,19 @@ runtime: 511 ticks, 391 rendered frames, 120 skipped frames
 
 - **测试账**：sim 胶囊 5 → 10（胶囊推 box、box 推胶囊、高速胶囊不穿薄 body、圆角法线、两胶囊互停；前 3 条同时断言等质量交换后的速度）、game 14 → 15（玩家把动态 box 推走且不重叠）。默认 **515 → 521**、SQLite **520 → 526**、`crc-soft` **521**。
 - **缺口**：只有平动，没有角速度/滚动；没有摩擦、接触点、冲量大小，法线只用于分离与法向速度；胶囊对胶囊假定两段都竖直，倾斜胶囊不在契约内。`trit-check` 仍按 AABB 体检，`SceneFrame` 仍画包络盒。
+
+#### 5.74 M1.96：胶囊从求解器走进画面，但不把身体塞进渲染器
+
+- **契约没有形状槽**：LSSMJ v0.2 的 `InstanceView` 只有 `id / asset / transform_m / prev_transform_m / flags`。不改外部仓，也不把 `Body` 塞进渲染器；`trit-view-adapter::shape_hint` 把可选胶囊压进 `flags` 的高 24 位：bit 8–9 是 kind，bit 10–20 是半径（毫米），bit 21–31 是半高（毫米）；低 8 位原样留给后端（bit 0 仍是 `trit-swrast` 的 hot tint）。
+- **11 位是故意的有损上限**：半径/半高各 0–2047 mm。玩家 150/300 在范围内；更大的胶囊返回 `None`，`flags` 不写 hint，渲染器继续画包络盒——宁可退回旧画面，也不画一个缩小的假胶囊。
+- **运行时只写 hint，不做渲染决定**：`Runtime::owned_instances` 读 `Body.shape`，`Shape::Capsule` 调 `shape_hint::with_capsule(0, r, h)`，`Shape::Box` 保持 0。`trit-game`、`trit-world` 都不知道 hint 存在；换一个后端，hint 被忽略，实例仍有正确的相机相对位置。
+- **软件光栅真的画圆角**：`trit-swrast` 解码 hint 后生成 20 段圆柱 + 两端各 6 圈半球（480 三角形），把每个三角形投到屏幕、按面法线做平面着色、写同一张 z-buffer。盒子路径一行未改，旧场景的像素哈希不变。
+- **实测**（`cargo run --release -p trit-swrast --example capsule_demo`）：
+
+```text
+capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
+```
+
+  画面里上下两端是圆的，不是包络盒的直角；`capsule_demo` 输出 `capsule.ppm`（已加 `.gitignore`）。Windows 上三角形数与覆盖像素相同，像素哈希是 `7bfeb1aedf087142`——`f32` 三角函数在两边有末位差，着色跟着差一点，不是形状不同。
+- **测试账**：view-adapter +3（hint 往返/低 8 位保留、超限拒绝、0 半径不是胶囊）、runtime +1（胶囊 body 的 `flags` 到帧里仍是 `(150,300)`，盒子没有 hint）、swrast +1（同一帧的胶囊中段比顶帽宽，证明走的是圆角网格而不是盒子）。默认 **521 → 526**、SQLite **526 → 531**、`crc-soft` **526**。
+- **缺口**：盒子仍按 asset 派生尺寸画，没有真实半长；hint 是渲染提示不是权威形状，后端可忽略；没有旋转、没有近平面裁剪（跨近平面整三角形丢弃）；LSSMJ 的 `InstanceView` 仍未拥有形状，正式契约要等外部仓加字段。

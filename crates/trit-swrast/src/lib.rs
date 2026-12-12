@@ -18,8 +18,9 @@
 //!   needs to know. The rasterizer itself stays single-threaded; running it off
 //!   the loop thread is [`RenderThread`]'s job, not its own.
 //! - Instances are positions only (the view contract carries no orientation or
-//!   mesh): each one draws as an axis-aligned cube sized and tinted by its asset
-//!   id. Enough to see motion, occlusion and interpolation.
+//!   mesh): boxes draw as axis-aligned cubes sized and tinted by their asset id;
+//!   a capsule hint in `InstanceView::flags` draws a tessellated capsule instead.
+//!   Enough to see motion, occlusion and interpolation, not a production mesh.
 //! - No clipping: a triangle with any vertex behind `near` is dropped. Cubes
 //!   clipping the camera pop out instead of being cut.
 //! - UI is not composed and no hit testing happens here — `FrameOutput::hits` is
@@ -42,7 +43,7 @@ use std::io::{self, Write};
 use std::time::Instant;
 
 use trit_spatial::{AabbM, Frustum};
-use trit_view_adapter::{FrameOutput, SceneFrame, ViewBackend, ViewError};
+use trit_view_adapter::{shape_hint, FrameOutput, SceneFrame, ViewBackend, ViewError};
 
 /// Near plane in metres. Triangles crossing it are dropped, not clipped.
 pub const NEAR_M: f32 = 0.15;
@@ -63,7 +64,8 @@ const CELL_M: f32 = 1.0;
 /// What the last submit cost and covered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RenderStats {
-    /// Cube triangles that survived the near-plane test.
+    /// Triangles that survived the near-plane test (six per box face pair, or
+    /// the capsule mesh's count).
     pub triangles: u32,
     /// Instances rejected by the frustum test before any projection work.
     pub culled: u32,
@@ -184,12 +186,37 @@ impl Swrast {
         );
         for instance in &frame.snapshot.instances {
             let position = trit_view_adapter::interpolate(instance, frame.alpha);
+            let tint = tint(instance.asset.get(), instance.flags);
+            if let Some((radius_mm, half_height_mm)) = shape_hint::decode_capsule(instance.flags) {
+                let radius = radius_mm as f32 / 1_000.0;
+                let half = half_height_mm as f32 / 1_000.0;
+                let envelope = AabbM {
+                    min: [
+                        position[0] - radius,
+                        position[1] - half - radius,
+                        position[2] - radius,
+                    ],
+                    max: [
+                        position[0] + radius,
+                        position[1] + half + radius,
+                        position[2] + radius,
+                    ],
+                };
+                if self.culling && !frustum.visible(&envelope) {
+                    culled += 1;
+                    continue;
+                }
+                let (wrote, drawn) =
+                    self.draw_capsule(position, radius, half, right, up, fwd, aspect, f, tint);
+                triangles += drawn;
+                covered += wrote;
+                continue;
+            }
             let half_m = 0.5 + (instance.asset.get() % 3) as f32 * 0.35;
             if self.culling && !frustum.visible(&AabbM::cube(position, half_m)) {
                 culled += 1;
                 continue;
             }
-            let tint = tint(instance.asset.get(), instance.flags);
             let Some(corners) = project_cube(
                 position,
                 half_m,
@@ -330,6 +357,63 @@ impl Swrast {
         (written, drawn)
     }
 
+    /// Rasterize a vertical capsule as a triangle mesh: a cylinder plus two
+    /// hemispherical caps. It is still the flat-shaded reference look, but the
+    /// silhouette and depth now follow the rounded shape.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_capsule(
+        &mut self,
+        center: [f32; 3],
+        radius: f32,
+        half_height: f32,
+        right: [f32; 3],
+        up: [f32; 3],
+        fwd: [f32; 3],
+        aspect: f32,
+        f: f32,
+        tint: [f32; 3],
+    ) -> (u32, u32) {
+        let light = normalize3([0.42, 0.82, 0.38]);
+        let mut written = 0u32;
+        let mut drawn = 0u32;
+        for triangle in capsule_triangles(center, radius, half_height) {
+            let mut screen = [[0.0f32; 3]; 3];
+            let mut behind = false;
+            for (slot, point) in screen.iter_mut().zip(triangle.iter()) {
+                match project_point(*point, right, up, fwd, aspect, f, self.width, self.height) {
+                    Some(projected) => *slot = projected,
+                    None => {
+                        behind = true;
+                        break;
+                    }
+                }
+            }
+            if behind {
+                continue;
+            }
+            let world = triangle;
+            let mut normal = normalize3(cross(sub3(world[1], world[0]), sub3(world[2], world[0])));
+            let face = [
+                (world[0][0] + world[1][0] + world[2][0]) / 3.0,
+                (world[0][1] + world[1][1] + world[2][1]) / 3.0,
+                (world[0][2] + world[1][2] + world[2][2]) / 3.0,
+            ];
+            let axis_y = face[1].clamp(center[1] - half_height, center[1] + half_height);
+            let outward = [face[0] - center[0], face[1] - axis_y, face[2] - center[2]];
+            if dot3(normal, outward) < 0.0 {
+                normal = [-normal[0], -normal[1], -normal[2]];
+            }
+            if edge(screen[0], screen[1], screen[2]) < 0.0 {
+                screen.swap(1, 2);
+            }
+            let shade = 0.32 + 0.68 * dot3(normal, light).max(0.0);
+            let rgb = [tint[0] * shade, tint[1] * shade, tint[2] * shade];
+            written += self.fill_triangle(screen[0], screen[1], screen[2], rgb);
+            drawn += 1;
+        }
+        (written, drawn)
+    }
+
     fn fill_triangle(&mut self, a: [f32; 3], b: [f32; 3], c: [f32; 3], rgb: [f32; 3]) -> u32 {
         let area = edge(a, b, c);
         if area.abs() < 1e-9 {
@@ -460,6 +544,108 @@ fn project_cube(
         ];
     }
     Some(out)
+}
+
+/// Project one camera-relative point. `None` means it is behind the near plane.
+#[allow(clippy::too_many_arguments)]
+fn project_point(
+    p: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+    fwd: [f32; 3],
+    aspect: f32,
+    f: f32,
+    width: u32,
+    height: u32,
+) -> Option<[f32; 3]> {
+    let z = dot3(p, fwd);
+    if z < NEAR_M {
+        return None;
+    }
+    let x = dot3(p, right);
+    let y = dot3(p, up);
+    let ndc_x = (x / z) * f / aspect;
+    let ndc_y = (y / z) * f;
+    Some([
+        (ndc_x * 0.5 + 0.5) * width as f32,
+        (0.5 - ndc_y * 0.5) * height as f32,
+        1.0 / z,
+    ])
+}
+
+/// Triangles of a vertical capsule: a cylinder plus two hemispherical caps.
+/// Segment count is deliberately low; this is a reference silhouette, not a
+/// production tessellator.
+fn capsule_triangles(center: [f32; 3], radius: f32, half_height: f32) -> Vec<[[f32; 3]; 3]> {
+    const SEGMENTS: usize = 20;
+    const CAP_RINGS: usize = 6;
+    let bottom_pole = [center[0], center[1] - half_height - radius, center[2]];
+    let top_pole = [center[0], center[1] + half_height + radius, center[2]];
+    // Cap rings exclude the poles; a fan closes each tip. If the pole ring were
+    // included as a zero-radius ring, every triangle touching it would have two
+    // identical vertices and the tip would be a hole.
+    let mut rings: Vec<Vec<[f32; 3]>> = Vec::with_capacity(2 * CAP_RINGS);
+    for i in 1..=CAP_RINGS {
+        let phi = -PI / 2.0 + (PI / 2.0) * i as f32 / CAP_RINGS as f32;
+        rings.push(capsule_ring(
+            center,
+            radius * phi.cos(),
+            center[1] - half_height + radius * phi.sin(),
+        ));
+    }
+    for i in 0..CAP_RINGS {
+        let phi = (PI / 2.0) * i as f32 / CAP_RINGS as f32;
+        rings.push(capsule_ring(
+            center,
+            radius * phi.cos(),
+            center[1] + half_height + radius * phi.sin(),
+        ));
+    }
+    let mut triangles = Vec::with_capacity(2 * SEGMENTS + (rings.len() - 1) * SEGMENTS * 2);
+    for s in 0..SEGMENTS {
+        let j = (s + 1) % SEGMENTS;
+        triangles.push([bottom_pole, rings[0][s], rings[0][j]]);
+    }
+    for pair in rings.windows(2) {
+        let (lower, upper) = (&pair[0], &pair[1]);
+        for s in 0..SEGMENTS {
+            let j = (s + 1) % SEGMENTS;
+            triangles.push([lower[s], lower[j], upper[j]]);
+            triangles.push([lower[s], upper[j], upper[s]]);
+        }
+    }
+    let last = rings.last().expect("cap rings");
+    for s in 0..SEGMENTS {
+        let j = (s + 1) % SEGMENTS;
+        triangles.push([top_pole, last[s], last[j]]);
+    }
+    triangles
+}
+
+fn capsule_ring(center: [f32; 3], radius: f32, y: f32) -> Vec<[f32; 3]> {
+    const SEGMENTS: usize = 20;
+    let mut ring = Vec::with_capacity(SEGMENTS);
+    for s in 0..SEGMENTS {
+        let theta = 2.0 * PI * s as f32 / SEGMENTS as f32;
+        ring.push([
+            center[0] + radius * theta.cos(),
+            y,
+            center[2] + radius * theta.sin(),
+        ]);
+    }
+    ring
+}
+
+fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 
 fn edge(a: [f32; 3], b: [f32; 3], p: [f32; 3]) -> f32 {
@@ -680,6 +866,53 @@ mod tests {
             pixel(&backend, W / 2, H / 2),
             empty,
             "the cube covers the centre"
+        );
+    }
+
+    #[test]
+    fn a_capsule_hint_draws_a_rounded_silhouette() {
+        let (mut adapter, landing) = setup();
+        let camera = WorldPos::new(landing, Vec3Mm::ZERO);
+        let mut backend = Swrast::new(W, H);
+        submit(&mut adapter, &mut backend, camera, 0.0, &[], 0.0);
+        let empty = backend.pixels().to_vec();
+
+        let mesh = capsule_triangles([0.0, 0.0, 0.0], 1.0, 2.0);
+        assert_eq!(mesh.len(), 480, "6 cap rings + 20 segments");
+        for triangle in &mesh {
+            let area = cross(
+                sub3(triangle[1], triangle[0]),
+                sub3(triangle[2], triangle[0]),
+            );
+            assert!(
+                dot3(area, area) > 1e-12,
+                "pole fans must not leave degenerate tip triangles"
+            );
+        }
+
+        let mut capsule = spec(landing, 1, 100, [0, 0, 6_000], None);
+        capsule.flags = shape_hint::with_capsule(0, 1_000, 2_000);
+        submit(&mut adapter, &mut backend, camera, 0.0, &[capsule], 0.0);
+
+        assert!(backend.stats().triangles > 100, "capsule mesh must be used");
+        assert!(backend.stats().covered_px > 0);
+        let row_diff = |y: u32| {
+            (0..W)
+                .filter(|&x| {
+                    let idx = ((y * W + x) * 4) as usize;
+                    backend.pixels()[idx..idx + 3] != empty[idx..idx + 3]
+                })
+                .count()
+        };
+        let centre = row_diff(H / 2);
+        let near_cap = row_diff(6);
+        assert!(
+            centre > 10,
+            "the cylinder should cover the middle: {centre}"
+        );
+        assert!(
+            near_cap < centre,
+            "the top cap must narrow: {near_cap} vs {centre}"
         );
     }
 

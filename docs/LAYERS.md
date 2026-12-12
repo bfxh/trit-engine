@@ -392,3 +392,11 @@ Boot ──► Running ──► Paused
 - **扫掠和去穿透共享一个法线**：`swept_pass` 用它裁剪计划，`resolve_pushes` 用它分开重叠，`observe_contacts` 用它报接触。三处各算一套会把“停住的位置”和“报出的方向”分开；这里只有 `capsule_pair_distance` / `capsule_pair_toi` 两个入口。
 - **回夹静态几何按形状分派**：推挤之后 `Box` 回 `slide_filtered`、`Capsule` 回 `capsule_filtered`。如果为了省事统一按盒子回夹，胶囊会被塞进圆角本来能过的角落——那是把 L1 的形状在 L2 里丢掉。
 - **没破的边**：`trit-world` 仍不依赖 `trit-sim` 的私有 helper；`trit-game` 仍只依赖 `spatial · world`；`trit-check` 仍只认 AABB；`SceneFrame` 契约未改，渲染仍画包络盒。
+
+## 7.32 M1.96 实际动了什么：形状提示在 L1 契约，网格在 L4
+
+- **hint 属于 L1 的适配层**：`shape_hint` 只定义“怎样把形状塞进已有的 `flags`”，不定义 body、不做碰撞、不认识玩家。`trit-runtime` 是唯一把 `Body.shape` 翻成 hint 的地方；`trit-swrast` 是唯一解释 hint 的地方。
+- **渲染器仍不知道 `Body`**：`trit-swrast` 只看到 `SceneFrame` 和 flags；它没有 `World`、没有 tick、没有 `Shape` 类型。它把 hint 解码成自己的三角形网格，和盒子路径一样只写像素。
+- **不支持的后端可以忽略**：hint 是可选提示，不是新的权威数据。LSSMJ v0.2 的契约没有变，其他 backend 继续画包络；这比在 `SceneFrame` 里塞一个 engine 私有类型更守边界。
+- **低 8 位没有被动过**：`with_capsule` 清掉高 24 位后把低 8 位原样带回，`trit-swrast` 的 hot tint（bit 0）继续有效。位布局写死在适配层，渲染器只读不猜。
+- **没破的边**：`trit-world` 不依赖 `trit-view-adapter`；`trit-swrast` 不依赖 `trit-world`；`trit-game` 仍只依赖 `spatial · world`；LSSMJ 的 `SceneFrame` 契约未改。
