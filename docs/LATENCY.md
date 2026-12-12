@@ -3615,3 +3615,26 @@ crouch: half y 250, motion Crouch
 - NVIDIA Reflex 2 / Frame Warp：低延迟模式 + 提交前重投影，实测 56ms → 27ms → 14ms。
 - UE *Low-Latency Frame Syncing*：队列与线程同步不当，30Hz 下最坏可到 130ms。
 - VR late latching：72Hz 下省 2–5ms，做法就是提交前最后一次写 view UBO。
+
+#### 5.73 M1.95：胶囊对 body 走同一条圆角窄相位
+
+- **接触法线是精确值**：`Contact` 在 `depth_mm` / `axis` 之外新增 `normal: [i64; 3]`，单位向量乘 1000，方向从 `other` 指向 `body`。盒对盒仍是六向轴之一；胶囊对盒、胶囊对胶囊是圆角最近点的真实法线。`axis` 保留为法线主轴，旧读法不用改，新读法不必从轴反推角度。
+- **扫掠按平面裁剪**：`swept_pass` 原来只记“撞到哪个面”，现在每侧多一个 `plane: Option<[f64; 3]>`。盒对盒仍走 `clamp_to` 的轴裁剪；任意一侧是胶囊时用 `capsule_pair_toi` 求首次接触，`clamp_to_normal` 去掉进入分量、留 1 mm skin，再沿切向继续走。`t == 0` 的贴面帧保留切向计划，不会把沿墙滑动冻住。
+- **冲量沿任意法线交换**：`apply_impulse_normal` 只改法线分量，切向速度原样保留；质量 0 视为无限大，质量相等时两边取共同法向速度。胶囊推盒、盒推胶囊、胶囊对胶囊都用同一条公式，不再因为形状不是盒子而跳过。
+- **去穿透按形状分派**：`resolve_pushes` 遇到胶囊用 `capsule_pair_distance` 算 `SKIN_MM - distance`，沿法线把两边分开；盒对盒仍是原来的 Jacobi。推挤后回夹静态几何时，盒子走 `slide_filtered`，胶囊走 `capsule_filtered`，所以“被 box 挤到墙上”不会把胶囊当盒子塞回去。
+- **接触观察也走圆角**：`observe_contacts` 对胶囊-盒、胶囊-胶囊用最近点距离，`depth_mm = -round(distance)`；对胶囊-静态体用同一个 `capsule_box`。不再整类跳过胶囊，也不会把包络盒的角报成接触。
+- **胶囊对胶囊**：两个竖直胶囊的线段距离只需水平偏移与 Y 向间隙，`capsule_capsule_distance` 给出有符号距离和法线；`capsule_capsule_toi` 用同一套保守推进。两胶囊现在会互相停住，而不是穿过。
+- **实测**（`cargo run --release -p trit-game --example player_demo` 逐项不变）：
+
+```text
+fall: centre y 451, grounded true
+jump: peak centre y 1509 (+1058 mm), landed y 451
+walk: centre x 2849, front x 2999 (wall face 3000)
+step: centre y 751, feet y 301, motion Walk, x 2551
+ramp: 4 steps, centre x 4421, feet y 1201
+crouch: half y 250, motion Crouch
+runtime: 511 ticks, 391 rendered frames, 120 skipped frames
+```
+
+- **测试账**：sim 胶囊 5 → 10（胶囊推 box、box 推胶囊、高速胶囊不穿薄 body、圆角法线、两胶囊互停；前 3 条同时断言等质量交换后的速度）、game 14 → 15（玩家把动态 box 推走且不重叠）。默认 **515 → 521**、SQLite **520 → 526**、`crc-soft` **521**。
+- **缺口**：只有平动，没有角速度/滚动；没有摩擦、接触点、冲量大小，法线只用于分离与法向速度；胶囊对胶囊假定两段都竖直，倾斜胶囊不在契约内。`trit-check` 仍按 AABB 体检，`SceneFrame` 仍画包络盒。

@@ -181,7 +181,7 @@ impl Slider {
 /// Positive is a gap, zero is flush, negative is overlap. The normal points from
 /// the box toward the capsule. When the segment is inside the box the closest
 /// point is ambiguous; the AABB's least-penetration axis supplies a stable push.
-fn capsule_box(center: [f64; 3], capsule: Capsule, boxed: &Aabb) -> (f64, [f64; 3]) {
+pub(crate) fn capsule_box(center: [f64; 3], capsule: Capsule, boxed: &Aabb) -> (f64, [f64; 3]) {
     let half_h = capsule.half_height_mm as f64;
     let radius = capsule.radius_mm as f64;
     let segment_min = center[1] - half_h;
@@ -235,7 +235,7 @@ fn capsule_box(center: [f64; 3], capsule: Capsule, boxed: &Aabb) -> (f64, [f64; 
 /// point takes to close the remaining gap, then re-evaluates the normal there.
 /// The distance is convex for a box, so this converges from the safe side; it
 /// never advances past a contact and therefore cannot tunnel.
-fn capsule_toi(
+pub(crate) fn capsule_toi(
     start: [f64; 3],
     capsule: Capsule,
     delta: [f64; 3],

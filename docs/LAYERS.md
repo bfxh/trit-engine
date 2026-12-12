@@ -384,3 +384,11 @@ Boot ──► Running ──► Paused
 2. 在 `src/lib.rs` 第一行写 `//! **L<层> · <职责>** — ...`。
 3. 在这份文档第 2 节的表里加一行。
 4. `cargo test -p trit-runtime --test layers`；不顺就说明它依赖了不该依赖的东西，先改代码，别改表。
+
+## 7.31 M1.95 实际动了什么：法线是求解器契约，不是渲染提示
+
+- **形状选择仍在玩法，形状碰撞仍在 L2**：`trit-game` 只决定玩家用 `Capsule(150,300)`；`trit-sim` 才拥有 `capsule_box` / `capsule_capsule_distance` / `capsule_toi`。世界不实现窄相位，也不认识“胶囊应该推箱子”这条规则。
+- **`Contact.normal` 属于 L2 的公共契约**：它和 `depth_mm` / `axis` 一起由 `trit-sim` 产出，`trit-world` 的 `ContactEvent` 只是把 `Contact` 包上 `Begin/Stay/End`，不重新解释法线。上层要画接触点、要做受力反馈，读同一个值；渲染器仍不需要知道求解器内部。
+- **扫掠和去穿透共享一个法线**：`swept_pass` 用它裁剪计划，`resolve_pushes` 用它分开重叠，`observe_contacts` 用它报接触。三处各算一套会把“停住的位置”和“报出的方向”分开；这里只有 `capsule_pair_distance` / `capsule_pair_toi` 两个入口。
+- **回夹静态几何按形状分派**：推挤之后 `Box` 回 `slide_filtered`、`Capsule` 回 `capsule_filtered`。如果为了省事统一按盒子回夹，胶囊会被塞进圆角本来能过的角落——那是把 L1 的形状在 L2 里丢掉。
+- **没破的边**：`trit-world` 仍不依赖 `trit-sim` 的私有 helper；`trit-game` 仍只依赖 `spatial · world`；`trit-check` 仍只认 AABB；`SceneFrame` 契约未改，渲染仍画包络盒。

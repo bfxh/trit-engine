@@ -625,3 +625,33 @@ fn the_owned_loop_carries_held_keys_into_the_player_hook() {
         0
     );
 }
+
+#[test]
+fn a_player_pushes_a_dynamic_box_instead_of_passing_through_it() {
+    let (mut world, mut player) = floor_world();
+    let boxed = world.spawn(
+        1,
+        Aabb::new([900, 0, -150], [1_100, 900, 150]),
+        [0, 0, 0],
+        1,
+    );
+    for _ in 0..10 {
+        tick(&mut world, &mut player, PlayerInput::default());
+    }
+    for _ in 0..240 {
+        tick(&mut world, &mut player, PlayerInput::walk(1_000, 0));
+    }
+
+    let state = player.state(&world).expect("player body");
+    let body = world
+        .zone(1)
+        .and_then(|zone| zone.body(boxed))
+        .expect("box body");
+    assert!(body.center_mm[0] > 1_200, "the box never moved: {body:?}");
+    assert!(
+        state.center_mm[0] + 150 <= body.center_mm[0] - 100,
+        "player {} overlaps box {}",
+        state.center_mm[0],
+        body.center_mm[0]
+    );
+}

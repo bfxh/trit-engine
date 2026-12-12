@@ -97,3 +97,129 @@ fn a_capsule_rounds_over_a_low_lip_instead_of_stopping_like_a_box() {
     assert!(body.max[0] > 1_000, "no overhang: {:?}", body);
     assert!(body.center()[1] > 452, "did not ride the lip: {:?}", body);
 }
+
+#[test]
+fn a_capsule_pushes_a_box_body_instead_of_passing_through_it() {
+    let mut sim = Sim::new(2_000);
+    sim.space_mut(7)
+        .add_capsule_mass(1, [0, 451, 0], Capsule::new(150, 300), [2_400, 0, 0], 1);
+    sim.space_mut(7).add_body_mass(
+        2,
+        Aabb::new([2_000, 0, -200], [2_200, 900, 200]),
+        [0, 0, 0],
+        1,
+    );
+    for _ in 0..120 {
+        sim.step(DT);
+    }
+    let space = sim.space(7).unwrap();
+    let capsule = space.mover(1).unwrap().body();
+    let boxed = space.mover(2).unwrap().body();
+    assert!(
+        capsule.max[0] <= boxed.min[0] + 1,
+        "capsule passed into the box: {capsule:?} {boxed:?}"
+    );
+    assert!(boxed.center()[0] > 2_200, "the box never moved: {boxed:?}");
+    assert_eq!(
+        space.mover(1).unwrap().velocity()[0],
+        1_200,
+        "capsule velocity"
+    );
+    assert_eq!(space.mover(2).unwrap().velocity()[0], 1_200, "box velocity");
+}
+
+#[test]
+fn a_box_body_pushes_a_capsule_instead_of_passing_through_it() {
+    let mut sim = Sim::new(2_000);
+    sim.space_mut(7).add_body_mass(
+        1,
+        Aabb::new([0, 0, -200], [200, 900, 200]),
+        [2_400, 0, 0],
+        1,
+    );
+    sim.space_mut(7)
+        .add_capsule_mass(2, [1_500, 451, 0], Capsule::new(150, 300), [0, 0, 0], 1);
+    for _ in 0..120 {
+        sim.step(DT);
+    }
+    let space = sim.space(7).unwrap();
+    let boxed = space.mover(1).unwrap().body();
+    let capsule = space.mover(2).unwrap().body();
+    assert!(
+        boxed.max[0] <= capsule.min[0] + 1,
+        "box passed into the capsule: {boxed:?} {capsule:?}"
+    );
+    assert!(
+        capsule.center()[0] > 1_500,
+        "the capsule never moved: {capsule:?}"
+    );
+}
+
+#[test]
+fn a_fast_capsule_cannot_tunnel_a_thin_body() {
+    let mut sim = Sim::new(2_000);
+    sim.space_mut(7)
+        .add_capsule_mass(1, [0, 451, 0], Capsule::new(150, 300), [600_000, 0, 0], 1);
+    sim.space_mut(7).add_body_mass(
+        2,
+        Aabb::new([2_950, 0, -500], [3_000, 900, 500]),
+        [0, 0, 0],
+        1,
+    );
+    sim.step(100_000_000);
+    let space = sim.space(7).unwrap();
+    let capsule = space.mover(1).unwrap().body();
+    let boxed = space.mover(2).unwrap().body();
+    assert!(
+        capsule.max[0] <= boxed.min[0] + 2,
+        "tunnelled: {capsule:?} {boxed:?}"
+    );
+}
+
+#[test]
+fn a_capsule_contact_reports_the_rounded_normal() {
+    let mut sim = Sim::new(2_000).with_contacts(true);
+    sim.space_mut(7)
+        .add_static_id(1, Aabb::new([-5_000, -1_000, -5_000], [5_000, 0, 5_000]));
+    sim.space_mut(7)
+        .add_capsule_mass(1, [0, 700, 0], Capsule::new(150, 300), [0, -10_000, 0], 1);
+    for _ in 0..60 {
+        sim.step(DT);
+    }
+    let contact = sim
+        .space(7)
+        .unwrap()
+        .contacts()
+        .iter()
+        .find(|contact| contact.body == 1)
+        .expect("capsule-floor contact");
+    assert_eq!(contact.axis, 1, "{contact:?}");
+    assert_eq!(contact.normal, [0, 1_000, 0], "{contact:?}");
+    assert!(
+        contact.depth_mm <= 0 && contact.depth_mm >= -1,
+        "{contact:?}"
+    );
+}
+
+#[test]
+fn two_capsules_stop_each_other_at_their_rounded_surfaces() {
+    let mut sim = Sim::new(2_000);
+    sim.space_mut(7)
+        .add_capsule_mass(1, [0, 451, 0], Capsule::new(150, 300), [2_400, 0, 0], 1);
+    sim.space_mut(7).add_capsule_mass(
+        2,
+        [2_000, 451, 0],
+        Capsule::new(150, 300),
+        [-2_400, 0, 0],
+        1,
+    );
+    for _ in 0..120 {
+        sim.step(DT);
+    }
+    let space = sim.space(7).unwrap();
+    let a = space.mover(1).unwrap().body();
+    let b = space.mover(2).unwrap().body();
+    assert!(a.max[0] <= b.min[0] + 1, "capsules overlapped: {a:?} {b:?}");
+    assert_eq!(space.mover(1).unwrap().velocity()[0], 0);
+    assert_eq!(space.mover(2).unwrap().velocity()[0], 0);
+}

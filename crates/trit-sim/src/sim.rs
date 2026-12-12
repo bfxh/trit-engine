@@ -20,6 +20,7 @@
 
 use trit_spatial::{sweep_toi_axis, Aabb, Capsule, Grid, Shape};
 
+use crate::slide::{capsule_box, capsule_toi};
 use crate::{LayerFilter, MoveResult, Slider, SKIN_MM};
 
 /// One body that moves: its box, its velocity, and what the last step did.
@@ -165,8 +166,13 @@ pub struct Contact {
     pub other: ContactOther,
     /// Overlap on the separating axis; negative is a gap, down to two skins.
     pub depth_mm: i64,
-    /// Axis of the least overlap (0 = x, 1 = y, 2 = z).
+    /// Dominant axis of `normal` (0 = x, 1 = y, 2 = z). Kept for callers that
+    /// only need to know which face was hit; capsules can have a diagonal normal.
     pub axis: u8,
+    /// Contact normal, a unit vector scaled by 1000, pointing from `other` to
+    /// `body`. For an axis-aligned box this is exactly one of the six axis
+    /// directions; for a capsule it is the exact rounded normal.
+    pub normal: [i64; 3],
 }
 
 /// A static obstacle with an id that survives edits to the space.
@@ -695,23 +701,51 @@ impl SpaceSim {
         for (ia, ib) in self.mover_grid.pairs() {
             let a = &self.movers[ia as usize];
             let b = &self.movers[ib as usize];
-            if !a.interacts_with(b) || a.shape.is_capsule() || b.shape.is_capsule() {
+            if !a.interacts_with(b) {
                 continue;
             }
-            let Some((depth, axis)) = a.body.contact(&b.body, eps) else {
-                continue;
-            };
-            let (body, other) = if a.id <= b.id {
-                (a.id, b.id)
-            } else {
-                (b.id, a.id)
-            };
+            let (body, other, depth, axis, normal) =
+                if let Some((distance, normal)) = capsule_pair_distance(a, b) {
+                    if distance > eps as f64 {
+                        continue;
+                    }
+                    let (body, other, normal) = if a.id <= b.id {
+                        (a.id, b.id, normal)
+                    } else {
+                        (b.id, a.id, [-normal[0], -normal[1], -normal[2]])
+                    };
+                    (
+                        body,
+                        other,
+                        -(distance.round() as i64),
+                        dominant_axis(normal),
+                        normal_mm(normal),
+                    )
+                } else {
+                    let Some((depth, axis)) = a.body.contact(&b.body, eps) else {
+                        continue;
+                    };
+                    let (body, other, body_box, other_box) = if a.id <= b.id {
+                        (a.id, b.id, &a.body, &b.body)
+                    } else {
+                        (b.id, a.id, &b.body, &a.body)
+                    };
+                    let sign = if body_box.center()[axis] >= other_box.center()[axis] {
+                        1
+                    } else {
+                        -1
+                    };
+                    let mut normal = [0i64; 3];
+                    normal[axis] = sign * 1_000;
+                    (body, other, depth, axis as u8, normal)
+                };
             self.contacts.push(Contact {
                 space: self.space,
                 body,
                 other: ContactOther::Body(other),
                 depth_mm: depth,
-                axis: axis as u8,
+                axis,
+                normal,
             });
         }
         let Self {
@@ -723,12 +757,6 @@ impl SpaceSim {
         } = self;
         let mut ids = Vec::new();
         for mover in movers.iter() {
-            // Capsule contacts are not AABB contacts: the rounded shape can be
-            // flush while the box corner is not. Until there is a capsule narrow
-            // phase for observation, report nothing rather than a wrong depth.
-            if mover.shape.is_capsule() {
-                continue;
-            }
             grid.query_into(mover.body.expanded(reach), &mut ids);
             for &index in ids.iter() {
                 let Some(wall) = statics.get(index as usize) else {
@@ -737,15 +765,38 @@ impl SpaceSim {
                 if !wall.interacts_with(mover.layer, mover.mask) {
                     continue;
                 }
-                let Some((depth, axis)) = mover.body.contact(&wall.aabb(), eps) else {
-                    continue;
+                let wall_box = wall.aabb();
+                let (depth, axis, normal) = if let Some(capsule) = mover.shape.capsule() {
+                    let (distance, normal) =
+                        capsule_box(center_f64(&mover.body), capsule, &wall_box);
+                    if distance > eps as f64 {
+                        continue;
+                    }
+                    (
+                        -(distance.round() as i64),
+                        dominant_axis(normal),
+                        normal_mm(normal),
+                    )
+                } else {
+                    let Some((depth, axis)) = mover.body.contact(&wall_box, eps) else {
+                        continue;
+                    };
+                    let sign = if mover.body.center()[axis] >= wall_box.center()[axis] {
+                        1
+                    } else {
+                        -1
+                    };
+                    let mut normal = [0i64; 3];
+                    normal[axis] = sign * 1_000;
+                    (depth, axis as u8, normal)
                 };
                 contacts.push(Contact {
                     space: self.space,
                     body: mover.id,
                     other: ContactOther::Static(wall.id()),
                     depth_mm: depth,
-                    axis: axis as u8,
+                    axis,
+                    normal,
                 });
             }
         }
@@ -798,15 +849,40 @@ impl SpaceSim {
             if pairs.is_empty() {
                 break;
             }
-            // Per mover: the smallest time of impact, and the axis it arrived through.
+            // Per mover: the smallest time of impact and how it arrived. A box
+            // pair records a face axis; a capsule pair records the exact normal
+            // (which can be diagonal) so the plan is clipped by a plane, not a
+            // box slab.
             let mut limit = vec![1.0f32; self.movers.len()];
             let mut face = vec![usize::MAX; self.movers.len()];
+            let mut plane: Vec<Option<[f64; 3]>> = vec![None; self.movers.len()];
             // Pairs that arrive inside this pass, for the momentum exchange.
             let mut contacts: Vec<(usize, usize, usize)> = Vec::new();
+            let mut capsule_contacts: Vec<(usize, usize, [f64; 3])> = Vec::new();
             for (ia, ib) in pairs {
                 let (ia, ib) = (ia as usize, ib as usize);
                 let (a, b) = (&self.movers[ia], &self.movers[ib]);
-                if !a.interacts_with(b) || a.shape.is_capsule() || b.shape.is_capsule() {
+                if !a.interacts_with(b) {
+                    continue;
+                }
+                if a.shape.is_capsule() || b.shape.is_capsule() {
+                    let Some((t, normal)) = capsule_pair_toi(a, b) else {
+                        continue;
+                    };
+                    if t < 1.0 {
+                        capsule_contacts.push((ia, ib, normal));
+                    }
+                    let t = t as f32;
+                    if t < limit[ia] {
+                        limit[ia] = t;
+                        face[ia] = usize::MAX;
+                        plane[ia] = Some(normal);
+                    }
+                    if t < limit[ib] {
+                        limit[ib] = t;
+                        face[ib] = usize::MAX;
+                        plane[ib] = Some([-normal[0], -normal[1], -normal[2]]);
+                    }
                     continue;
                 }
                 let rel = [
@@ -835,11 +911,13 @@ impl SpaceSim {
                 if t < limit[ia] {
                     limit[ia] = t;
                     face[ia] = axis;
+                    plane[ia] = None;
                 }
                 // The b side arrives through the opposite face of the same slab.
                 if t < limit[ib] {
                     limit[ib] = t;
                     face[ib] = axis;
+                    plane[ib] = None;
                 }
             }
             let mut any = false;
@@ -848,7 +926,10 @@ impl SpaceSim {
                     continue;
                 }
                 let mover = &mut self.movers[index];
-                let plan = clamp_to(mover.plan, limit[index], face[index]);
+                let plan = match plane[index] {
+                    Some(normal) => clamp_to_normal(mover.plan, limit[index], normal),
+                    None => clamp_to(mover.plan, limit[index], face[index]),
+                };
                 if plan == mover.plan {
                     continue;
                 }
@@ -859,6 +940,9 @@ impl SpaceSim {
             if impulses {
                 for (ia, ib, axis) in contacts {
                     impulse_count += u64::from(self.apply_impulse(ia, ib, axis));
+                }
+                for (ia, ib, normal) in capsule_contacts {
+                    impulse_count += u64::from(self.apply_impulse_normal(ia, ib, normal));
                 }
             }
             if !any {
@@ -909,6 +993,55 @@ impl SpaceSim {
         true
     }
 
+    /// The same inelastic exchange along an arbitrary unit normal.
+    ///
+    /// `normal` points from `b` toward `a`. The pair is approaching when the
+    /// relative velocity along that normal is negative; a separating pair is
+    /// left alone. Only the normal component changes, so a capsule shoved
+    /// sideways keeps its tangential velocity.
+    fn apply_impulse_normal(&mut self, ia: usize, ib: usize, normal: [f64; 3]) -> bool {
+        let (a, b) = (&self.movers[ia], &self.movers[ib]);
+        let (ma, mb) = (a.mass, b.mass);
+        if ma == 0 && mb == 0 {
+            return false;
+        }
+        let va = a.velocity_mm_s[0] as f64 * normal[0]
+            + a.velocity_mm_s[1] as f64 * normal[1]
+            + a.velocity_mm_s[2] as f64 * normal[2];
+        let vb = b.velocity_mm_s[0] as f64 * normal[0]
+            + b.velocity_mm_s[1] as f64 * normal[1]
+            + b.velocity_mm_s[2] as f64 * normal[2];
+        if va - vb >= 0.0 {
+            return false;
+        }
+        let common = if ma == 0 {
+            va
+        } else if mb == 0 {
+            vb
+        } else {
+            let total = ma as f64 + mb as f64;
+            (ma as f64 * va + mb as f64 * vb) / total
+        };
+        // Update only the normal component; the tangential part survives.
+        let delta_a = [
+            normal[0] * (common - va),
+            normal[1] * (common - va),
+            normal[2] * (common - va),
+        ];
+        let delta_b = [
+            normal[0] * (common - vb),
+            normal[1] * (common - vb),
+            normal[2] * (common - vb),
+        ];
+        for axis in 0..3 {
+            self.movers[ia].velocity_mm_s[axis] =
+                (self.movers[ia].velocity_mm_s[axis] as f64 + delta_a[axis]).round() as i64;
+            self.movers[ib].velocity_mm_s[axis] =
+                (self.movers[ib].velocity_mm_s[axis] as f64 + delta_b[axis]).round() as i64;
+        }
+        true
+    }
+
     /// Separate movers that ended the step overlapping, then push them back out
     /// of any wall they were shoved into.
     ///
@@ -943,10 +1076,31 @@ impl SpaceSim {
             let mut any = false;
             for (ia, ib) in pairs {
                 let (ia, ib) = (ia as usize, ib as usize);
-                if !self.movers[ia].interacts_with(&self.movers[ib])
-                    || self.movers[ia].shape.is_capsule()
-                    || self.movers[ib].shape.is_capsule()
+                if !self.movers[ia].interacts_with(&self.movers[ib]) {
+                    continue;
+                }
+                if let Some((distance, normal)) =
+                    capsule_pair_distance(&self.movers[ia], &self.movers[ib])
                 {
+                    let depth = SKIN_MM as f64 - distance;
+                    if depth <= 0.0 {
+                        continue;
+                    }
+                    let depth = depth.ceil() as i64;
+                    let half = depth / 2;
+                    let rest = depth - half;
+                    let shift_a = normal_shift(normal, half);
+                    let shift_b = normal_shift(normal, rest);
+                    for axis in 0..3 {
+                        delta[ia][axis] += shift_a[axis];
+                        delta[ib][axis] -= shift_b[axis];
+                    }
+                    pushed[ia] = true;
+                    pushed[ib] = true;
+                    any = true;
+                    continue;
+                }
+                if self.movers[ia].shape.is_capsule() || self.movers[ib].shape.is_capsule() {
                     continue;
                 }
                 let (a, b) = (self.movers[ia].body, self.movers[ib].body);
@@ -969,11 +1123,9 @@ impl SpaceSim {
                 break;
             }
             for (mover, correction) in self.movers.iter_mut().zip(delta.iter()) {
-                for (axis, by) in correction.iter().enumerate() {
-                    if *by != 0 {
-                        mover.body = shift(mover.body, axis, *by);
-                        applied_mm += by.abs();
-                    }
+                if *correction != [0, 0, 0] {
+                    mover.body = mover.body.translated(*correction);
+                    applied_mm += correction.iter().map(|by| by.abs()).sum::<i64>();
                 }
             }
         }
@@ -992,13 +1144,18 @@ impl SpaceSim {
             count += 1;
             // A push can put a mover inside a wall; zero-delta slide is the
             // depenetration pass, and it must not pretend the mover moved.
-            let clamp = slider.slide_filtered(
-                grid,
-                mover.body,
-                [0; 3],
-                max_slides,
-                LayerFilter::new(statics, mover.layer, mover.mask),
-            );
+            let filter = LayerFilter::new(statics, mover.layer, mover.mask);
+            let clamp = match mover.shape {
+                Shape::Box => slider.slide_filtered(grid, mover.body, [0; 3], max_slides, filter),
+                Shape::Capsule(capsule) => slider.capsule_filtered(
+                    grid,
+                    mover.body.center(),
+                    capsule,
+                    [0; 3],
+                    max_slides,
+                    filter,
+                ),
+            };
             mover.body = clamp.to;
             mover.last.to = clamp.to;
             mover.last.pushed_mm += clamp.pushed_mm;
@@ -1242,6 +1399,248 @@ impl Sim {
 
 /// Shorten one axis at `t`, then give back the skin so contact never becomes
 /// overlap. Truncation, not rounding: rounding up would land inside the other box.
+fn center_f64(boxed: &Aabb) -> [f64; 3] {
+    let center = boxed.center();
+    [center[0] as f64, center[1] as f64, center[2] as f64]
+}
+
+fn dominant_axis(normal: [f64; 3]) -> u8 {
+    let mut axis = 0;
+    for candidate in 1..3 {
+        if normal[candidate].abs() > normal[axis].abs() {
+            axis = candidate;
+        }
+    }
+    axis as u8
+}
+
+fn normal_mm(normal: [f64; 3]) -> [i64; 3] {
+    [
+        (normal[0] * 1_000.0).round() as i64,
+        (normal[1] * 1_000.0).round() as i64,
+        (normal[2] * 1_000.0).round() as i64,
+    ]
+}
+
+fn normal_shift(normal: [f64; 3], amount: i64) -> [i64; 3] {
+    let mut shift = [0i64; 3];
+    for axis in 0..3 {
+        shift[axis] = (normal[axis] * amount as f64).round() as i64;
+    }
+    shift
+}
+
+/// Distance between two vertical capsules and the normal from `b` toward `a`.
+///
+/// Both segments run along Y, so the horizontal offset is constant and only the
+/// vertical gap between the two segments varies. The surface distance subtracts
+/// both radii. When the segments overlap completely the closest points are
+/// ambiguous; the bounding boxes' least-penetration axis supplies a stable push
+/// direction, matching what the depenetration pass needs.
+fn capsule_capsule_distance(
+    a_center: [f64; 3],
+    a: Capsule,
+    b_center: [f64; 3],
+    b: Capsule,
+) -> (f64, [f64; 3]) {
+    let dx = a_center[0] - b_center[0];
+    let dz = a_center[2] - b_center[2];
+    let horizontal = (dx * dx + dz * dz).sqrt();
+    let a_min = a_center[1] - a.half_height_mm as f64;
+    let a_max = a_center[1] + a.half_height_mm as f64;
+    let b_min = b_center[1] - b.half_height_mm as f64;
+    let b_max = b_center[1] + b.half_height_mm as f64;
+    let (vertical_gap, vertical_sign) = if a_max < b_min {
+        (b_min - a_max, 1.0)
+    } else if b_max < a_min {
+        (a_min - b_max, -1.0)
+    } else {
+        (0.0, 1.0)
+    };
+    let segment_distance = (horizontal * horizontal + vertical_gap * vertical_gap).sqrt();
+    let gap = segment_distance - a.radius_mm as f64 - b.radius_mm as f64;
+    if segment_distance > 1.0e-9 {
+        let normal = [
+            dx / segment_distance,
+            vertical_sign * vertical_gap / segment_distance,
+            dz / segment_distance,
+        ];
+        (gap, normal)
+    } else {
+        let a_box = a.aabb([
+            a_center[0].round() as i64,
+            a_center[1].round() as i64,
+            a_center[2].round() as i64,
+        ]);
+        let b_box = b.aabb([
+            b_center[0].round() as i64,
+            b_center[1].round() as i64,
+            b_center[2].round() as i64,
+        ]);
+        let Some((_, axis, sign)) = a_box.separation(&b_box) else {
+            return (gap, [0.0, 1.0, 0.0]);
+        };
+        let mut normal = [0.0; 3];
+        normal[axis] = sign as f64;
+        (gap, normal)
+    }
+}
+
+fn capsule_capsule_toi(
+    a_center: [f64; 3],
+    a: Capsule,
+    b_center: [f64; 3],
+    b: Capsule,
+    delta: [f64; 3],
+) -> Option<(f64, [f64; 3])> {
+    if delta == [0.0, 0.0, 0.0] {
+        return None;
+    }
+    let mut t = 0.0f64;
+    for _ in 0..24 {
+        let at = [
+            a_center[0] + delta[0] * t,
+            a_center[1] + delta[1] * t,
+            a_center[2] + delta[2] * t,
+        ];
+        let (gap, normal) = capsule_capsule_distance(at, a, b_center, b);
+        let approach = delta[0] * normal[0] + delta[1] * normal[1] + delta[2] * normal[2];
+        if gap <= SKIN_MM as f64 {
+            if approach < -1.0e-9 {
+                return Some((t, normal));
+            }
+            return None;
+        }
+        if approach >= -1.0e-9 {
+            return None;
+        }
+        let dt = (gap - SKIN_MM as f64) / -approach;
+        if dt <= 1.0e-9 {
+            return Some((t, normal));
+        }
+        t += dt;
+        if t >= 1.0 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Signed gap between a capsule mover and a box mover, and the normal from the
+/// box toward the capsule. `None` means this pair has no capsule side.
+///
+/// Positive is a gap, zero is flush, negative is overlap. This is the same
+/// closest-point distance the static slider uses, so a capsule's body contact
+/// is the same rounded shape as its wall contact.
+fn capsule_pair_distance(a: &Mover, b: &Mover) -> Option<(f64, [f64; 3])> {
+    match (a.shape, b.shape) {
+        (Shape::Capsule(capsule), Shape::Box) => {
+            Some(capsule_box(center_f64(&a.body), capsule, &b.body))
+        }
+        (Shape::Box, Shape::Capsule(capsule)) => {
+            let (distance, normal) = capsule_box(center_f64(&b.body), capsule, &a.body);
+            // capsule_box points from a (the box) toward b (the capsule);
+            // the pair contract points from b back toward a.
+            Some((distance, [-normal[0], -normal[1], -normal[2]]))
+        }
+        (Shape::Capsule(a_capsule), Shape::Capsule(b_capsule)) => Some(capsule_capsule_distance(
+            center_f64(&a.body),
+            a_capsule,
+            center_f64(&b.body),
+            b_capsule,
+        )),
+        _ => None,
+    }
+}
+
+/// Earliest time the capsule side reaches the box side, plus the normal that
+/// pushes the capsule away from the box.
+fn capsule_pair_toi(a: &Mover, b: &Mover) -> Option<(f64, [f64; 3])> {
+    match (a.shape, b.shape) {
+        (Shape::Capsule(capsule), Shape::Box) => {
+            let (gap, _) = capsule_box(center_f64(&a.prev), capsule, &b.prev);
+            if gap < 0.0 {
+                // Already inside: depenetration owns this, not the sweep.
+                return None;
+            }
+            let rel = [
+                (a.plan[0] - b.plan[0]) as f64,
+                (a.plan[1] - b.plan[1]) as f64,
+                (a.plan[2] - b.plan[2]) as f64,
+            ];
+            if rel == [0.0, 0.0, 0.0] {
+                return None;
+            }
+            capsule_toi(center_f64(&a.prev), capsule, rel, &b.prev).filter(|(time, _)| *time < 1.0)
+        }
+        (Shape::Box, Shape::Capsule(capsule)) => {
+            let (gap, _) = capsule_box(center_f64(&b.prev), capsule, &a.prev);
+            if gap < 0.0 {
+                return None;
+            }
+            let rel = [
+                (b.plan[0] - a.plan[0]) as f64,
+                (b.plan[1] - a.plan[1]) as f64,
+                (b.plan[2] - a.plan[2]) as f64,
+            ];
+            if rel == [0.0, 0.0, 0.0] {
+                return None;
+            }
+            capsule_toi(center_f64(&b.prev), capsule, rel, &a.prev)
+                .filter(|(time, _)| *time < 1.0)
+                .map(|(time, normal)| (time, [-normal[0], -normal[1], -normal[2]]))
+        }
+        (Shape::Capsule(a_capsule), Shape::Capsule(b_capsule)) => {
+            let (gap, _) = capsule_capsule_distance(
+                center_f64(&a.prev),
+                a_capsule,
+                center_f64(&b.prev),
+                b_capsule,
+            );
+            if gap < 0.0 {
+                return None;
+            }
+            let rel = [
+                (a.plan[0] - b.plan[0]) as f64,
+                (a.plan[1] - b.plan[1]) as f64,
+                (a.plan[2] - b.plan[2]) as f64,
+            ];
+            if rel == [0.0, 0.0, 0.0] {
+                return None;
+            }
+            capsule_capsule_toi(
+                center_f64(&a.prev),
+                a_capsule,
+                center_f64(&b.prev),
+                b_capsule,
+                rel,
+            )
+            .filter(|(time, _)| *time < 1.0)
+        }
+        _ => None,
+    }
+}
+
+fn clamp_to_normal(delta: [i64; 3], t: f32, normal: [f64; 3]) -> [i64; 3] {
+    // `t == 0` is a pair already touching: keep the tangential part of this
+    // frame's request instead of freezing the mover against the surface.
+    let factor = if t <= 0.0 { 1.0 } else { t as f64 };
+    let mut out = [0i64; 3];
+    for axis in 0..3 {
+        out[axis] = (delta[axis] as f64 * factor).round() as i64;
+    }
+    let into = out[0] as f64 * normal[0] + out[1] as f64 * normal[1] + out[2] as f64 * normal[2];
+    if into < 0.0 {
+        // Remove the component that goes into the surface, then keep one skin
+        // of clearance, exactly like the axis-aligned clamp does.
+        for axis in 0..3 {
+            out[axis] -= (normal[axis] * into).round() as i64;
+            out[axis] += (normal[axis] * SKIN_MM as f64).round() as i64;
+        }
+    }
+    out
+}
+
 fn clamp_to(delta: [i64; 3], t: f32, face: usize) -> [i64; 3] {
     let mut out = [0i64; 3];
     for axis in 0..3 {
@@ -1258,13 +1657,6 @@ fn clamp_to(delta: [i64; 3], t: f32, face: usize) -> [i64; 3] {
         out[axis] = if d > 0 { n.max(0) } else { n.min(0) };
     }
     out
-}
-
-/// Move one box along one axis.
-fn shift(boxed: Aabb, axis: usize, by: i64) -> Aabb {
-    let mut delta = [0i64; 3];
-    delta[axis] = by;
-    boxed.translated(delta)
 }
 
 /// `velocity * dt` in millimetres, rounded to nearest, through i128 so a fast

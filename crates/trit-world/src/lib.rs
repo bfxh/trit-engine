@@ -281,7 +281,7 @@ pub enum ContactPhase {
 /// last state it had for `End` (the pair is gone, so there is no current state).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContactEvent {
-    /// The pair, with its depth and axis.
+    /// The pair, with its depth, dominant axis and exact normal.
     pub contact: Contact,
     /// The edge this pair made.
     pub phase: ContactPhase,
@@ -306,7 +306,7 @@ impl Default for World {
     }
 }
 
-/// Order contacts by the pair alone; depth and axis change every tick.
+/// Order contacts by the pair alone; depth, axis and normal change every tick.
 fn pair_cmp(a: &Contact, b: &Contact) -> std::cmp::Ordering {
     (a.space, a.body, a.other).cmp(&(b.space, b.body, b.other))
 }
