@@ -200,10 +200,24 @@ impl Body {
         self.aabb().min[1]
     }
 
-    /// The widest half extent, for the tunneling threshold.
+    /// The widest half extent, for the broad-phase cell size.
     fn widest_half_mm(&self) -> i64 {
         let aabb = self.aabb();
         aabb.half(0).max(aabb.half(1)).max(aabb.half(2))
+    }
+
+    /// Half the body's narrow horizontal width, for the tunneling threshold.
+    ///
+    /// A capsule is 300 mm wide and 900 mm tall; using the envelope's tallest
+    /// half would let a 600 mm step pass the width test even though it can skip
+    /// a thin wall. The broad-phase cell size still uses
+    /// [`Body::widest_half_mm`] — this one is only the "one body width per tick"
+    /// diagnostic.
+    fn tunneling_half_mm(&self) -> i64 {
+        match self.shape {
+            Shape::Box => self.half_mm.max(0),
+            Shape::Capsule(capsule) => capsule.radius_mm,
+        }
     }
 }
 
@@ -456,7 +470,7 @@ pub struct CheckConfig {
     /// Overlap slack: touching faces are not interpenetration.
     pub overlap_eps_mm: i64,
     /// A tick may move a body up to this many of its own widths before it counts
-    /// as tunneling (2 = one body width per tick is the limit).
+    /// as tunneling (2 = two body widths per tick is the limit).
     pub tunnel_widths: i64,
     /// Anything moving further than this in one tick is a teleport, whatever its
     /// size.
@@ -791,7 +805,7 @@ pub fn check_bounded(
                 body.center_mm.z - prev.z,
             );
             let moved = delta.max_abs();
-            let tunnel_limit = config.tunnel_widths.max(1) * body.widest_half_mm().max(1) * 2;
+            let tunnel_limit = config.tunnel_widths.max(1) * body.tunneling_half_mm().max(1) * 2;
             if moved > tunnel_limit {
                 push(
                     &mut report,
@@ -1537,6 +1551,23 @@ mod tests {
         let report = check_with(&bodies[..1], &[face], None, &CheckConfig::default());
         assert_eq!(report.count(Kind::StaticOverlap), 1, "{}", report.summary());
         assert_eq!(report.findings()[0].amount_mm, 30);
+    }
+
+    #[test]
+    fn capsule_tunneling_uses_the_300_mm_width_not_the_900_mm_height() {
+        // The player capsule is 300 mm across and 900 mm tall. The envelope's
+        // tallest half is 450, which with the default two-width limit would put
+        // the threshold at 1800 and miss a 700 mm step; the narrow width is 300,
+        // so the threshold is 600 and 700 is tunneling.
+        let body = capsule(1, 700, 450, 0, 150, 300).moved_from(Point::new(0, 450, 0));
+        let report = check(&[body], None, &CheckConfig::default());
+        assert_eq!(report.count(Kind::Tunneling), 1, "{}", report.summary());
+        assert_eq!(report.findings()[0].amount_mm, 700);
+
+        // Just under two widths is not a tunneling warning.
+        let body = capsule(2, 599, 450, 0, 150, 300).moved_from(Point::new(0, 450, 0));
+        let report = check(&[body], None, &CheckConfig::default());
+        assert_eq!(report.count(Kind::Tunneling), 0, "{}", report.summary());
     }
 
     #[test]

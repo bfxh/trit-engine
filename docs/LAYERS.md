@@ -413,7 +413,7 @@ Boot ──► Running ──► Paused
 
 - **`trit-check` 仍不借 `trit-sim`**：胶囊扫掠用的是检查器自己的 `capsule_box_axis_distance` / `capsule_capsule_axis_distance`，不是求解器的 `capsule_toi`。两条实现会各自漂移，这是有意的：求解器算错时，体检必须还能独立说“不对”。共享的只有 L1 的 `Capsule` / `Aabb` / `sweep_toi`。
 - **盒-盒走 L1 的精确扫掠**：`sweep_toi` 仍在 `trit-spatial`，检查器只在两种形状都还是盒子时调用它。胶囊的圆角让 slab 法不再精确，才换成凸距离求根；这不是把 L1 的扫掠整体替换。
-- **起点/终点是形状语义，不是包络语义**：`pair_depth_at` 与 `body_aabb_depth_at` 回答“这一对在起点到底叠没叠”，扫掠只在两端都不叠时才有意义。包络仍用于宽相位和 `tunneling` 门槛，不能拿它决定“是不是已经重叠”。
+- **起点/终点是形状语义，不是包络语义**：`pair_depth_at` 与 `body_aabb_depth_at` 回答“这一对在起点到底叠没叠”，扫掠只在两端都不叠时才有意义。包络仍用于宽相位格；`tunneling` 门槛自 M1.100 起改用窄宽度（胶囊取半径，盒子取半长），不能再拿包络半高当身宽。
 - **静态几何同层同规则**：`static-pass-through` 与 `pass-through` 共用 `swept_distance_toi` 的判定方式，区别只在静态入口没有 body 的宽相位、几何来自 `StaticBody`。几何仍不会让开，报告仍只是诊断。
 - **没破的边**：`trit-check` 不依赖 `trit-sim` / `trit-game`；`trit-world` 不依赖 `trit-check`；`trit-runtime` 的帧循环仍不调用体检；`SceneFrame` 契约未改，渲染仍只认 flags 里的可选 hint。
 
@@ -423,3 +423,10 @@ Boot ──► Running ──► Paused
 - **形状判仍只有一套入口**：`pair_depth_at` 同时接受两个中心，起点和终点都用它；`pair_sweep_toi` 只接受一个相对位移和另一个体的起始中心，盒-盒/胶囊-盒/盒-胶囊/胶囊-胶囊四种组合共用同一条分派。没有为“双动”新增第二套窄相位。
 - **`amount_mm` 的口径写进 L3**：单动是原位移，双动是相对接近距离。`Finding` 的读法不变，但数字的含义随运动状态变；这条写进 §5.77，避免把双动的 180 mm 误读成某一个体走了 180 mm。
 - **没破的边**：`trit-check` 不依赖 `trit-sim` / `trit-game`；`trit-world` 不依赖 `trit-check`；`trit-runtime` 的帧循环仍不调用体检；静态几何路径与 `SceneFrame` 契约未改。
+
+
+## 7.36 M1.100 实际动了什么：诊断门槛不是形状契约
+
+- **两把半长各管一件事**：`widest_half_mm` 是宽相位格的覆盖半径，必须取包络最大半长；`tunneling_half_mm` 是“一 tick 走了几个身位”的诊断尺度，胶囊取半径、盒子取半长。把两者合成一个数，会让高胶囊的预筛门槛被身高放大。
+- **只动 L3 的预筛**：`tunneling` 仍是 warning，不参与 Gate 的 `clean/resolved/residual/unexplained` 四态，也不改 `pass-through` 的形状判。窄相位、扫掠、越界、地面判定都没有改。
+- **没破的边**：`trit-check` 仍不依赖 `trit-sim` / `trit-game`；`trit-world` 不依赖 `trit-check`；`trit-runtime` 的帧循环不调用体检；`SceneFrame` 契约未改。

@@ -3695,3 +3695,11 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
   - 两个半径 10 mm 的胶囊同样各走 200 mm：半径和 20 mm，相对闭合 400 mm，同样在 **180 mm** 处首次接触，报 1 条。
 - **测试账**：check 84 → 86（+2 双动），默认 **536 → 538**、SQLite **541 → 543**、`crc-soft` **536 → 538**；`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - **缺口**：仍只支持竖直胶囊；静态几何没有“两边都动”的问题，路径不变；双动时报告只点名位移较大的体，另一个只在 `other` 里；没有旋转、没有角速度，也没有把求解器的保守推进 TOI 搬过来。
+
+#### 5.78 M1.100：胶囊的 tunneling 门槛用窄宽度，不用包络半高
+
+- **旧门槛被身高带偏**：`Body::widest_half_mm` 返回包络的最大半长，玩家胶囊是 `Capsule(150, 300)`，包络 y 半长 450。`CheckConfig::tunnel_widths` 默认 2，旧式 `2 × 450 × 2` 得到 **1800 mm**，一个 600 mm 的快速步进看起来仍然“没超过两个身位”，`tunneling` 预筛不会响。可它的实际横向宽度只有 300 mm，600 mm 已经能跨过一堵薄墙。
+- **拆成两个半长**：`widest_half_mm` 继续服务宽相位格（格要覆盖整个包络，避免漏 pair）；新增 `tunneling_half_mm`：盒子取 `half_mm`，胶囊取 `radius_mm`。`check` 的 tunneling 条件改用后者，公式不变，仍是 `tunnel_widths × half × 2`。
+- **实测**（`cargo test -p trit-check`，新增 1 条）：胶囊从 x=0 移到 x=700，默认门槛 600，报 1 条 `tunneling`、`amount_mm = 700`；同样形状走 599 mm 不报。旧实现两种都不报。
+- **测试账**：check 86 → 87，默认 **538 → 539**、SQLite **543 → 544**、`crc-soft` **538 → 539**；`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- **边界**：只改诊断门槛，不改 `Body::aabb()`、粗相位、`sunk`/`floating`、越界或扫掠；胶囊仍是竖直的，没有旋转。
