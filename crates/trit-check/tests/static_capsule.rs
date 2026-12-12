@@ -59,6 +59,25 @@ fn a_capsule_body_inside_a_static_capsule_reports_the_round_depth() {
 }
 
 #[test]
+fn a_thin_capsule_crossing_a_thin_static_capsule_is_reported() {
+    // The old 80-sample static sweep stepped 12.5 mm per sample; a 2 mm
+    // capsule pair at x = 6 could sit entirely between samples. The rounded
+    // distance root must still find the crossing.
+    let wall = StaticBody::new_capsule(9, 1, Point::new(6, 0, 0), Capsule::new(1, 1));
+    let body = Body::new(1, 1, Point::new(500, 0, 0), 1)
+        .with_capsule(Capsule::new(1, 1))
+        .moved_from(Point::new(-500, 0, 0));
+    let report = check_with(&[body], &[wall], None, &CheckConfig::default());
+    assert_eq!(
+        report.count(Kind::StaticPassThrough),
+        1,
+        "{}",
+        report.summary()
+    );
+    assert_eq!(report.count(Kind::StaticOverlap), 0, "{}", report.summary());
+}
+
+#[test]
 fn a_static_capsule_aabb_is_its_envelope() {
     let wall = capsule_wall();
     assert_eq!(wall.aabb, Aabb::new([-100, -200, -100], [100, 200, 100]));

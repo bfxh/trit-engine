@@ -3906,3 +3906,18 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
   - 胶囊平台上的胶囊乘员与盒乘员都记录 `[0,1000,0]`；M1.114 的位移搬运断言不变。
 - **测试账**：默认 **599 → 604**、SQLite **604 → 609**、`crc-soft` **599 → 604**；world 110 → 115（平台 7 → 12；胶囊平台仍 7，只补速度断言），runtime 78、check 98、sim 51、spatial 17、view-adapter 68、swrast 24、game 15、input 15 不变。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - **边界**：没有摩擦、加速度、相对滑动或持续速度求解；平台停止不会保留乘员动量；平台被 `remove_static` 删除后，乘员下一 tick 会把旧支撑速度继承一次，这是“支撑消失即离开”的设计选择，已有测试锁定；`support_velocity_mm_s` 不写进场景文本，存档往返后乘员从零支撑开始；`trit-world 6`、`trit-pack 2`、LSSMJ `view-api/1` 都没有改。
+
+#### 5.94 M1.116：查询与体检的胶囊窄相位
+
+- **查询侧的旧缺口**：`World::overlaps` 的 body 通道之前直接把网格返回的索引收下，胶囊体的 AABB 在圆角外和 query 相交也会被当成命中；未过滤 `World::raycast` 的 body 通道只取 `grid.raycast` 的最近包络候选，射线擦过胶囊顶角时 DDA 会停在包络上，既不是真命中，也没法“跳过这个候选继续往后走”。
+- **overlaps 改成两段**：grid 仍是宽相位，返回候选 body 后再按形状做窄相位——盒体用 `query.overlaps(&body.aabb())`，胶囊体用 `Capsule::overlaps_aabb(body.center_mm, &query)`。查询 `Aabb` 完全落在胶囊包络角内、但与竖直胶囊段距离大于半径时不返回；真正碰到圆柱或半球时仍返回。静态侧本来就走 `overlaps_aabb`，这次不改。
+- **raycast 的 body 通道**：zone 内没有胶囊体时继续用 3D DDA；只要有一个胶囊体，就退化为遍历 body 表，对盒体 `ray.hit(aabb)`、对胶囊体 `capsule.ray_hit(center, ray)`，再和静态侧的最早命中比较。这样圆角未命中时不会挡住后面的墙，命中时也仍是最近的实体表面。代价是含胶囊体的 zone 每条射线 O(body 数)，和 M1.113 对胶囊静态侧的处理一致；全盒 zone 不受影响。
+- **camera-inside**：`trit-check` 之前把相机点塞进静态 `Aabb` 判“在墙里”，静态胶囊的包络角因此会误报。新增 `Capsule::contains_point(center, point)`（点视为零尺寸 AABB，仍用圆角距离），`camera-inside` 对胶囊静态改用它；盒静态和相机深度仍按最近 AABB 面计算，所以“在胶囊角外”不再报，“在胶囊内部”仍报，`amount_mm` 仍是包络面距离。
+- **静态扫掠**：`trit-check` 的静态穿透以前只对“胶囊体 vs 盒静态”用精确圆角根，其余组合走 80 采样 + 40 二分。M1.116 把 Box/Capsule、Capsule/Capsule 也接到 `swept_distance_toi`：盒动 / 胶囊静用 `capsule_box_axis_distance`，胶囊动 / 胶囊静用 `capsule_capsule_axis_distance`，减去半径或半径和后在路径上找首次过零。薄胶囊对薄胶囊不再可能整段落在 12.5 mm 的采样间隔里。
+- **实测**：
+  - 胶囊体 `r=100, hh=300`，query `[80,370,80]..[95,390,95]` 在包络内、离顶部半球 133 mm：`overlaps` 为空；query 贴住圆柱 `[80,0,0]..[95,10,10]` 返回该 body。
+  - 同胶囊，射线 `[-1000,390,95] → +x` 在包络内但离顶部半球 131 mm：旧路径命中包络，新路径穿过胶囊并命中 x=500 的墙（`t=1500`）；射线 `[-1000,0,95]` 命中胶囊侧面（`t≈968.78`）。
+  - 静态胶囊 `r=100, hh=300`，相机 `[90,380,90]` 在包络内、离顶部半球 155 mm：不再报 `CameraInside`；相机在中心仍报，`amount_mm=100`。
+  - 两个 `r=1, hh=1` 的胶囊，一个从 -500 扫到 +500，静态胶囊在 x=6：旧 80 采样每步 12.5 mm 会跳过 2 mm 的相交窗口，新距离根报 `StaticPassThrough=1`。
+- **测试账**：默认 **604 → 610**、SQLite **609 → 615**、`crc-soft` **604 → 610**；world 115 → 117（查询 7 → 9），check 98 → 101（相机 3 → 5、静态胶囊 5 → 6），spatial 17 → 18（胶囊形状 3 → 4），runtime 78、sim 51、view-adapter 68、swrast 24、game 15、input 15 不变。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- **边界**：`overlaps` 的查询形状仍是 `Aabb`，没有新增“胶囊形 query”API；它对盒 query 与胶囊 body 是精确的，但调用方若把胶囊自己的 AABB 当 query，圆角外仍可能包含盒体。`raycast` 只在 zone 含胶囊体时退化为线性遍历，全盒 zone 仍走 DDA；body 间同 `t` 的排序按表顺序，不额外按 id 打破平局。`swept_distance_toi` 仍是 80 次三分 + 60 次二分，不是闭式解；静态扫掠只是换了距离函数和根搜索，不改变 `swept_distance_toi` 的收敛预算。`camera-inside` 的 `amount_mm` 仍是包络面距离，不是胶囊真实表面的最近距离。`trit-world 6`、`trit-pack 2`、LSSMJ `view-api/1` 都没有改。

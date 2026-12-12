@@ -553,3 +553,11 @@ Boot ──► Running ──► Paused
 - **不是场景数据**：`support_velocity_mm_s` 不写进 `to_scene_text`，`from_scene_text` 加载时清零；它是“这一 tick 谁在托着我”的瞬时答案，不是可存档的动量。场景格式仍是 `trit-world 6`，`trit-pack 2` 不变，`LevelPack` 完全不知道这个字段。
 - **不碰渲染契约**：`owned_instances` 仍只读位置、形状与 asset，帧里没有支撑速度；LSSMJ `InstanceView` / `view-api/1` 不需要新槽，`trit-swrast` 也不需要新分支。画面上的“站在平台上”仍由位置体现，不由速度体现。
 - **没有破的边**：`trit-world` 仍不依赖 `trit-check` / `trit-runtime` / 渲染；`trit-runtime` 的帧循环仍不调用体检；`trit-check` 仍不依赖 `trit-sim` / `trit-game`；`trit-swrast` 仍只认 `SceneFrame`。没有摩擦、加速度、相对滑动或持续速度求解；平台停止不保留乘员动量，零时长 tick 不继承。
+
+## 7.52 M1.116 实际动了什么：查询与体检共用胶囊形状，但层边界不变
+
+- **形状知识留在 L1**：`Capsule::overlaps_aabb` / `ray_hit` 是 M1.102 就有的；M1.116 只补了 `Capsule::contains_point`，仍是 `trit-spatial` 内的纯几何，不碰 `trit-sim`、`trit-world` 或体检。点被当作零尺寸 AABB，圆角外自然不命中。
+- **L2 查询先宽后窄**：`World::overlaps` 仍让 body grid 返回候选，filter 里再按 `body.shape` 分派盒 / 胶囊；`World::raycast` 仍先比较 body 与静态墙，但含胶囊体的 zone 改为遍历 body 表，保证圆角未命中时能继续走到后面的墙。宽相位、索引和 `ZoneOverlap` 的返回顺序都没变，调用方不需要新 API。
+- **体检仍是侧车**：`trit-check` 的 `camera-inside` 只多读 `geometry.shape`，静态扫掠只把剩余的 80 采样分支换成 `swept_distance_toi` + 圆角距离；它仍只依赖 `trit-spatial`，不反向依赖 `trit-sim` / `trit-world`，也没有被接进 `trit-runtime` 的帧循环。
+- **契约不动**：场景格式仍是 `trit-world 6`，`trit-pack 2`、LSSMJ `view-api/1`、`SceneFrame` / `InstanceView` 都没有新字段；查询结果仍只返回 body id / static 索引，不把形状或深度塞进渲染层。
+- **边界**：`overlaps` 的 query 仍是 `Aabb`，没有胶囊形 query API；含胶囊体的 `raycast` 是 O(body 数) 的线性回退，全盒 zone 不受影响；`swept_distance_toi` 仍是数值根，不是闭式 TOI；`camera-inside` 的深度仍按包络面算。轴对齐盒 + 竖直胶囊仍是没有旋转/OBB 的形状集。

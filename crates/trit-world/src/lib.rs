@@ -929,11 +929,15 @@ impl World {
         &self.contacts
     }
 
-    /// Every body and static box whose AABB overlaps `query` in `zone`.
+    /// Every body and static box that overlaps `query` in `zone`.
     ///
     /// Bodies go through the zone's body grid; statics through the zone's own
     /// static grid, so neither waits for a tick. Empty for an unknown zone.
     /// Results are indices into the body table / static list, not copies.
+    ///
+    /// The grids are only the broad phase: a capsule body is tested by its
+    /// rounded shape, so a query in its envelope corner but outside the radius is
+    /// not a hit. Box bodies and box statics keep the exact AABB test.
     pub fn overlaps(&self, zone: u64, query: Aabb) -> ZoneOverlap {
         self.overlaps_inner(zone, query, None)
     }
@@ -962,6 +966,10 @@ impl World {
             .filter(|body| match filter {
                 Some((layer, mask)) => interacts(body.layer, body.mask, layer, mask),
                 None => true,
+            })
+            .filter(|body| match body.shape {
+                Shape::Box => query.overlaps(&body.aabb()),
+                Shape::Capsule(capsule) => capsule.overlaps_aabb(body.center_mm, &query),
             })
             .map(|body| body.id)
             .collect();
@@ -993,12 +1001,35 @@ impl World {
     /// not boxes. Ties go to the body: a body standing exactly on a wall is
     /// still the thing the ray hit first. `t` is in the ray direction's units,
     /// millimetres for a unit direction / [`Ray::through`].
+    ///
+    /// Capsules are tested by their rounded shape on both channels. A zone that
+    /// contains one falls back to walking that channel, because the DDA can
+    /// only return the nearest envelope candidate and cannot continue past a
+    /// corner miss; all-box zones keep the grid path.
     pub fn raycast(&self, zone: u64, ray: &Ray, max_t: f32) -> Option<RayHit> {
         let zone_ref = self.zone(zone)?;
-        let body = zone_ref
-            .grid
-            .raycast(ray, max_t)
-            .and_then(|(index, t)| zone_ref.bodies.get(index as usize).map(|body| (body.id, t)));
+        let shaped_body = zone_ref.bodies.iter().any(|body| body.shape.is_capsule());
+        let body = if shaped_body {
+            // A capsule's envelope can be hit where its rounded cap is not. The
+            // body grid returns only the nearest envelope candidate and cannot
+            // continue past a miss, so a zone with a capsule walks its bodies.
+            zone_ref
+                .bodies
+                .iter()
+                .filter_map(|body| {
+                    let t = match body.shape {
+                        Shape::Box => ray.hit(&body.aabb()),
+                        Shape::Capsule(capsule) => capsule.ray_hit(body.center_mm, ray),
+                    }?;
+                    (t <= max_t).then_some((body.id, t))
+                })
+                .min_by(|(_, a), (_, b)| a.total_cmp(b))
+        } else {
+            zone_ref
+                .grid
+                .raycast(ray, max_t)
+                .and_then(|(index, t)| zone_ref.bodies.get(index as usize).map(|body| (body.id, t)))
+        };
         let capsule = zone_ref
             .statics
             .iter()

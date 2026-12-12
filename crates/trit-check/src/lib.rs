@@ -901,8 +901,13 @@ pub fn check_bounded(
                 continue;
             }
             let box_now = &geometry.aabb;
-            let inside =
-                (0..3).all(|axis| eye[axis] > box_now.min[axis] && eye[axis] < box_now.max[axis]);
+            let inside = match geometry.shape {
+                Shape::Box => (0..3)
+                    .all(|axis| eye[axis] > box_now.min[axis] && eye[axis] < box_now.max[axis]),
+                // A capsule's envelope corner is not the shape: an eye there is
+                // outside the rounded surface and must not report camera-inside.
+                Shape::Capsule(capsule) => capsule.contains_point(box_now.center(), eye),
+            };
             if !inside {
                 continue;
             }
@@ -1068,7 +1073,26 @@ pub fn check_bounded(
                 (Shape::Capsule(capsule), Shape::Box) => {
                     swept_capsule_box_toi(prev_center, delta, capsule, &geometry.aabb)
                 }
-                _ => swept_body_static_toi(body, prev_center, delta, geometry),
+                (Shape::Box, Shape::Capsule(capsule)) => {
+                    let center = geometry.aabb.center();
+                    swept_box_capsule_toi(
+                        prev_center,
+                        delta,
+                        body.half_mm,
+                        [center[0] as f64, center[1] as f64, center[2] as f64],
+                        capsule,
+                    )
+                }
+                (Shape::Capsule(a_capsule), Shape::Capsule(b_capsule)) => {
+                    let center = geometry.aabb.center();
+                    swept_capsule_capsule_toi(
+                        prev_center,
+                        delta,
+                        a_capsule,
+                        [center[0] as f64, center[1] as f64, center[2] as f64],
+                        b_capsule,
+                    )
+                }
             };
             if let Some(toi) = toi {
                 if toi > 0.0 {
@@ -1168,48 +1192,68 @@ fn body_static_depth(body: &Body, center: Point, geometry: &StaticBody) -> i64 {
     }
 }
 
-/// Earliest crossing of a static capsule by a moving body, for the shapes the
-/// exact capsule-box sweep does not cover. The depth is convex along the path,
-/// so eighty samples bracket the first positive sample and forty bisections
-/// land on the crossing; this is a checker, not a solver, so a conservative
-/// sample is preferable to a second narrow-phase implementation.
-fn swept_body_static_toi(
-    body: &Body,
-    start: Point,
+/// Earliest crossing of a static box by a moving capsule, using the same
+/// rounded distance as the overlap pass instead of the box envelope.
+fn swept_capsule_box_toi(
+    prev: Point,
     delta: [i64; 3],
-    geometry: &StaticBody,
+    capsule: Capsule,
+    boxed: &Aabb,
 ) -> Option<f32> {
-    let depth_at = |t: f32| {
-        let at = Point::new(
-            start.x + (delta[0] as f64 * t as f64).round() as i64,
-            start.y + (delta[1] as f64 * t as f64).round() as i64,
-            start.z + (delta[2] as f64 * t as f64).round() as i64,
-        );
-        body_static_depth(body, at, geometry)
-    };
-    let end = depth_at(1.0);
-    if end > 0 {
-        return None;
-    }
-    let mut previous = 0.0f32;
-    for step in 1..=80 {
-        let t = step as f32 / 80.0;
-        if depth_at(t) > 0 {
-            let mut low = previous;
-            let mut high = t;
-            for _ in 0..40 {
-                let mid = (low + high) * 0.5;
-                if depth_at(mid) > 0 {
-                    high = mid;
-                } else {
-                    low = mid;
-                }
-            }
-            return Some(high);
-        }
-        previous = t;
-    }
-    None
+    let min = [
+        boxed.min[0] as f64,
+        boxed.min[1] as f64,
+        boxed.min[2] as f64,
+    ];
+    let max = [
+        boxed.max[0] as f64,
+        boxed.max[1] as f64,
+        boxed.max[2] as f64,
+    ];
+    let reach = capsule.radius_mm as f64;
+    swept_distance_toi(prev, delta, |center| {
+        capsule_box_axis_distance(center, capsule, min, max) - reach
+    })
+}
+
+/// Earliest crossing of a static capsule by a moving box. The box moves; the
+/// capsule stays at `capsule_center`.
+fn swept_box_capsule_toi(
+    prev: Point,
+    delta: [i64; 3],
+    half_mm: [i64; 3],
+    capsule_center: [f64; 3],
+    capsule: Capsule,
+) -> Option<f32> {
+    let half = half_mm.map(|half| half.max(0) as f64);
+    let reach = capsule.radius_mm as f64;
+    swept_distance_toi(prev, delta, |center| {
+        let min = [
+            center[0] - half[0],
+            center[1] - half[1],
+            center[2] - half[2],
+        ];
+        let max = [
+            center[0] + half[0],
+            center[1] + half[1],
+            center[2] + half[2],
+        ];
+        capsule_box_axis_distance(capsule_center, capsule, min, max) - reach
+    })
+}
+
+/// Earliest crossing of a static capsule by a moving capsule.
+fn swept_capsule_capsule_toi(
+    prev: Point,
+    delta: [i64; 3],
+    capsule: Capsule,
+    other_center: [f64; 3],
+    other: Capsule,
+) -> Option<f32> {
+    let reach = (capsule.radius_mm + other.radius_mm) as f64;
+    swept_distance_toi(prev, delta, |center| {
+        capsule_capsule_axis_distance(center, capsule, other_center, other) - reach
+    })
 }
 
 /// Distance from a vertical capsule segment to an axis-aligned box, turned into
@@ -1340,64 +1384,29 @@ fn pair_sweep_toi(
         (Shape::Capsule(capsule), Shape::Box) => {
             swept_capsule_box_toi(prev, delta, capsule, &other.aabb_at(other_prev))
         }
-        (Shape::Box, Shape::Capsule(capsule)) => {
-            let half = mover.half_mm.map(|half| half.max(0) as f64);
-            let capsule_center = [
+        (Shape::Box, Shape::Capsule(capsule)) => swept_box_capsule_toi(
+            prev,
+            delta,
+            mover.half_mm,
+            [
                 other_prev.x as f64,
                 other_prev.y as f64,
                 other_prev.z as f64,
-            ];
-            let reach = capsule.radius_mm as f64;
-            swept_distance_toi(prev, delta, |center| {
-                let min = [
-                    center[0] - half[0],
-                    center[1] - half[1],
-                    center[2] - half[2],
-                ];
-                let max = [
-                    center[0] + half[0],
-                    center[1] + half[1],
-                    center[2] + half[2],
-                ];
-                capsule_box_axis_distance(capsule_center, capsule, min, max) - reach
-            })
-        }
-        (Shape::Capsule(a_capsule), Shape::Capsule(b_capsule)) => {
-            let other_center = [
+            ],
+            capsule,
+        ),
+        (Shape::Capsule(a_capsule), Shape::Capsule(b_capsule)) => swept_capsule_capsule_toi(
+            prev,
+            delta,
+            a_capsule,
+            [
                 other_prev.x as f64,
                 other_prev.y as f64,
                 other_prev.z as f64,
-            ];
-            let reach = (a_capsule.radius_mm + b_capsule.radius_mm) as f64;
-            swept_distance_toi(prev, delta, |center| {
-                capsule_capsule_axis_distance(center, a_capsule, other_center, b_capsule) - reach
-            })
-        }
+            ],
+            b_capsule,
+        ),
     }
-}
-
-/// Capsule against one static box, using the same rounded distance as the
-/// overlap pass instead of the box envelope.
-fn swept_capsule_box_toi(
-    prev: Point,
-    delta: [i64; 3],
-    capsule: Capsule,
-    boxed: &Aabb,
-) -> Option<f32> {
-    let min = [
-        boxed.min[0] as f64,
-        boxed.min[1] as f64,
-        boxed.min[2] as f64,
-    ];
-    let max = [
-        boxed.max[0] as f64,
-        boxed.max[1] as f64,
-        boxed.max[2] as f64,
-    ];
-    let reach = capsule.radius_mm as f64;
-    swept_distance_toi(prev, delta, |center| {
-        capsule_box_axis_distance(center, capsule, min, max) - reach
-    })
 }
 
 /// First time the gap crosses zero along a linear path.

@@ -2,7 +2,7 @@
 //! grids the tick maintains, without waiting for a tick.
 
 use trit_spatial::Aabb;
-use trit_world::{HitTarget, Ray, World};
+use trit_world::{Capsule, HitTarget, Ray, World, LAYER_DEFAULT};
 
 fn cube(center: [i64; 3], half: i64) -> Aabb {
     Aabb::new(
@@ -117,4 +117,42 @@ fn raycast_follows_a_body_after_a_tick() {
     let hit = world.raycast(0, &ray, 5_000.0).expect("moved body");
     assert_eq!(hit.target, HitTarget::Body(body));
     assert!((hit.t - 1_050.0).abs() < 1e-3, "t = {}", hit.t);
+}
+
+#[test]
+fn overlap_tests_a_capsule_body_by_its_rounded_shape() {
+    let mut world = World::new(1_000);
+    let capsule = Capsule::new(100, 300);
+    let body =
+        world.spawn_capsule_filtered(0, [0, 0, 0], capsule, [0; 3], 1, LAYER_DEFAULT, u16::MAX);
+
+    // The query is inside the capsule's envelope but 133 mm from its top
+    // hemisphere: an AABB overlap, not a shape overlap.
+    let corner = world.overlaps(0, box3([80, 370, 80], [95, 390, 95]));
+    assert!(corner.bodies.is_empty(), "corner query hit the envelope");
+
+    let cylinder = world.overlaps(0, box3([80, 0, 0], [95, 10, 10]));
+    assert_eq!(cylinder.bodies, vec![body]);
+}
+
+#[test]
+fn raycast_tests_a_capsule_body_by_its_rounded_shape() {
+    let mut world = World::new(1_000);
+    let capsule = Capsule::new(100, 300);
+    let body =
+        world.spawn_capsule_filtered(0, [0, 0, 0], capsule, [0; 3], 1, LAYER_DEFAULT, u16::MAX);
+    let wall = world.add_static(0, box3([500, -1_000, -1_000], [600, 1_000, 1_000]));
+
+    // y = 390, z = 95 is inside the envelope (top 400, side 100) but the
+    // closest point on the top hemisphere is 131 mm away. The ray must reach
+    // the wall behind it, not stop at the envelope.
+    let corner = Ray::new([-1_000, 390, 95], [1.0, 0.0, 0.0]);
+    let hit = world.raycast(0, &corner, 5_000.0).expect("wall behind");
+    assert_eq!(hit.target, HitTarget::Static(wall));
+    assert!((hit.t - 1_500.0).abs() < 1e-3, "t = {}", hit.t);
+
+    let cylinder = Ray::new([-1_000, 0, 95], [1.0, 0.0, 0.0]);
+    let hit = world.raycast(0, &cylinder, 5_000.0).expect("capsule side");
+    assert_eq!(hit.target, HitTarget::Body(body));
+    assert!((hit.t - 968.78).abs() < 0.05, "t = {}", hit.t);
 }

@@ -10,7 +10,7 @@
 //! 3. geometry in another space does not judge this camera.
 
 use trit_check::{check_bounded, Camera, CheckConfig, Kind, Point};
-use trit_spatial::Aabb;
+use trit_spatial::{Aabb, Capsule};
 
 fn cube(center: [i64; 3], half: i64) -> Aabb {
     Aabb::new(
@@ -57,4 +57,31 @@ fn geometry_in_another_space_does_not_judge_the_camera() {
     let camera = eye(7, 0, 1_500, 0);
     let report = check_bounded(&[], &[wall], &[], Some(&camera), &CheckConfig::default());
     assert_eq!(report.count(Kind::CameraInside), 0);
+}
+
+#[test]
+fn a_camera_in_a_static_capsule_corner_is_not_inside() {
+    let wall =
+        trit_check::StaticBody::new_capsule(9, 7, Point::new(0, 0, 0), Capsule::new(100, 300));
+    // Inside the envelope (x/z 90 < 100, y 380 < 400), 155 mm from the top
+    // hemisphere: the eye sees air, not the capsule.
+    let camera = eye(7, 90, 380, 90);
+    let report = check_bounded(&[], &[wall], &[], Some(&camera), &CheckConfig::default());
+    assert_eq!(report.count(Kind::CameraInside), 0, "{}", report.summary());
+}
+
+#[test]
+fn a_camera_inside_a_static_capsule_is_reported() {
+    let wall =
+        trit_check::StaticBody::new_capsule(9, 7, Point::new(0, 0, 0), Capsule::new(100, 300));
+    let camera = eye(7, 0, 0, 0);
+    let report = check_bounded(&[], &[wall], &[], Some(&camera), &CheckConfig::default());
+    assert_eq!(report.count(Kind::CameraInside), 1, "{}", report.summary());
+    let finding = report
+        .findings()
+        .iter()
+        .find(|f| f.kind == Kind::CameraInside)
+        .expect("finding");
+    assert_eq!(finding.other, Some(9));
+    assert_eq!(finding.amount_mm, 100, "nearest envelope face is the side");
 }

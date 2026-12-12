@@ -99,6 +99,14 @@ impl Capsule {
         dx * dx + dy * dy + dz * dz <= radius * radius
     }
 
+    /// Whether a point is inside this capsule at `center`.
+    ///
+    /// A point on the surface counts as inside, matching [`Ray::hit`]'s
+    /// `t = 0` when the origin is on the shape.
+    pub fn contains_point(&self, center: [i64; 3], point: [i64; 3]) -> bool {
+        self.overlaps_aabb(center, &Aabb::new(point, point))
+    }
+
     /// Distance along `ray` to the capsule's surface at `center`, or `None`.
     ///
     /// Exact for a vertical capsule: the side is a cylinder clipped to the

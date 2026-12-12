@@ -27,3 +27,10 @@ fn a_box_in_the_rounded_corner_does_not_overlap_the_capsule() {
     let side = Aabb::new([65, 100, -10], [95, 130, 10]);
     assert!(capsule.overlaps_aabb([0, 0, 0], &side));
 }
+
+#[test]
+fn contains_point_follows_the_rounded_cap() {
+    let capsule = Capsule::new(100, 100);
+    assert!(capsule.contains_point([0, 0, 0], [0, 190, 0]));
+    assert!(!capsule.contains_point([0, 0, 0], [90, 190, 0]));
+}
