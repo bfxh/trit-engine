@@ -165,12 +165,16 @@ fn bodies_are_drawn_with_the_asset_the_loop_was_given() {
         .expect("drawn");
 
     assert_eq!(backend.submits, 1);
-    assert_eq!(backend.instances.len(), (ZONES * PER_ZONE) as usize);
+    assert_eq!(
+        backend.instances.len(),
+        (ZONES * PER_ZONE + ZONES) as usize,
+        "64 bodies plus one static wall per zone"
+    );
     assert!(backend.instances.iter().all(|(_, asset)| *asset == 42));
     let ids: std::collections::HashSet<u64> = backend.instances.iter().map(|(id, _)| *id).collect();
     assert_eq!(
         ids.len(),
-        (ZONES * PER_ZONE) as usize,
-        "body ids must be world-wide, not per zone"
+        (ZONES * PER_ZONE + ZONES) as usize,
+        "body and static ids must both be unique"
     );
 }

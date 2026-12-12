@@ -479,3 +479,12 @@ Boot ──► Running ──► Paused
 - **运行时只做复制**：`Runtime` 把 `Body.half_mm` 交给适配器，不参与量化；`trit-swrast` 解码后按三轴投影。渲染层仍不知道 body、tick 或求解器，只知道实例和 hint。
 - **回退保留**：没有 hint 的实例仍按 asset 立方体画，所以手工构造的 `InstanceSpec`、旧后端和超范围盒子行为不变；胶囊分支先判，盒子分支不会截走胶囊。
 - **没破的边**：`trit-world` 不依赖 `trit-check`；`trit-runtime` 的帧循环不调用体检；`trit-check` 不依赖 `trit-sim` / `trit-game`；场景格式、`SceneFrame` 契约、平台乘客规则都未改。
+
+
+## 7.43 M1.107 实际动了什么：L2 的静态几何由 L4 适配器复制进帧
+
+- **不是把物理搬进渲染**：`owned_instances` 仍只读世界的只读视图（`zones()` / `statics()`），把 `Aabb` 折成位置、半长和 hint；`trit-swrast` 仍不知道 `StaticBox`、层、求解器或 tick。
+- **id 是视图命名空间**：body 用世界级 id，static 用 `static_instance_id(zone, id)`。高位的 static 标记让两类实体在同一份 `InstanceView` 列表里不互相覆盖；这不改变物理 id，也不改变场景存档。
+- **第三个形状 kind 是 hint 的扩展，不是新契约**：100 mm 单位的 large box 仍塞在 `flags` 的保留位里，LSSMJ `InstanceView` 没有新字段；不懂 hint 的后端仍只看到变换。
+- **回退仍在**：没有 hint 的超大静态盒仍按 asset 立方体画；平台这种会动的静态体因为 `prev_position = None` 不做插值，画面会跟当前盒子走，而不是伪造上一帧。
+- **没破的边**：`trit-world` 不依赖 `trit-check`；`trit-runtime` 的帧循环不调用体检；`trit-check` 不依赖 `trit-sim` / `trit-game`；场景格式、`SceneFrame` 契约、平台乘客规则都未改。

@@ -307,6 +307,16 @@ pub struct Runtime {
     camera_follow: Option<CameraFollow>,
 }
 
+/// Entity id for a static box in the view.
+///
+/// Bodies use their world-wide ids directly. Static ids are per zone, so the
+/// high bit marks a static and the next 32 bits carry the zone; the low 32 bits
+/// carry the static id. Zone and static ids beyond 32 bits are truncated, which
+/// is far outside the engine's current id ranges.
+pub const fn static_instance_id(zone: u64, id: u64) -> u64 {
+    (1u64 << 63) | ((zone & 0xffff_ffff) << 32) | (id & 0xffff_ffff)
+}
+
 impl Runtime {
     /// Build a loop over `graph`, with the camera anchored at `camera`.
     ///
@@ -1052,7 +1062,11 @@ impl Runtime {
         Ok(outcome)
     }
 
-    /// One instance per body, in zone order, in the world's frame.
+    /// One instance per body, then one per static box, in zone order.
+    ///
+    /// Static boxes carry the frame's default asset; they have no per-entity
+    /// asset yet. Their entity ids are namespaced by [`static_instance_id`], so a
+    /// static box cannot alias a body or a static in another zone.
     fn owned_instances(&self, asset: u64) -> Vec<InstanceSpec> {
         let Some(world) = self
             .scenes
@@ -1062,7 +1076,8 @@ impl Runtime {
             return Vec::new();
         };
         let frame = self.camera.frame;
-        let mut instances = Vec::with_capacity(world.body_count());
+        let static_count: usize = world.zones().iter().map(|zone| zone.statics().len()).sum();
+        let mut instances = Vec::with_capacity(world.body_count() + static_count);
         for body in world.bodies() {
             let at = Vec3Mm::new(body.center_mm[0], body.center_mm[1], body.center_mm[2]);
             let was = Vec3Mm::new(
@@ -1086,6 +1101,22 @@ impl Runtime {
                 prev_position: Some(WorldPos::new(frame, was)),
                 flags,
             });
+        }
+        for zone in world.zones() {
+            for wall in zone.statics() {
+                let aabb = wall.aabb();
+                let centre = aabb.center();
+                let half = [aabb.half(0), aabb.half(1), aabb.half(2)];
+                instances.push(InstanceSpec {
+                    id: static_instance_id(zone.id(), wall.id()),
+                    asset,
+                    position: WorldPos::new(frame, Vec3Mm::new(centre[0], centre[1], centre[2])),
+                    // A static box has no previous pose; the renderer uses the
+                    // current one instead of interpolating a platform's motion.
+                    prev_position: None,
+                    flags: shape_hint::with_box(0, half),
+                });
+            }
         }
         instances
     }

@@ -9,9 +9,10 @@
 //! Two kinds share the payload: a capsule carries radius and cylinder
 //! half-height at 11 bits each, and a box carries three half extents at 7 bits
 //! each. Box dimensions are 20 mm units up to 2540 mm; when any axis is larger,
-//! one coarse bit switches all three to 40 mm units up to 5080 mm. A box beyond
-//! that gets no hint and keeps the backend's fallback, just as an oversize
-//! capsule does.
+//! one coarse bit switches all three to 40 mm units up to 5080 mm. A third kind
+//! carries very large boxes at 100 mm units up to 12 700 mm, so floors and long
+//! walls can still be drawn at their real size. Anything beyond that gets no
+//! hint and keeps the backend's fallback, just as an oversize capsule does.
 //!
 //! A backend that does not understand the hint ignores it. Dimensions are
 //! millimetres, 11 bits each, so the hint covers capsules up to 2047 mm radius
@@ -27,6 +28,8 @@ pub const KIND_MASK: u32 = 0b11 << FLAG_SHIFT;
 pub const KIND_CAPSULE: u32 = 1 << FLAG_SHIFT;
 /// An axis-aligned box: three half extents in [`BOX_UNIT_MM`] units.
 pub const KIND_BOX: u32 = 2 << FLAG_SHIFT;
+/// A large axis-aligned box: three half extents in [`BOX_LARGE_UNIT_MM`] units.
+pub const KIND_BOX_LARGE: u32 = 3 << FLAG_SHIFT;
 /// Bits per dimension.
 pub const DIM_BITS: u32 = 11;
 pub const DIM_MASK: u32 = (1 << DIM_BITS) - 1;
@@ -40,6 +43,9 @@ pub const BOX_MAX_DIM_MM: u32 = BOX_DIM_MASK * BOX_UNIT_MM;
 /// Coarse quantisation, used when any axis exceeds [`BOX_MAX_DIM_MM`].
 pub const BOX_COARSE_UNIT_MM: u32 = 40;
 pub const BOX_COARSE_MAX_DIM_MM: u32 = BOX_DIM_MASK * BOX_COARSE_UNIT_MM;
+/// Very large box quantisation, used beyond [`BOX_COARSE_MAX_DIM_MM`].
+pub const BOX_LARGE_UNIT_MM: u32 = 100;
+pub const BOX_LARGE_MAX_DIM_MM: u32 = BOX_DIM_MASK * BOX_LARGE_UNIT_MM;
 /// The spare 22nd payload bit: all three axes use [`BOX_COARSE_UNIT_MM`].
 pub const BOX_COARSE_BIT: u32 = 1 << 31;
 
@@ -74,16 +80,13 @@ pub fn with_capsule(flags: u32, radius_mm: u32, half_height_mm: u32) -> u32 {
 /// `1..=BOX_DIM_MASK`. Returns `None` for a zero or oversize axis, so a backend
 /// that only knows the fallback draws its own box rather than a smaller lie.
 pub fn box_hint(half_mm: [u32; 3]) -> Option<u32> {
-    let coarse = half_mm.iter().any(|&half| half > BOX_MAX_DIM_MM);
-    let unit = if coarse {
-        BOX_COARSE_UNIT_MM
+    let largest = *half_mm.iter().max()?;
+    let (kind, unit, limit) = if largest <= BOX_MAX_DIM_MM {
+        (KIND_BOX, BOX_UNIT_MM, BOX_MAX_DIM_MM)
+    } else if largest <= BOX_COARSE_MAX_DIM_MM {
+        (KIND_BOX, BOX_COARSE_UNIT_MM, BOX_COARSE_MAX_DIM_MM)
     } else {
-        BOX_UNIT_MM
-    };
-    let limit = if coarse {
-        BOX_COARSE_MAX_DIM_MM
-    } else {
-        BOX_MAX_DIM_MM
+        (KIND_BOX_LARGE, BOX_LARGE_UNIT_MM, BOX_LARGE_MAX_DIM_MM)
     };
     let mut quantised = [0u32; 3];
     for (axis, half) in half_mm.into_iter().enumerate() {
@@ -96,9 +99,9 @@ pub fn box_hint(half_mm: [u32; 3]) -> Option<u32> {
         }
         quantised[axis] = units;
     }
+    let coarse = kind == KIND_BOX && largest > BOX_MAX_DIM_MM;
     Some(
-        KIND_BOX
-            | if coarse { BOX_COARSE_BIT } else { 0 }
+        kind | if coarse { BOX_COARSE_BIT } else { 0 }
             | (quantised[0] << (FLAG_SHIFT + 2))
             | (quantised[1] << (FLAG_SHIFT + 2 + BOX_DIM_BITS))
             | (quantised[2] << (FLAG_SHIFT + 2 + 2 * BOX_DIM_BITS)),
@@ -120,10 +123,13 @@ pub fn with_box(flags: u32, half_mm: [i64; 3]) -> u32 {
 
 /// Read a box hint, if this instance carries one.
 pub fn decode_box(flags: u32) -> Option<[u32; 3]> {
-    if flags & KIND_MASK != KIND_BOX {
+    let kind = flags & KIND_MASK;
+    if kind != KIND_BOX && kind != KIND_BOX_LARGE {
         return None;
     }
-    let unit = if flags & BOX_COARSE_BIT != 0 {
+    let unit = if kind == KIND_BOX_LARGE {
+        BOX_LARGE_UNIT_MM
+    } else if flags & BOX_COARSE_BIT != 0 {
         BOX_COARSE_UNIT_MM
     } else {
         BOX_UNIT_MM
@@ -189,8 +195,8 @@ mod tests {
     #[test]
     fn a_box_outside_the_hint_range_is_not_squeezed() {
         assert_eq!(box_hint([0, 500, 500]), None);
-        assert_eq!(box_hint([500, BOX_COARSE_MAX_DIM_MM + 1, 500]), None);
-        assert_eq!(box_hint([BOX_COARSE_MAX_DIM_MM + 1, 500, 500]), None);
+        assert_eq!(box_hint([500, BOX_LARGE_MAX_DIM_MM + 1, 500]), None);
+        assert_eq!(box_hint([BOX_LARGE_MAX_DIM_MM + 1, 500, 500]), None);
         assert_eq!(decode_box(with_box(0, [500, 20_000, 500])), None);
         assert_eq!(with_box(0, [-1, 500, 500]), 0);
     }
@@ -217,5 +223,16 @@ mod tests {
         let flags = box_hint([5_000, 100, 5_000]).expect("within coarse range");
         assert_ne!(flags & BOX_COARSE_BIT, 0);
         assert_eq!(decode_box(flags), Some([5_000, 120, 5_000]));
+    }
+
+    #[test]
+    fn a_floor_beyond_five_metres_uses_the_hundred_millimetre_kind() {
+        let flags = box_hint([10_000, 250, 10_000]).expect("within large range");
+        assert_eq!(flags & KIND_MASK, KIND_BOX_LARGE);
+        assert_eq!(decode_box(flags), Some([10_000, 300, 10_000]));
+        assert_eq!(
+            decode_box(box_hint([12_700, 100, 12_700]).unwrap()),
+            Some([12_700, 100, 12_700])
+        );
     }
 }

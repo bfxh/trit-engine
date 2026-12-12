@@ -3779,3 +3779,16 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
   - 同一相机下，`[500, 100, 100]` 薄盒的 covered pixels 小于 `[500, 500, 500]` 的一半，证明画面用的是三轴而不是 asset 立方体。
 - **测试账**：默认 **549 → 554**、SQLite **554 → 559**、`crc-soft` **549 → 554**；view-adapter 61 → 65，swrast 20 → 21，world 仍是 89、check 仍是 93。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - **代价与边界**：20/40 mm 量化是给参考光栅看的，不是权威几何；超过 5080 mm 半长的盒子仍没有 hint，回退仍是 asset 立方体。只处理轴对齐盒，旋转、OBB、网格和每实例材质都没有；LSSMJ `InstanceView` 契约未改，仍只借 `flags` 的保留位。
+
+
+#### 5.85 M1.107：静态几何也进帧，地板和墙不再只存在于碰撞世界
+
+- **旧画面**：`Runtime::owned_instances` 只遍历 `world.bodies()`。`World` 的 `StaticBox`（地面、墙、门、平台）只进求解器和体检，不进 `SceneFrame`；一个只有静态几何的场景在画面上是空的。M1.106 把盒子的真实半长送进画面后，这个缺口更明显：尺寸对了，但没有实例可画。
+- **静态实例**：`owned_instances` 在 body 之后按 zone 追加 `zone.statics()`。位置取 `Aabb::center()`，半长取 `Aabb::half(0..2)`，`asset` 用帧默认值（静态体还没有逐实体 asset），`prev_position` 为 `None`（静态体没有上一姿态，移动平台因此不做位姿插值），`flags` 用 `shape_hint::with_box`。
+- **id 命名空间**：body id 是世界级、静态 id 是 zone 级，直接混用会撞。新增 `static_instance_id(zone, id)`：bit 63 标记 static，bit 32..63 放 zone，bit 0..31 放静态 id；两个 zone 的同号静态因此不同。超出 32 位的 zone/id 会被截断，当前 id 范围远小于此。
+- **large box kind**：`shape_hint` 的第三个 kind 用 100 mm 单位、3×7 位，覆盖到 12 700 mm；`box_hint` 按最大轴自动选 20 mm（≤2540）、40 mm coarse（≤5080）或 100 mm large（≤12 700）。地板、长墙这类超过 5 m 半长的静态盒终于有真实尺寸，不再一律回退 asset 立方体。
+- **实测**：
+  - 两个 zone 各一个静态盒（500³ 与 500×100×100），帧里正好两个实例；id 分别等于 `static_instance_id(0, id0)` / `static_instance_id(1, id1)`，`decode_box` 读回真实三轴，asset 是帧默认 42，`prev_transform_m` 为 `None`。
+  - `world_in_loop` 的 8 个 zone 各有一面 200³ 墙：实例数从 64 变成 **72**（64 body + 8 static），id 集合仍有 72 个不同值，asset 全是 42。
+- **测试账**：默认 **554 → 556**、SQLite **559 → 561**、`crc-soft` **554 → 556**；view-adapter 65 → 66，runtime 72 → 73，world 仍是 89、check 仍是 93。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- **边界**：静态体没有逐实体 asset、没有旋转/OBB、没有上一姿态；半长超过 12 700 mm 的静态盒仍无 hint，回退仍是 asset 立方体。静态实例只影响画面，不改变碰撞、平台搬运、`Gate` 或场景格式。

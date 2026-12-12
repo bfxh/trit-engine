@@ -1,0 +1,91 @@
+//! Static geometry is part of the picture, not just the collision world.
+//!
+//! Bodies and statics live in separate id spaces: body ids are world-wide, static
+//! ids are per zone. The frame's entity ids must keep them apart while still
+//! carrying each static box's real half extents to the renderer.
+
+use trit_kernel::prelude::*;
+use trit_runtime::{static_instance_id, Runtime, World};
+use trit_spatial::Aabb;
+use trit_view_adapter::{shape_hint, FrameOutput, SceneFrame, ViewBackend, ViewError};
+
+const FRAME_NS: u64 = 1_000_000_000 / 120;
+
+fn runtime() -> Runtime {
+    let mut frames = FrameGraph::new();
+    let root = frames
+        .add_root("Universe", FrameKind::Universe)
+        .expect("root");
+    let world = frames
+        .add_child(
+            root,
+            "World",
+            FrameKind::Planet,
+            FrameTransform::from_translation(Vec3Mm::ZERO),
+        )
+        .expect("world");
+    Runtime::new(frames, WorldPos::new(world, Vec3Mm::ZERO), 0.022, 89.0).with_fixed_step_hz(120.0)
+}
+
+#[derive(Default)]
+struct Recording {
+    last: Option<SceneFrame>,
+}
+
+impl ViewBackend for Recording {
+    fn submit(&mut self, frame: &SceneFrame) -> Result<FrameOutput, ViewError> {
+        self.last = Some(frame.clone());
+        Ok(FrameOutput {
+            frame_id: frame.frame_id,
+            width: 1,
+            height: 1,
+            pixels_hash: 0,
+            hits: Vec::new(),
+        })
+    }
+}
+
+#[test]
+fn statics_from_every_zone_reach_the_frame_with_distinct_ids() {
+    let mut world = World::new(2_000);
+    let near = world.add_static(0, Aabb::new([-500, -500, -500], [500, 500, 500]));
+    let far = world.add_static(1, Aabb::new([2_500, -100, -100], [3_500, 100, 100]));
+
+    let mut rt = runtime().with_world(world);
+    let mut backend = Recording::default();
+    rt.frame_owned_dt(&mut backend, [0.0; 4], 42, FRAME_NS, |_, _| {})
+        .expect("frame")
+        .expect("drawn");
+
+    let frame = backend.last.expect("submitted frame");
+    assert_eq!(frame.snapshot.instances.len(), 2);
+
+    let near_view = frame
+        .snapshot
+        .instances
+        .iter()
+        .find(|instance| instance.id.get() == static_instance_id(0, near))
+        .expect("zone 0 static");
+    assert_eq!(
+        shape_hint::decode_box(near_view.flags),
+        Some([500, 500, 500])
+    );
+    assert_eq!(near_view.asset.get(), 42, "statics use the frame asset");
+    assert!(
+        near_view.prev_transform_m.is_none(),
+        "statics do not interpolate"
+    );
+
+    let far_view = frame
+        .snapshot
+        .instances
+        .iter()
+        .find(|instance| instance.id.get() == static_instance_id(1, far))
+        .expect("zone 1 static");
+    assert_eq!(
+        shape_hint::decode_box(far_view.flags),
+        Some([500, 100, 100]),
+        "the static's real half extents reach the view"
+    );
+    assert_ne!(near_view.id, far_view.id, "zone ids keep statics distinct");
+}
