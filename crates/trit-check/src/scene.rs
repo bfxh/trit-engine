@@ -148,14 +148,8 @@ impl Scene {
 
     /// World-space box of one body.
     fn world_box(&self, body: &Body) -> Aabb {
-        Aabb::cube(
-            [
-                body.center_mm.x + self.origin_mm.x,
-                body.center_mm.y + self.origin_mm.y,
-                body.center_mm.z + self.origin_mm.z,
-            ],
-            body.half_mm.max(0),
-        )
+        body.aabb()
+            .translated([self.origin_mm.x, self.origin_mm.y, self.origin_mm.z])
     }
 }
 

@@ -6,7 +6,7 @@
 //! same coordinates from being compared as if they shared a space.
 
 use trit_check::{bodies_of, check_world, CheckConfig, Checker, Kind};
-use trit_spatial::Aabb;
+use trit_spatial::{Aabb, Capsule};
 use trit_world::World;
 
 fn cube(center: [i64; 3], half: i64) -> Aabb {
@@ -189,4 +189,36 @@ fn rotating_check_on_an_empty_world_is_quiet() {
     assert_eq!(report.bodies(), 0);
     assert_eq!(checker.zone_checks(), 0);
     assert!(checker.health().is_clean());
+}
+#[test]
+fn the_world_bridge_carries_a_capsule_shape() {
+    // Same corner geometry as the unit test, but the capsule comes from a real
+    // world body: if the bridge folded it into a cube, the envelopes would
+    // overlap by 10 mm and this would report an interpenetration.
+    let mut world = World::new(2_000);
+    world.spawn_capsule_filtered(
+        1,
+        [0, 450, 0],
+        Capsule::new(150, 300),
+        [0, 0, 0],
+        1,
+        1,
+        u16::MAX,
+    );
+    world.spawn(1, cube([220, 80, 220], 80), [0, 0, 0], 1);
+
+    let bodies = bodies_of(&world);
+    let capsule = bodies
+        .iter()
+        .find(|body| body.shape.is_capsule())
+        .expect("the shape was lost at the bridge");
+    assert_eq!(capsule.half_mm, 150);
+    let report = check_world(&world, None, &CheckConfig::default());
+    assert_eq!(
+        report.count(Kind::Interpenetration),
+        0,
+        "{}",
+        report.summary()
+    );
+    assert!(report.is_clean(), "{}", report.summary());
 }

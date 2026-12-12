@@ -400,3 +400,11 @@ Boot ──► Running ──► Paused
 - **不支持的后端可以忽略**：hint 是可选提示，不是新的权威数据。LSSMJ v0.2 的契约没有变，其他 backend 继续画包络；这比在 `SceneFrame` 里塞一个 engine 私有类型更守边界。
 - **低 8 位没有被动过**：`with_capsule` 清掉高 24 位后把低 8 位原样带回，`trit-swrast` 的 hot tint（bit 0）继续有效。位布局写死在适配层，渲染器只读不猜。
 - **没破的边**：`trit-world` 不依赖 `trit-view-adapter`；`trit-swrast` 不依赖 `trit-world`；`trit-game` 仍只依赖 `spatial · world`；LSSMJ 的 `SceneFrame` 契约未改。
+
+## 7.33 M1.97 实际动了什么：形状检查在 L3，窄相位不借求解器
+
+- **`Shape` 来自 L1 几何，不来自 L2**：`trit-check` 只依赖 `trit-spatial` 的 `Capsule` / `Shape`，不依赖 `trit-sim`。检查器的 `capsule_box_depth` / `capsule_capsule_depth` 是自己的实现；如果直接调求解器的私有 helper，求解器算错时体检会跟着一起错，第二双眼睛就没了。
+- **世界桥接只搬数据**：`bodies_of` / `Checker` 从 `trit_world::Body.shape` 复制形状；盒子仍按 `smallest_half` 折成内切立方体（既有限制不变），胶囊保留真半径/半高。世界不知道检查器存在，检查器不回写世界。
+- **包络用于粗筛和地面，形状用于窄相位**：`aabb()` 是胶囊的真包围盒，粗相位、越界、sunk/floating、扫掠粗筛都读它；只有“这两个东西到底叠没叠”才走线段距离。这样不会为了圆角正确而让粗相位漏 pair。
+- **`pass-through` 仍保守**：它问的是“这一 tick 有没有从另一侧穿过去”，扫掠仍按包络；圆角切过薄墙角可能多报一条。重叠判定已经精确，穿模判定仍是保守近似，这个差异写在 §5.75 的缺口里。
+- **没破的边**：`trit-check` 仍不依赖 `trit-sim` / `trit-game`；`trit-world` 仍不依赖 `trit-check`；`trit-runtime` 的帧循环仍不调用体检；`SceneFrame` 契约未改。

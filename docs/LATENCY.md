@@ -3654,3 +3654,17 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
   画面里上下两端是圆的，不是包络盒的直角；`capsule_demo` 输出 `capsule.ppm`（已加 `.gitignore`）。Windows 上三角形数与覆盖像素相同，像素哈希是 `7bfeb1aedf087142`——`f32` 三角函数在两边有末位差，着色跟着差一点，不是形状不同。
 - **测试账**：view-adapter +3（hint 往返/低 8 位保留、超限拒绝、0 半径不是胶囊）、runtime +1（胶囊 body 的 `flags` 到帧里仍是 `(150,300)`，盒子没有 hint）、swrast +1（同一帧的胶囊中段比顶帽宽，证明走的是圆角网格而不是盒子）。默认 **521 → 526**、SQLite **526 → 531**、`crc-soft` **526**。
 - **缺口**：盒子仍按 asset 派生尺寸画，没有真实半长；hint 是渲染提示不是权威形状，后端可忽略；没有旋转、没有近平面裁剪（跨近平面整三角形丢弃）；LSSMJ 的 `InstanceView` 仍未拥有形状，正式契约要等外部仓加字段。
+
+#### 5.75 M1.97：体检也认识胶囊，但保持第二双眼睛
+
+- **形状进检查体，不进求解器**：`trit-check::Body` 多一个 `shape: Shape`，默认 `Box`；`with_capsule` 只换窄相位，不改位置、速度或层。`aabb()` 对盒子仍是 `half_mm` 立方体，对胶囊用 `Capsule::half_extents()` 的真包络；地面、越界、粗相位、扫掠粗筛都读这个包络。
+- **胶囊对盒**：`capsule_box_depth` 把竖直胶囊看成一条线段，算线段到 AABB 的最近距离 `d`，深度是 `radius - d`。包络在圆角外重叠、实际距离仍大于半径时，深度为 0——这正是旧 AABB 体检会误报的角。
+- **胶囊对胶囊**：`capsule_capsule_depth` 只算两个竖直段的水平轴距与 Y 向间隙，再和两半径之和比较。两个胶囊斜着放、包络在 x/z 各叠 50 mm 但轴距 353 mm 时，不再报重叠。
+- **盒子对盒子没变**：仍走 `Aabb::penetration` 的最薄轴；粗相位改成 `contact(eps)` 只做“可能相交”的筛，最终深度仍由原公式给。
+- **world 桥接保留形状**：`bodies_of` / `Checker` 从 `trit_world::Body.shape` 复制 `Shape::Capsule`，盒子仍按 `smallest_half` 折成内切立方体。世界不参与判定，检查器也不回写世界。
+- **实测**（`cargo test -p trit-check`，新增 4 条单元 + 1 条 world 桥接）：
+  - 胶囊与盒子包络在 x/z 各叠 10 mm、圆角最近点 198 mm：旧 AABB 报 10 mm，新窄相位报 0。
+  - 胶囊轴到盒子面 120 mm、半径 150 mm：报 30 mm。
+  - 两胶囊斜放、包络各叠 50 mm、轴距 353 mm：报 0；轴距 250 mm 时报 50 mm。
+- **测试账**：check 74 → 79（+4 胶囊窄相位 +1 world 桥接），默认 **526 → 531**、SQLite **531 → 536**、`crc-soft` **531**。
+- **缺口**：`pass-through` / `static-pass-through` 仍用包络扫掠，圆角切过薄墙的角仍可能保守报；体检的窄相位是独立实现，和 `trit-sim` 的圆角公式不共享代码，二者可能各自漂移（这是有意的第二双眼睛，不是复用）；只支持竖直胶囊，静态几何仍只有盒子。

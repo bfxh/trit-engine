@@ -20,7 +20,9 @@
 //!
 //! Checks, and why each one exists:
 //!
-//! - **interpenetration** — two boxes share volume. Visually the worst of the set:
+//! - **interpenetration** — two bodies share volume. Boxes use the cube overlap;
+//!   capsules use the distance from the vertical segment, so an envelope overlap
+//!   at a rounded corner is not a finding. Visually the worst of the set:
 //!   z-fighting where they meet, and one of them is inside geometry the player
 //!   cannot see, which usually means the spawn or the merge is wrong.
 //! - **static-overlap** — a body shares volume with level geometry instead of
@@ -48,8 +50,9 @@
 //! (`i64`), so a non-finite value cannot be represented in this engine — that class
 //! of bug is ruled out by the type, not by a check. Rotation is also out of scope:
 //! boxes are treated as axis-aligned and symmetric (`half_mm` on all three axes),
-//! matching what the reference rasterizer draws. A rotated mesh needs OBB/SAT and
-//! belongs with the asset that knows its orientation.
+//! matching what the reference rasterizer draws. Capsules are vertical only, the
+//! same contract as the solver. A rotated mesh needs OBB/SAT and belongs with the
+//! asset that knows its orientation.
 //!
 //! Cost is O(n²) over bodies inside one reference space, with an early out on the
 //! x axis. At the scene sizes this engine builds (tens of instances) it is a few
@@ -59,7 +62,7 @@
 
 use std::fmt;
 
-use trit_spatial::{sweep_toi, Aabb, Grid};
+use trit_spatial::{sweep_toi, Aabb, Capsule, Grid, Shape};
 use trit_world::interacts;
 
 mod inspector;
@@ -107,6 +110,8 @@ impl Point {
 /// `space` is an opaque key the caller assigns (a frame id, a zone id, anything
 /// consistent); bodies in different spaces are never compared, because a
 /// camera-relative or frame-local coordinate is meaningless across spaces.
+/// `shape` is a box by default; [`Body::with_capsule`] opts into the rounded
+/// narrow phase.
 #[derive(Clone, Copy, Debug)]
 pub struct Body {
     /// Stable id for reporting.
@@ -117,12 +122,19 @@ pub struct Body {
     pub center_mm: Point,
     /// Centre at the previous simulation step, if the body moved.
     pub prev_center_mm: Option<Point>,
-    /// Half extent, millimetres, assumed equal on all three axes.
+    /// Half extent of the fallback cube, millimetres.
+    ///
+    /// For boxes this is the real half extent. For capsules it is the radius:
+    /// the rounded shape's true envelope comes from [`Body::shape`], and every
+    /// broad phase/ground/bounds test below asks [`Body::aabb`] instead of
+    /// rebuilding a cube from this field.
     pub half_mm: i64,
     /// Collision category bits.
     pub layer: u16,
     /// Collision mask bits: which layers this body reacts to.
     pub mask: u16,
+    /// Collision shape. Defaults to the original cube.
+    pub shape: Shape,
 }
 
 impl Body {
@@ -136,7 +148,16 @@ impl Body {
             half_mm,
             layer: 1,
             mask: u16::MAX,
+            shape: Shape::Box,
         }
+    }
+
+    /// Make this body a vertical capsule. `half_mm` follows the radius, while
+    /// [`Body::aabb`] and the narrow phase use the rounded shape.
+    pub fn with_capsule(mut self, capsule: Capsule) -> Self {
+        self.half_mm = capsule.radius_mm;
+        self.shape = Shape::Capsule(capsule);
+        self
     }
 
     /// Put the body on an explicit collision layer and mask.
@@ -156,18 +177,33 @@ impl Body {
         self
     }
 
-    /// The box this body occupies now.
+    /// The axis-aligned envelope this body occupies now.
     pub fn aabb(&self) -> Aabb {
-        Aabb::cube(
-            [self.center_mm.x, self.center_mm.y, self.center_mm.z],
-            self.half_mm.max(0),
-        )
+        self.aabb_at(self.center_mm)
     }
 
-    /// The box it occupied at the previous step, if it moved.
+    /// The envelope it occupied at the previous step, if it moved.
     pub fn prev_aabb(&self) -> Option<Aabb> {
-        let prev = self.prev_center_mm?;
-        Some(Aabb::cube([prev.x, prev.y, prev.z], self.half_mm.max(0)))
+        self.prev_center_mm.map(|prev| self.aabb_at(prev))
+    }
+
+    fn aabb_at(&self, center: Point) -> Aabb {
+        let at = [center.x, center.y, center.z];
+        match self.shape {
+            Shape::Box => Aabb::cube(at, self.half_mm.max(0)),
+            Shape::Capsule(capsule) => capsule.aabb(at),
+        }
+    }
+
+    /// Bottom of the real envelope, for the ground checks.
+    fn bottom_mm(&self) -> i64 {
+        self.aabb().min[1]
+    }
+
+    /// The widest half extent, for the tunneling threshold.
+    fn widest_half_mm(&self) -> i64 {
+        let aabb = self.aabb();
+        aabb.half(0).max(aabb.half(1)).max(aabb.half(2))
     }
 }
 
@@ -177,7 +213,7 @@ impl Body {
 /// invisible — the scene was "clean" because nothing else was near it. Level
 /// geometry is not a body: it has no mass, no velocity and no tick, and it is
 /// three-axis (a 100 mm-thick door is not a cube), which is why it does not go
-/// through [`Body`] and its cube-only narrow phase.
+/// through [`Body`] and its body-shaped narrow phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StaticBody {
     /// Stable id for reporting, from the owner of the geometry.
@@ -684,8 +720,9 @@ pub fn check(bodies: &[Body], camera: Option<&Camera>, config: &CheckConfig) -> 
 /// Geometry gets its own two kinds ([`Kind::StaticOverlap`],
 /// [`Kind::StaticPassThrough`]) rather than being mixed into the body pair checks:
 /// the narrow phase is different (a static keeps its three half extents, a body
-/// is a cube), the failure means something different, and a caller reading
-/// `interpenetration x0` should not have to wonder whether walls were included.
+/// is a cube or a vertical capsule), the failure means something different, and a
+/// caller reading `interpenetration x0` should not have to wonder whether walls
+/// were included.
 pub fn check_with(
     bodies: &[Body],
     statics: &[StaticBody],
@@ -721,7 +758,7 @@ pub fn check_bounded(
     };
 
     for body in bodies {
-        let bottom = body.center_mm.y - body.half_mm;
+        let bottom = body.bottom_mm();
         let ground = config.ground_mm;
         if bottom < ground - config.sunk_eps_mm {
             push(
@@ -754,7 +791,7 @@ pub fn check_bounded(
                 body.center_mm.z - prev.z,
             );
             let moved = delta.max_abs();
-            let tunnel_limit = config.tunnel_widths.max(1) * body.half_mm.max(1) * 2;
+            let tunnel_limit = config.tunnel_widths.max(1) * body.widest_half_mm().max(1) * 2;
             if moved > tunnel_limit {
                 push(
                     &mut report,
@@ -836,19 +873,11 @@ pub fn check_bounded(
                 continue;
             }
             report.tested_pairs += 1;
-            let reach = a.half_mm + b.half_mm - config.overlap_eps_mm;
-            let dx = (a.center_mm.x - b.center_mm.x).abs();
-            if dx >= reach {
+            let (a_box, b_box) = (a.aabb(), b.aabb());
+            if a_box.contact(&b_box, config.overlap_eps_mm).is_none() {
                 continue;
             }
-            let dy = (a.center_mm.y - b.center_mm.y).abs();
-            let dz = (a.center_mm.z - b.center_mm.z).abs();
-            if dy >= reach || dz >= reach {
-                continue;
-            }
-            // All three axes overlap; the smallest overlap is how deep they
-            // interpenetrate and which way they would have to move to separate.
-            let depth = (reach - dx).min(reach - dy).min(reach - dz) + config.overlap_eps_mm;
+            let depth = pair_depth(a, b, &a_box, &b_box);
             if depth > config.overlap_eps_mm {
                 push(
                     &mut report,
@@ -879,15 +908,9 @@ pub fn check_bounded(
             (None, None) => continue,
         };
         let Some(prev) = prev else { continue };
-        let start = Aabb::cube([prev.x, prev.y, prev.z], mover.half_mm);
-        let now = Aabb::cube(
-            [mover.center_mm.x, mover.center_mm.y, mover.center_mm.z],
-            mover.half_mm,
-        );
-        let target = Aabb::cube(
-            [other.center_mm.x, other.center_mm.y, other.center_mm.z],
-            other.half_mm,
-        );
+        let start = mover.aabb_at(prev);
+        let now = mover.aabb();
+        let target = other.aabb();
         // Both ends overlapping is the interpenetration case, already reported;
         // starting inside the other body is not a crossing either.
         if start.overlaps(&target) || now.overlaps(&target) {
@@ -923,7 +946,6 @@ pub fn check_bounded(
     // here would cost more than the loop it replaces (the crossover measured for
     // bodies was ~700, §5.43, and geometry is an order of magnitude smaller).
     for body in bodies {
-        let now = body.aabb();
         for geometry in statics {
             if geometry.space != body.space
                 || !interacts(body.layer, body.mask, geometry.layer, geometry.mask)
@@ -931,7 +953,7 @@ pub fn check_bounded(
                 continue;
             }
             report.static_pairs += 1;
-            let depth = now.penetration(&geometry.aabb);
+            let depth = body_aabb_depth(body, &geometry.aabb);
             if depth > config.overlap_eps_mm {
                 push(
                     &mut report,
@@ -1018,16 +1040,88 @@ pub fn check_bounded(
     report
 }
 
+/// Overlap depth for a pair, using the rounded shape when either side is a
+/// capsule. A positive number is millimetres of shared volume; zero means the
+/// envelopes touch or are apart.
+fn pair_depth(a: &Body, b: &Body, a_box: &Aabb, b_box: &Aabb) -> i64 {
+    match (a.shape, b.shape) {
+        (Shape::Box, Shape::Box) => a_box.penetration(b_box),
+        (Shape::Capsule(capsule), Shape::Box) => capsule_box_depth(a.center_mm, capsule, b_box),
+        (Shape::Box, Shape::Capsule(capsule)) => capsule_box_depth(b.center_mm, capsule, a_box),
+        (Shape::Capsule(a_capsule), Shape::Capsule(b_capsule)) => {
+            capsule_capsule_depth(a.center_mm, a_capsule, b.center_mm, b_capsule)
+        }
+    }
+}
+
+/// Overlap depth between one body and a static box.
+fn body_aabb_depth(body: &Body, boxed: &Aabb) -> i64 {
+    match body.shape {
+        Shape::Box => body.aabb().penetration(boxed),
+        Shape::Capsule(capsule) => capsule_box_depth(body.center_mm, capsule, boxed),
+    }
+}
+
+/// Distance from a vertical capsule segment to an axis-aligned box, turned into
+/// overlap depth. When the segment itself enters the box the distance is zero
+/// and the reported depth is only the radius: the checker wants a signal and a
+/// relative severity, not a minimum translation vector.
+fn capsule_box_depth(center: Point, capsule: Capsule, boxed: &Aabb) -> i64 {
+    let dx = axis_gap(center.x, boxed.min[0], boxed.max[0]) as f64;
+    let dz = axis_gap(center.z, boxed.min[2], boxed.max[2]) as f64;
+    let low = center.y - capsule.half_height_mm;
+    let high = center.y + capsule.half_height_mm;
+    let dy = if high < boxed.min[1] {
+        (boxed.min[1] - high) as f64
+    } else if low > boxed.max[1] {
+        (low - boxed.max[1]) as f64
+    } else {
+        0.0
+    };
+    let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+    depth_from(distance, capsule.radius_mm as f64)
+}
+
+/// Two vertical capsules: horizontal axis distance plus the gap between their
+/// cylinder segments, compared with the two radii.
+fn capsule_capsule_depth(a_center: Point, a: Capsule, b_center: Point, b: Capsule) -> i64 {
+    let dx = (a_center.x - b_center.x) as f64;
+    let dz = (a_center.z - b_center.z) as f64;
+    let a_low = a_center.y - a.half_height_mm;
+    let a_high = a_center.y + a.half_height_mm;
+    let b_low = b_center.y - b.half_height_mm;
+    let b_high = b_center.y + b.half_height_mm;
+    let gap_y = (b_low - a_high).max(a_low - b_high).max(0) as f64;
+    let distance = (dx * dx + dz * dz + gap_y * gap_y).sqrt();
+    depth_from(distance, (a.radius_mm + b.radius_mm) as f64)
+}
+
+fn axis_gap(value: i64, min: i64, max: i64) -> i64 {
+    if value < min {
+        min - value
+    } else if value > max {
+        value - max
+    } else {
+        0
+    }
+}
+
+fn depth_from(distance: f64, reach: f64) -> i64 {
+    let depth = reach - distance;
+    if depth <= 0.0 {
+        0
+    } else {
+        depth.floor() as i64
+    }
+}
+
 /// Pairs whose swept volumes share a cell. Same grid as the static phase, but
 /// built on the union of each body's previous and current box.
 fn swept_pairs(bodies: &[Body], config: &CheckConfig) -> Vec<(usize, usize)> {
     let swept = |body: &Body| -> Aabb {
-        let now = Aabb::cube(
-            [body.center_mm.x, body.center_mm.y, body.center_mm.z],
-            body.half_mm.max(0),
-        );
+        let now = body.aabb();
         match body.prev_center_mm {
-            Some(prev) => now.union(&Aabb::cube([prev.x, prev.y, prev.z], body.half_mm.max(0))),
+            Some(prev) => now.union(&body.aabb_at(prev)),
             None => now,
         }
     };
@@ -1088,13 +1182,15 @@ fn candidate_pairs(
         return pairs;
     }
 
-    let widest = bodies.iter().map(|b| b.half_mm).max().unwrap_or(1).max(1);
+    let widest = bodies
+        .iter()
+        .map(Body::widest_half_mm)
+        .max()
+        .unwrap_or(1)
+        .max(1);
     let mut grid = Grid::new(widest * 2);
     for body in bodies {
-        grid.insert(Aabb::cube(
-            [body.center_mm.x, body.center_mm.y, body.center_mm.z],
-            body.half_mm.max(0),
-        ));
+        grid.insert(body.aabb());
     }
     // Cross-space pairs never reach the grid: count them arithmetically so the
     // number means the same thing whichever broad phase ran.
@@ -1169,6 +1265,92 @@ mod tests {
         assert_eq!(finding.id, 1);
         assert_eq!(finding.other, Some(2));
         assert_eq!(finding.amount_mm, 400);
+    }
+
+    fn capsule(id: u64, x: i64, y: i64, z: i64, radius: i64, half_height: i64) -> Body {
+        Body::new(id, 1, Point::new(x, y, z), radius)
+            .with_capsule(Capsule::new(radius, half_height))
+    }
+
+    #[test]
+    fn a_capsule_does_not_overlap_a_box_at_its_rounded_corner() {
+        // The capsule envelope and the box envelope share 10 mm in x and z, so
+        // the old cube-only check would report an interpenetration. The actual
+        // closest point on the capsule axis is 198 mm away — more than the
+        // 150 mm radius.
+        let bodies = [capsule(1, 0, 450, 0, 150, 300), cube(2, 220, 80, 220, 80)];
+        assert!(bodies[0].aabb().overlaps(&bodies[1].aabb()));
+        let report = check(&bodies, None, &CheckConfig::default());
+        assert_eq!(
+            report.count(Kind::Interpenetration),
+            0,
+            "{}",
+            report.summary()
+        );
+        assert!(report.is_clean(), "{}", report.summary());
+    }
+
+    #[test]
+    fn a_capsule_reports_the_rounded_overlap_it_really_has() {
+        // Axis at x=0, box starts at x=120: 30 mm inside the radius. The box is
+        // on the ground and so is the capsule, so the pair is the only finding.
+        let bodies = [capsule(1, 0, 450, 0, 150, 300), cube(2, 200, 80, 0, 80)];
+        let report = check(&bodies, None, &CheckConfig::default());
+        assert_eq!(
+            report.count(Kind::Interpenetration),
+            1,
+            "{}",
+            report.summary()
+        );
+        assert_eq!(report.findings()[0].amount_mm, 30);
+
+        // The same geometry as level geometry: the corner is a false positive,
+        // the face is a real 30 mm overlap, and neither goes through the body
+        // pair path.
+        let corner = StaticBody::new(9, 1, Aabb::new([140, 0, 140], [300, 160, 300]));
+        let report = check_with(&bodies[..1], &[corner], None, &CheckConfig::default());
+        assert_eq!(report.count(Kind::StaticOverlap), 0, "{}", report.summary());
+
+        let face = StaticBody::new(9, 1, Aabb::new([120, 0, -80], [280, 160, 80]));
+        let report = check_with(&bodies[..1], &[face], None, &CheckConfig::default());
+        assert_eq!(report.count(Kind::StaticOverlap), 1, "{}", report.summary());
+        assert_eq!(report.findings()[0].amount_mm, 30);
+    }
+
+    #[test]
+    fn two_capsules_can_have_overlapping_envelopes_without_touching() {
+        // Diagonal axes: 353 mm apart, radii sum 300. The envelopes still share
+        // 50 mm in x and z, which is exactly the false positive being removed.
+        let bodies = [
+            capsule(1, 0, 450, 0, 150, 300),
+            capsule(2, 250, 450, 250, 150, 300),
+        ];
+        assert!(bodies[0].aabb().overlaps(&bodies[1].aabb()));
+        let report = check(&bodies, None, &CheckConfig::default());
+        assert_eq!(
+            report.count(Kind::Interpenetration),
+            0,
+            "{}",
+            report.summary()
+        );
+        assert!(report.is_clean(), "{}", report.summary());
+    }
+
+    #[test]
+    fn two_capsules_report_the_segment_gap_they_close() {
+        // Axes 250 mm apart, radii 150 each: 50 mm of real overlap.
+        let bodies = [
+            capsule(1, 0, 450, 0, 150, 300),
+            capsule(2, 250, 450, 0, 150, 300),
+        ];
+        let report = check(&bodies, None, &CheckConfig::default());
+        assert_eq!(
+            report.count(Kind::Interpenetration),
+            1,
+            "{}",
+            report.summary()
+        );
+        assert_eq!(report.findings()[0].amount_mm, 50);
     }
 
     #[test]

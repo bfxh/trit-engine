@@ -25,13 +25,12 @@
 //!
 //! - **Zone ids become spaces.** A body's `space` is its zone, so two zones at the
 //!   same coordinates are counted as cross-space pairs, not interpenetration.
-//! - **`trit-check` is cube-only.** A world body carries three half-extents; the
-//!   adapter keeps the smallest one, so a thin slab is checked as the cube that
-//!   fits inside it. That under-reports an overlap rather than inventing one, and
-//!   it is a real limitation, not a rounding detail. Level geometry does **not**
-//!   go through that folding (M1.76): a static keeps its own box, because a
-//!   100 mm door would otherwise be checked as a 50 mm cube and every body inside
-//!   it would be missed.
+//! - **Boxes are folded, capsules are not.** A world box carries three half-extents;
+//!   the adapter keeps the smallest one, so a thin slab is checked as the cube that
+//!   fits inside it. That under-reports a box overlap rather than inventing one.
+//!   A capsule keeps its `Shape::Capsule`, and the narrow phase uses the rounded
+//!   segment instead of the envelope. Level geometry does **not** go through the
+//!   box folding (M1.76): a static keeps its own three-axis box.
 
 use trit_world::{World, WorldSet, Zone, ZoneSolve};
 
@@ -402,6 +401,9 @@ fn push_zone(zone: &Zone, out: &mut Vec<Body>) {
         let center = Point::new(body.center_mm[0], body.center_mm[1], body.center_mm[2]);
         let mut checked = Body::new(body.id, zone.id(), center, smallest_half(body.half_mm))
             .with_filter(body.layer, body.mask);
+        if let Some(capsule) = body.shape.capsule() {
+            checked = checked.with_capsule(capsule);
+        }
         if body.prev_center_mm != body.center_mm {
             checked = checked.moved_from(Point::new(
                 body.prev_center_mm[0],
