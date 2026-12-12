@@ -4,9 +4,10 @@
 //!
 //! Canonical view types live in `lssmj-view` (LSSMJ). This crate only maps
 //! kernel `WorldPos` to camera-relative `InstanceView` and builds
-//! `SceneFrame`; it must not define a second view contract. Because v0.2 has no
-//! shape slot, [`shape_hint`] packs an optional capsule or box into reserved
-//! `flags` bits; a backend that does not understand it still sees the envelope.
+//! `SceneFrame`; it must not define a second view contract. Since `view-api/1`
+//! the exact box / capsule is carried in [`InstanceView::shape`]. The legacy
+//! [`shape_hint`] bits in `flags` are still populated for backends that have not
+//! moved to the shape slot, but the shape slot wins when both are present.
 //!
 //! Boundary:
 //! - engine owns `WorldSnapshot`, tick, physics, replay hash;
@@ -33,8 +34,8 @@ pub use camera_feel::{
 };
 pub use lssmj_view::{
     interpolate, AssetId, CameraState, EntityId, FrameOutput, HitEntry, InputEvent, InputKind,
-    InstanceView, PointerSample, SceneFrame, UiItem, ViewBackend, ViewError, ViewSnapshot,
-    VIEW_API_VERSION,
+    InstanceView, PointerSample, SceneFrame, ShapeView, UiItem, ViewBackend, ViewError,
+    ViewSnapshot, VIEW_API_VERSION,
 };
 pub use predict::{PosePredictor, PoseSample, PredictionPolicy};
 pub use predict_eval::{
@@ -244,6 +245,54 @@ fn wrap_deg(deg: f32) -> f32 {
     }
 }
 
+/// Exact shape in engine millimetres, before conversion to the view contract.
+///
+/// Kept integral so [`InstanceSpec`] stays `Eq` and no precision is lost before
+/// the adapter converts to metres. `Box` half extents and `Capsule` radius /
+/// segment half-height must be positive (capsule half-height may be zero for a
+/// sphere); the adapter rejects anything else instead of emitting an invalid
+/// frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShapeSpec {
+    /// Axis-aligned box half extents, millimetres.
+    Box { half_mm: [i64; 3] },
+    /// Vertical capsule radius and segment half-height, millimetres.
+    Capsule { radius_mm: i64, half_height_mm: i64 },
+}
+
+impl ShapeSpec {
+    /// Whether the dimensions can describe a real shape.
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Box { half_mm } => half_mm.iter().all(|half| *half > 0),
+            Self::Capsule {
+                radius_mm,
+                half_height_mm,
+            } => *radius_mm > 0 && *half_height_mm >= 0,
+        }
+    }
+
+    /// Converts to the view contract's exact metre representation.
+    pub fn to_view(self) -> ShapeView {
+        match self {
+            Self::Box { half_mm } => ShapeView::Box {
+                half_m: [
+                    half_mm[0] as f32 / 1_000.0,
+                    half_mm[1] as f32 / 1_000.0,
+                    half_mm[2] as f32 / 1_000.0,
+                ],
+            },
+            Self::Capsule {
+                radius_mm,
+                half_height_mm,
+            } => ShapeView::Capsule {
+                radius_m: radius_mm as f32 / 1_000.0,
+                half_height_m: half_height_mm as f32 / 1_000.0,
+            },
+        }
+    }
+}
+
 /// Engine-side instance input before it is made camera-relative.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InstanceSpec {
@@ -251,8 +300,10 @@ pub struct InstanceSpec {
     pub asset: u64,
     pub position: WorldPos,
     pub prev_position: Option<WorldPos>,
-    /// Backend flags. [`shape_hint`] reserves bits 8..32 for an optional shape;
-    /// bits 0..8 stay free.
+    /// Exact shape, or `None` to keep the legacy asset/envelope path.
+    pub shape: Option<ShapeSpec>,
+    /// Backend flags. [`shape_hint`] still reserves bits 8..32 for the legacy
+    /// quantized fallback; bits 0..8 stay free.
     pub flags: u32,
 }
 
@@ -263,6 +314,8 @@ pub enum AdapterError {
     FrameIdExhausted,
     /// Camera pose is non-finite or the lens is unusable.
     InvalidPose(CameraPose),
+    /// A shape dimension is zero, negative, or otherwise unusable.
+    InvalidShape(ShapeSpec),
 }
 
 impl fmt::Display for AdapterError {
@@ -272,6 +325,7 @@ impl fmt::Display for AdapterError {
             Self::View(error) => write!(f, "view: {error}"),
             Self::FrameIdExhausted => f.write_str("view frame id exhausted"),
             Self::InvalidPose(pose) => write!(f, "invalid camera pose: {pose:?}"),
+            Self::InvalidShape(shape) => write!(f, "invalid instance shape: {shape:?}"),
         }
     }
 }
@@ -283,6 +337,7 @@ impl Error for AdapterError {
             Self::View(error) => Some(error),
             Self::FrameIdExhausted => None,
             Self::InvalidPose(_) => None,
+            Self::InvalidShape(_) => None,
         }
     }
 }
@@ -336,11 +391,17 @@ impl ViewAdapter {
                 Some(previous) => Some(self.graph.render_relative(camera, previous)?),
                 None => None,
             };
+            let shape = match spec.shape {
+                Some(shape) if shape.is_valid() => Some(shape.to_view()),
+                Some(shape) => return Err(AdapterError::InvalidShape(shape)),
+                None => None,
+            };
             views.push(InstanceView {
                 id: EntityId::new(spec.id),
                 asset: AssetId::new(spec.asset),
                 transform_m,
                 prev_transform_m,
+                shape,
                 flags: spec.flags,
             });
         }
@@ -586,6 +647,7 @@ mod tests {
             asset: 7,
             position: WorldPos::new(planet, Vec3Mm::new(1_000, 2_000, 3_000)),
             prev_position: prev.then(|| WorldPos::new(planet, Vec3Mm::new(-1_000, -2_000, -3_000))),
+            shape: None,
             flags: 0b101,
         }
     }
@@ -608,6 +670,64 @@ mod tests {
         assert_eq!(snapshot.instances.len(), 1);
         approx(snapshot.instances[0].transform_m, [101.0, 2.0, 3.0]);
         assert_eq!(snapshot.instances[0].prev_transform_m, None);
+    }
+
+    #[test]
+    fn exact_shape_slot_carries_dimensions_past_the_legacy_hint_ceiling() {
+        let (graph, system, planet) = graph();
+        let adapter = ViewAdapter::new(graph);
+        let mut boxed = spec(planet, false);
+        boxed.shape = Some(ShapeSpec::Box {
+            half_mm: [20_000, 500, 500],
+        });
+        let mut capsule = spec(planet, false);
+        capsule.id = 43;
+        capsule.shape = Some(ShapeSpec::Capsule {
+            radius_mm: 4_000,
+            half_height_mm: 12_000,
+        });
+
+        let snapshot = adapter
+            .build_snapshot(
+                Tick(9),
+                WorldPos::new(system, Vec3Mm::ZERO),
+                CameraPose::default(),
+                &[boxed, capsule],
+            )
+            .unwrap();
+
+        assert_eq!(
+            snapshot.instances[0].shape,
+            Some(ShapeView::Box {
+                half_m: [20.0, 0.5, 0.5]
+            })
+        );
+        assert_eq!(
+            snapshot.instances[1].shape,
+            Some(ShapeView::Capsule {
+                radius_m: 4.0,
+                half_height_m: 12.0
+            })
+        );
+    }
+
+    #[test]
+    fn invalid_shape_is_rejected_before_a_frame_is_built() {
+        let (graph, system, planet) = graph();
+        let adapter = ViewAdapter::new(graph);
+        let mut bad = spec(planet, false);
+        bad.shape = Some(ShapeSpec::Box {
+            half_mm: [1_000, 0, 1_000],
+        });
+        let error = adapter
+            .build_snapshot(
+                Tick(9),
+                WorldPos::new(system, Vec3Mm::ZERO),
+                CameraPose::default(),
+                &[bad],
+            )
+            .unwrap_err();
+        assert!(matches!(error, AdapterError::InvalidShape(_)));
     }
 
     #[test]

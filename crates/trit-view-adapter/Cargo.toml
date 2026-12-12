@@ -10,10 +10,10 @@ description = "D-03 view adapter: engine -> LSSMJ lssmj-view contract and golden
 
 [dependencies]
 trit-kernel = { workspace = true }
-# Pinned to tag lssmj-view-v0.2.0 (commit a78f500). v0.2.0 adds the additive
-# `PointerSample` / `ViewBackend::latest_pointer` channel used by the
-# late-latched camera. Tag is mutable; rev is the immutable pin. Do not replace
-# with a machine-local path.
+# Pinned to tag lssmj-view-v1.0.0 (commit fe31001). view-api/1 adds the formal
+# `InstanceView::shape` slot for exact boxes/capsules; `flags` hints remain as a
+# legacy fallback. Tag is mutable; rev is the immutable pin. Do not replace with
+# a machine-local path.
 # LSSMJ 是公开仓库，所以走 https：CI 与任何新机器都能匿名拉取，不需要 SSH 私钥、host key 或 deploy key。
 # 本机若全局配了 url."git@github.com:".insteadOf = https://github.com/，git 会把它改回 ssh，同样可用。
-lssmj-view = { git = "https://github.com/bfxh/LSSMJ.git", rev = "a78f5001a0a6c3e59f60fb0ac9cf09e56d6f9a1b" }
+lssmj-view = { git = "https://github.com/bfxh/LSSMJ.git", rev = "fe31001457b132c5aa1a53efe03f5d9d3df341c8" }

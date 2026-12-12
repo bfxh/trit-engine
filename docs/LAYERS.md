@@ -397,7 +397,7 @@ Boot ──► Running ──► Paused
 
 - **hint 属于 L1 的适配层**：`shape_hint` 只定义“怎样把形状塞进已有的 `flags`”，不定义 body、不做碰撞、不认识玩家。`trit-runtime` 是唯一把 `Body.shape` 翻成 hint 的地方；`trit-swrast` 是唯一解释 hint 的地方。
 - **渲染器仍不知道 `Body`**：`trit-swrast` 只看到 `SceneFrame` 和 flags；它没有 `World`、没有 tick、没有 `Shape` 类型。它把 hint 解码成自己的三角形网格，和盒子路径一样只写像素。
-- **不支持的后端可以忽略**：hint 是可选提示，不是新的权威数据。LSSMJ v0.2 的契约没有变，其他 backend 继续画包络；这比在 `SceneFrame` 里塞一个 engine 私有类型更守边界。
+- **不支持的后端可以忽略**：hint 是可选提示，不是新的权威数据。LSSMJ v0.2 的契约当时没有变（M1.111 已加正式形状槽，见 §7.47），其他 backend 继续画包络；这比在 `SceneFrame` 里塞一个 engine 私有类型更守边界。
 - **低 8 位没有被动过**：`with_capsule` 清掉高 24 位后把低 8 位原样带回，`trit-swrast` 的 hot tint（bit 0）继续有效。位布局写死在适配层，渲染器只读不猜。
 - **没破的边**：`trit-world` 不依赖 `trit-view-adapter`；`trit-swrast` 不依赖 `trit-world`；`trit-game` 仍只依赖 `spatial · world`；LSSMJ 的 `SceneFrame` 契约未改。
 
@@ -474,7 +474,7 @@ Boot ──► Running ──► Paused
 
 ## 7.42 M1.106 实际动了什么：盒子尺寸仍由 L1 适配器借 flags 表达
 
-- **不新增视图契约**：LSSMJ v0.2 仍没有形状槽，`shape_hint` 继续用 `flags` 的 8..32 位。盒子是 kind 2、胶囊是 kind 1，kind 位互斥；低 8 位仍是后端自己的。
+- **不新增视图契约（当时）**：LSSMJ v0.2 仍没有形状槽，`shape_hint` 继续用 `flags` 的 8..32 位；M1.111 已把形状槽加进 `view-api/1`，见 §7.47。盒子是 kind 2、胶囊是 kind 1，kind 位互斥；低 8 位仍是后端自己的。
 - **精度换覆盖**：3×7 位放三个半长，细档 20 mm 到 2540 mm，coarse 位切 40 mm 到 5080 mm。它是有损提示，不是引擎的碰撞尺寸；超范围或不足半个单位的盒子宁可不写，也不画一个更小的谎。
 - **运行时只做复制**：`Runtime` 把 `Body.half_mm` 交给适配器，不参与量化；`trit-swrast` 解码后按三轴投影。渲染层仍不知道 body、tick 或求解器，只知道实例和 hint。
 - **回退保留**：没有 hint 的实例仍按 asset 立方体画，所以手工构造的 `InstanceSpec`、旧后端和超范围盒子行为不变；胶囊分支先判，盒子分支不会截走胶囊。
@@ -514,3 +514,11 @@ Boot ──► Running ──► Paused
 - **没有新依赖，也没有新契约**：`trit-runtime` 仍只依赖 `trit-world` 与既有层；`SceneFrame`、LSSMJ `InstanceView`、场景格式和 `Gate` 都未改。`PackMeta` 不是渲染数据，`trit-swrast` 看不到它。
 - **回退规则写在 L2**：场景数变化时由 `scene_files_for` 生成默认路径，运行时不做文件名推断；裸循环用 `PackMeta::new("runtime")`，未知资源仍由 `save_package` 拒绝。
 - **没破的边**：`LevelPack` 仍只依赖 `trit-world`；`trit-world` 不依赖 `trit-runtime` / 渲染；`trit-runtime` 不依赖 `trit-check`；包保存仍不复制资源文件。
+
+## 7.47 M1.111 实际动了什么：形状槽属于 LSSMJ 契约，L4 只做整数毫米到米的适配
+
+- **契约归 LSSMJ，不归引擎**：`ShapeView` 与 `InstanceView::shape` 定义在 `lssmj-view`，引擎只 re-export 和使用。`trit-view-adapter` 不复制一份“引擎版形状契约”，`trit-swrast` 也只认 `lssmj-view` 的类型。形状槽从 `view-api/0` 升到 `view-api/1` 是外部仓的 major 变更，引擎两处 pin 同步到 `fe31001`（tag `lssmj-view-v1.0.0`）。
+- **权威尺寸仍是整数毫米**：`ShapeSpec` 用 `i64` 毫米，`InstanceSpec` 保持 `Eq`，适配器在 `build_snapshot` 才换算成 `f32` 米。这样求解器、场景文件、`Body.half_mm` 与画面共享同一组整数来源，不在 L4 先把尺寸量化一次。非法形状在适配器边界就被拒，不会生成一个 `SceneFrame::validate` 才发现的帧。
+- **旧 hint 降级为兼容层**：`shape_hint` 仍写 `flags` 的 8..32 位，因为可能还有只懂 view-api/0 的后端。`trit-swrast` 先读形状槽，`None` 才解码 hint；两者冲突时槽胜出。这不是“双权威”：槽是权威，hint 是回退。
+- **静态体只多一个字段**：`owned_instances` 给静态盒填 `ShapeSpec::Box`，不解算器、不改 `StaticBox`、不改场景格式。静态体仍只有盒，没有静态胶囊。
+- **没破的边**：`trit-world` 不依赖 `trit-check`；`trit-runtime` 的帧循环不调用体检；`trit-check` 不依赖 `trit-sim` / `trit-game`；`trit-swrast` 仍只认 `SceneFrame`，不知道 body、zone 或 tick。盒/胶囊仍轴对齐、胶囊仍竖直，没有旋转/OBB。

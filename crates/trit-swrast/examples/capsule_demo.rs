@@ -39,6 +39,7 @@ fn main() {
         asset: 7,
         position: WorldPos::new(world, Vec3Mm::new(0, 0, 8_000)),
         prev_position: None,
+        shape: None,
         flags: shape_hint::with_capsule(0, 400, 1_200),
     };
     let snapshot = adapter

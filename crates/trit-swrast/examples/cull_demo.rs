@@ -67,6 +67,7 @@ fn field(frame: FrameId, count: u64) -> Vec<InstanceSpec> {
                 asset: i,
                 position: WorldPos::new(frame, Vec3Mm::new(x, y, z)),
                 prev_position: None,
+                shape: None,
                 flags: 0,
             }
         })

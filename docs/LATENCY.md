@@ -104,7 +104,7 @@ M1.15 验收：
 
 ## 5.2 M1.17 落地情况
 
-契约（LSSMJ `lssmj-view` v0.2.0，rev `a78f500`）：
+契约（LSSMJ `lssmj-view` v0.2.0，rev `a78f500`；M1.111 起升级到 `view-api/1`，见 §5.89）：
 
 - `PointerSample { sample_ns, dx_px, dy_px }`：设备产生的最新位移，带单调时间戳。
 - `ViewBackend::latest_pointer() -> Option<PointerSample>`：默认返回 `None`，
@@ -943,7 +943,7 @@ demo 的合成设备模型同时改了一处：只在**确实会跑 tick** 的�
 数字**对**，不能证明这些数字**有意义**——投影错了、深度反了、插值没生效，哈希照样稳定。
 
 先说清楚一件事：**"接真实 LSSMJ 后端"在这个 pin 上不存在**。`lssmj-view` 依赖的提交
-（`a78f500`，tag `lssmj-view-v0.2.0`）里只有 `conv-core` 和 `lssmj-view` 两个 crate，
+（`a78f500`，tag `lssmj-view-v0.2.0`；M1.111 的契约在 `fe31001` / `lssmj-view-v1.0.0`）里只有 `conv-core` 和 `lssmj-view` 两个 crate，
 `lssmj-view` 就是那份契约本身（`ViewBackend` / `SceneFrame` / `FrameOutput`），没有任何渲染器
 或交换链可接。所以这一步只能自己写一个。
 
@@ -3830,3 +3830,17 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
   - `save_set` 的未知静态 asset 99 在任何目录创建之前被拒；场景数从 1 改成 2 时 manifest 写 `scene scenes/scene-000.trit` / `001.trit`。
 - **测试账**：默认 **560 → 565**、SQLite **565 → 570**、`crc-soft` **560 → 565**；world 92 → 95（关卡包 11 → 14），runtime 74 → 76（新增 2 条包往返），view-adapter 仍 66、swrast 仍 21、check 仍 93。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - **边界**：`save_set` 不复制 `assets/` 文件，资源仍是 manifest 里的引用；场景路径在装卸后会被规范化，不保留原包的自定义文件名；包格式仍是 `trit-pack 2` / `trit-world 5`，没有新版本；渲染、求解器和 `Gate` 都没有读 `PackMeta`。
+
+#### 5.89 M1.111：形状从 `flags` 量化 hint 升级成正式契约槽
+
+- **旧上限**：`InstanceView` 只有 `flags`，盒子和胶囊塞在 8..32 位。盒子最高 12 700 mm 半长、胶囊最高 2 047 mm 半径/半高；再大就没有 hint，后端只能画 asset 立方体或包络。20/40/100 mm 的量化也意味着画面尺寸不是世界尺寸。
+- **契约升级**：LSSMJ `lssmj-view` 从 `view-api/0` 升到 `view-api/1`（tag `lssmj-view-v1.0.0`，commit `fe31001`）。`InstanceView::shape: Option<ShapeView>`，`ShapeView { Box { half_m: [f32; 3] } | Capsule { radius_m, half_height_m } }`，单位米、轴对齐、胶囊竖直；`None` 保留旧的 asset/envelope 回退。`SceneFrame::validate` 拒绝零/负/非有限尺寸；`ViewError::InvalidShape` 给出字段名。这是结构体字段的不兼容变更，所以 major 从 0 升到 1；`flags` hint 仍可读，但不再权威。
+- **引擎侧整数形状**：`trit-view-adapter::ShapeSpec { Box { half_mm: [i64; 3] } | Capsule { radius_mm, half_height_mm } }` 让 `InstanceSpec` 保持 `Eq`，避免在引擎权威层先过一遍 f32。`build_snapshot` 校验后换算成米，非法形状返回 `AdapterError::InvalidShape`；`Runtime::owned_instances` 给每个 body 和静态盒填 `Some(shape)`，静态体仍是盒。
+- **光栅优先级**：`trit-swrast` 先读 `instance.shape`：`Some(Box)` 走 `project_box`，`Some(Capsule)` 走 480 三角形的圆柱+半球，`None` 才 `decode_box` / `decode_capsule` 读旧 hint。两者同时存在时形状槽胜出，所以一个带 capsule hint 的盒实例不会被画成胶囊。
+- **实测**：
+  - adapter：`ShapeSpec::Box { half_mm: [20_000, 500, 500] }` 得到 `ShapeView::Box { half_m: [20.0, 0.5, 0.5] }`；胶囊 4 000/12 000 mm 得到 4.0/12.0 m；零半长返回 `InvalidShape`。
+  - swrast：40 m 宽、20 m 高的墙在 30 m 处覆盖超过半帧，三角形仍是 12；半径 4 m、半高 12 m 的胶囊走 480 三角形网格；同一实例同时带胶囊 hint 与盒形状槽时三角形为 12，证明槽优先。
+  - runtime：胶囊 body 与 40 m 宽静态墙的 `InstanceSpec.shape` 分别是 `Capsule(4_000, 12_000)` 与 `Box([20_000, 500, 500])`。
+  - LSSMJ 自身 6 条测试通过：新增 1 条覆盖盒/胶囊尺寸、零尺寸与 NaN 拒绝，`VIEW_API_VERSION == "view-api/1"`。
+- **测试账**：默认 **565 → 571**、SQLite **570 → 576**、`crc-soft` **565 → 571**；view-adapter 66 → 68，swrast 21 → 24，runtime 76 → 77，world 仍 95、check 仍 93。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过；LSSMJ `crates/lssmj-view` 的 `cargo test` / `fmt` / `clippy -D warnings` 同样通过。
+- **边界**：仍然只有轴对齐盒和竖直胶囊，没有旋转/OBB、角速度或斜面；形状槽只进画面，不改变 `trit-sim` 的碰撞、`trit-check` 的判定或场景格式；旧 `flags` hint 仍写入以兼容 view-api/0 后端，超范围时 hint 仍会缺失，但精确槽不受影响。

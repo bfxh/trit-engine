@@ -90,6 +90,7 @@ fn scenario() -> (FrameGraph, FrameId, Vec<InstanceSpec>) {
                 Vec3Mm::new(3_000 - index as i64 * 1_500, -3_500, *z),
             ),
             prev_position: None,
+            shape: None,
             flags: 0,
         })
         .collect();

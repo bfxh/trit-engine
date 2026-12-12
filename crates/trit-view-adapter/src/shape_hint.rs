@@ -1,10 +1,11 @@
-//! Optional shape hints carried in [`InstanceView::flags`](lssmj_view::InstanceView).
+//! Legacy shape hints carried in [`InstanceView::flags`](lssmj_view::InstanceView).
 //!
-//! LSSMJ v0.2's instance view has no shape field. The engine still has to tell a
-//! software or debug backend what an instance is, without pretending the view
-//! contract owns bodies. These helpers reserve bits 8..32 of `flags` for a
-//! compact, lossy hint; bits 0..8 stay available to the backend (bit 0 is the
-//! existing "hot" tint in `trit-swrast`).
+//! Since `view-api/1`, [`InstanceView::shape`](lssmj_view::InstanceView) is the
+//! authoritative shape slot. These helpers remain for backends and producers
+//! that still speak `view-api/0`: the engine populates both, and a backend that
+//! understands the slot must prefer it. The hint is compact and lossy; the slot
+//! is exact. Bits 8..32 of `flags` carry the hint, and bits 0..8 stay available
+//! to the backend (bit 0 is the existing "hot" tint in `trit-swrast`).
 //!
 //! Two kinds share the payload: a capsule carries radius and cylinder
 //! half-height at 11 bits each, and a box carries three half extents at 7 bits

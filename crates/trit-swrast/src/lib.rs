@@ -44,7 +44,7 @@ use std::io::{self, Write};
 use std::time::Instant;
 
 use trit_spatial::{AabbM, Frustum};
-use trit_view_adapter::{shape_hint, FrameOutput, SceneFrame, ViewBackend, ViewError};
+use trit_view_adapter::{shape_hint, FrameOutput, SceneFrame, ShapeView, ViewBackend, ViewError};
 
 /// Near plane in metres. Triangles crossing it are dropped, not clipped.
 pub const NEAR_M: f32 = 0.15;
@@ -188,9 +188,31 @@ impl Swrast {
         for instance in &frame.snapshot.instances {
             let position = trit_view_adapter::interpolate(instance, frame.alpha);
             let tint = tint(instance.asset.get(), instance.flags);
-            if let Some((radius_mm, half_height_mm)) = shape_hint::decode_capsule(instance.flags) {
-                let radius = radius_mm as f32 / 1_000.0;
-                let half = half_height_mm as f32 / 1_000.0;
+            // The formal shape slot is authoritative. The `flags` hint is only
+            // consulted for producers that still speak view-api/0; when both are
+            // present the exact slot wins, so a 20 m wall is no longer clamped
+            // to the 12.7 m hint ceiling.
+            let capsule = match instance.shape {
+                Some(ShapeView::Capsule {
+                    radius_m,
+                    half_height_m,
+                }) => Some((radius_m, half_height_m)),
+                Some(ShapeView::Box { .. }) => None,
+                None => shape_hint::decode_capsule(instance.flags)
+                    .map(|(radius, half)| (radius as f32 / 1_000.0, half as f32 / 1_000.0)),
+            };
+            let box_half = match instance.shape {
+                Some(ShapeView::Box { half_m }) => Some(half_m),
+                Some(ShapeView::Capsule { .. }) => None,
+                None => shape_hint::decode_box(instance.flags).map(|half| {
+                    [
+                        half[0] as f32 / 1_000.0,
+                        half[1] as f32 / 1_000.0,
+                        half[2] as f32 / 1_000.0,
+                    ]
+                }),
+            };
+            if let Some((radius, half)) = capsule {
                 let envelope = AabbM {
                     min: [
                         position[0] - radius,
@@ -213,12 +235,7 @@ impl Swrast {
                 covered += wrote;
                 continue;
             }
-            if let Some(half_mm) = shape_hint::decode_box(instance.flags) {
-                let half = [
-                    half_mm[0] as f32 / 1_000.0,
-                    half_mm[1] as f32 / 1_000.0,
-                    half_mm[2] as f32 / 1_000.0,
-                ];
+            if let Some(half) = box_half {
                 let envelope = AabbM {
                     min: [
                         position[0] - half[0],
@@ -758,7 +775,7 @@ fn fnv(bytes: &[u8]) -> u64 {
 mod tests {
     use super::*;
     use trit_kernel::prelude::*;
-    use trit_view_adapter::{CameraPose, InstanceSpec, ViewAdapter};
+    use trit_view_adapter::{CameraPose, InstanceSpec, ShapeSpec, ViewAdapter};
 
     const W: u32 = 64;
     const H: u32 = 48;
@@ -800,6 +817,7 @@ mod tests {
             asset,
             position: WorldPos::new(frame, Vec3Mm::new(at_mm[0], at_mm[1], at_mm[2])),
             prev_position: prev_mm.map(|p| WorldPos::new(frame, Vec3Mm::new(p[0], p[1], p[2]))),
+            shape: None,
             flags: 0,
         }
     }
@@ -978,6 +996,70 @@ mod tests {
         assert!(
             thick_px > thin_px * 2,
             "a 500 mm tall face must cover much more than a 100 mm one: {thick_px} vs {thin_px}"
+        );
+    }
+
+    #[test]
+    fn shape_slot_draws_a_box_past_the_hint_ceiling() {
+        let (mut adapter, landing) = setup();
+        let camera = WorldPos::new(landing, Vec3Mm::ZERO);
+        let mut backend = Swrast::new(W, H);
+        submit(&mut adapter, &mut backend, camera, 0.0, &[], 0.0);
+
+        let mut wall = spec(landing, 1, 100, [0, 0, 30_000], None);
+        // The legacy hint cannot represent a 20 m half extent; the exact slot
+        // still has to draw the whole wall.
+        wall.flags = shape_hint::with_box(0, [20_000, 10_000, 500]);
+        wall.shape = Some(ShapeSpec::Box {
+            half_mm: [20_000, 10_000, 500],
+        });
+        submit(&mut adapter, &mut backend, camera, 0.0, &[wall], 0.0);
+
+        assert_eq!(backend.stats().triangles, 12);
+        assert!(
+            backend.stats().covered_px > (W * H) / 2,
+            "a 40 m wide wall at 30 m must fill most of the frame: {}",
+            backend.stats().covered_px
+        );
+    }
+
+    #[test]
+    fn shape_slot_draws_a_capsule_past_the_hint_ceiling() {
+        let (mut adapter, landing) = setup();
+        let camera = WorldPos::new(landing, Vec3Mm::ZERO);
+        let mut backend = Swrast::new(W, H);
+        submit(&mut adapter, &mut backend, camera, 0.0, &[], 0.0);
+
+        let mut capsule = spec(landing, 1, 100, [0, 0, 30_000], None);
+        // Radius 4 m / half-height 12 m is far beyond the 11-bit hint ceiling;
+        // with no hint the old path would fall back to a 1 m asset cube.
+        capsule.shape = Some(ShapeSpec::Capsule {
+            radius_mm: 4_000,
+            half_height_mm: 12_000,
+        });
+        submit(&mut adapter, &mut backend, camera, 0.0, &[capsule], 0.0);
+
+        assert!(backend.stats().triangles > 100, "capsule mesh must be used");
+        assert!(backend.stats().covered_px > 0);
+    }
+
+    #[test]
+    fn shape_slot_wins_over_a_conflicting_legacy_hint() {
+        let (mut adapter, landing) = setup();
+        let camera = WorldPos::new(landing, Vec3Mm::ZERO);
+        let mut backend = Swrast::new(W, H);
+
+        let mut instance = spec(landing, 1, 100, [0, 0, 6_000], None);
+        instance.flags = shape_hint::with_capsule(0, 1_000, 2_000);
+        instance.shape = Some(ShapeSpec::Box {
+            half_mm: [500, 500, 500],
+        });
+        submit(&mut adapter, &mut backend, camera, 0.0, &[instance], 0.0);
+
+        assert_eq!(
+            backend.stats().triangles,
+            12,
+            "the exact box must win over the capsule hint"
         );
     }
 

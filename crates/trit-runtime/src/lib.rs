@@ -52,7 +52,7 @@ pub use trit_world::{Body, LevelPack, PackError, PackMeta, SceneError, Shape, Wo
 use trit_input::{InputFrame, InputSource};
 use trit_view_adapter::{
     shape_hint, CameraDrive, CameraPoll, CameraPose, FrameOutput, InputEvent, InstanceSpec,
-    PointerSample, SceneFrame, ViewAdapter, ViewBackend,
+    PointerSample, SceneFrame, ShapeSpec, ViewAdapter, ViewBackend,
 };
 
 /// How many frames the report keeps.
@@ -1128,12 +1128,22 @@ impl Runtime {
                     u32::try_from(capsule.half_height_mm).unwrap_or(u32::MAX),
                 ),
             };
+            let shape = match body.shape {
+                Shape::Box => ShapeSpec::Box {
+                    half_mm: body.half_mm,
+                },
+                Shape::Capsule(capsule) => ShapeSpec::Capsule {
+                    radius_mm: capsule.radius_mm,
+                    half_height_mm: capsule.half_height_mm,
+                },
+            };
             instances.push(InstanceSpec {
                 id: body.id,
                 // A body's package asset wins; 0 means the frame default.
                 asset: if body.asset == 0 { asset } else { body.asset },
                 position: WorldPos::new(frame, at),
                 prev_position: Some(WorldPos::new(frame, was)),
+                shape: Some(shape),
                 flags,
             });
         }
@@ -1160,6 +1170,7 @@ impl Runtime {
                         let centre = previous.center();
                         WorldPos::new(frame, Vec3Mm::new(centre[0], centre[1], centre[2]))
                     }),
+                    shape: Some(ShapeSpec::Box { half_mm: half }),
                     flags: shape_hint::with_box(0, half),
                 });
             }
@@ -1587,6 +1598,7 @@ mod tests {
     use super::*;
     use trit_latency::{Stage, TraceError};
     use trit_view_adapter::{HashBackend, InputKind, PointerSample, SceneFrame, ViewError};
+    use trit_world::{Aabb, Capsule};
 
     fn graph() -> FrameGraph {
         let mut frames = FrameGraph::new();
@@ -1630,6 +1642,41 @@ mod tests {
 
     fn instances() -> Vec<InstanceSpec> {
         Vec::new()
+    }
+
+    #[test]
+    fn owned_instances_carry_exact_shapes_for_bodies_and_statics() {
+        let frames = graph();
+        let camera = camera_pos(&frames);
+        let mut world = World::new(1_000);
+        let body = world.spawn_capsule_filtered(
+            1,
+            [0, 16_000, 0],
+            Capsule::new(4_000, 12_000),
+            [0, 0, 0],
+            1,
+            1,
+            u16::MAX,
+        );
+        world.add_static_asset(1, Aabb::new([-20_000, -500, -500], [20_000, 500, 500]), 9);
+        let runtime = Runtime::new(frames, camera, 0.022, 89.0).with_world(world);
+
+        let specs = runtime.owned_instances(0);
+        let body_spec = specs.iter().find(|spec| spec.id == body).expect("body");
+        assert_eq!(
+            body_spec.shape,
+            Some(ShapeSpec::Capsule {
+                radius_mm: 4_000,
+                half_height_mm: 12_000,
+            })
+        );
+        let wall = specs.iter().find(|spec| spec.id != body).expect("static");
+        assert_eq!(
+            wall.shape,
+            Some(ShapeSpec::Box {
+                half_mm: [20_000, 500, 500],
+            })
+        );
     }
 
     fn key_event(frame_id: u64, text: &str) -> trit_view_adapter::InputEvent {
@@ -2062,6 +2109,7 @@ mod tests {
             asset: 9,
             position,
             prev_position: None,
+            shape: None,
             flags: 0,
         }
     }
