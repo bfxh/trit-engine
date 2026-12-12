@@ -11,7 +11,7 @@
 //! 5. a plain static box cannot be given a velocity, and removing the box
 //!    removes the platform.
 
-use trit_spatial::Aabb;
+use trit_spatial::{Aabb, Capsule};
 use trit_world::World;
 
 fn cube(center: [i64; 3], half: i64) -> Aabb {
@@ -91,4 +91,61 @@ fn only_platforms_move_and_removal_forgets_them() {
     assert!(world.set_platform_velocity(platform, [0, 0, 1_000]));
     assert!(world.remove_static(7, platform));
     assert!(world.platform(platform).is_none());
+}
+
+#[test]
+fn a_capsule_standing_on_its_bottom_point_is_lifted() {
+    let mut world = World::new(1_000);
+    // Radius 100, half height 100: the envelope bottom is centre_y - 200.
+    // Centre 240 puts the bottom exactly on the slab's y = 40 top.
+    let body = world.spawn_capsule_filtered(
+        7,
+        [0, 240, 0],
+        Capsule::new(100, 100),
+        [0, 0, 0],
+        1,
+        1,
+        u16::MAX,
+    );
+    world.add_platform(7, slab(), [0, 1_000, 0], 1, u16::MAX);
+    world.tick(100_000_000);
+
+    let aabb = body_aabb(&world, body);
+    assert!(
+        (140..=142).contains(&aabb.min[1]),
+        "bottom follows the platform top, got {}",
+        aabb.min[1]
+    );
+    assert!((340..=342).contains(&aabb.center()[1]));
+    assert!(
+        world.static_sweeps().is_empty(),
+        "a carried capsule is not a crossing: {:?}",
+        world.static_sweeps()
+    );
+}
+
+#[test]
+fn a_capsule_leaning_past_the_edge_is_not_carried() {
+    let mut world = World::new(1_000);
+    // Centre x = 140 is outside the slab's x = -100..100, but the capsule
+    // envelope reaches x = 40..240, so the old footprint test saw an overlap.
+    // The real closest point is the slab's top corner at (100, 40): 107.7 mm
+    // away from the bottom sphere's centre, more than the 100 mm radius.
+    let body = world.spawn_capsule_filtered(
+        7,
+        [140, 240, 0],
+        Capsule::new(100, 100),
+        [0, 0, 0],
+        1,
+        1,
+        u16::MAX,
+    );
+    world.add_platform(7, slab(), [500, 0, 0], 1, u16::MAX);
+    world.tick(1_000_000_000);
+
+    assert_eq!(
+        body_aabb(&world, body).center()[0],
+        140,
+        "the capsule is leaning past the top face, not standing on it"
+    );
 }

@@ -462,3 +462,11 @@ Boot ──► Running ──► Paused
 - **“重叠不是穿越”改成形状语义**：起点/终点是否已经重叠，原来问包络，现在问真实形状。这是 M1.77 就写下的规则（停在身体里是 overlap，不是 sweep），只是当时胶囊还没有形状，规则只能落在包络上。
 - **两条编辑路径共用一次修正**：`move_static` 和 `advance_platforms` 都走 `collect_sweeps`，所以滑门与平台不会各自维护一套扫掠口径；Gate 在 M1.102 起读的就是这条记录，因此它看到的 `Crossed` 也跟着从包络语义变成形状语义。
 - **没破的边**：`trit-world` 仍不依赖 `trit-check`；`trit-runtime` 的帧循环不调用体检；`trit-check` 不依赖 `trit-sim` / `trit-game`；场景格式、`SceneFrame` 契约、平台乘客规则都未改。
+
+
+## 7.41 M1.105 实际动了什么：乘客判定留在 L2，按形状而不是包络
+
+- **一个谓词，两个形状**：`World::rides_platform` 把“站着”拆成垂直和水平两半。垂直仍是包络底边贴顶 2 mm；水平对盒子用 footprint 重叠，对胶囊用底部点是否落在顶面内。没有新增求解器通道，也没有把 `trit-check` 的胶囊距离搬进 L2。
+- **包络仍负责搬运，不再负责投票**：胶囊的 AABB 仍是 `place_body` 的入参和垂直底边的来源；它不再决定水平接触。这样 300 mm 宽的包络不会把一个中心在平台外的胶囊判成乘客。
+- **保守的边缘规则**：球面搭在顶角、中心在顶面外的情况不搬。物理上它可能被顶角支撑，但“站在顶面上”与“擦着边缘”在玩法上不是一回事；规则选择可预测的一侧，并写进测试。
+- **没破的边**：`trit-world` 不依赖 `trit-check`；`trit-runtime` 的帧循环不调用体检；`trit-check` 不依赖 `trit-sim` / `trit-game`；平台仍只搬位置，`prev` 不动，非乘客仍记 `StaticSweep`；场景格式、`SceneFrame` 契约、LSSMJ flags 都未改。

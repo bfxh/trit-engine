@@ -1480,6 +1480,36 @@ impl World {
         stats
     }
 
+    /// Whether a body is standing on a platform's top face.
+    ///
+    /// A box rides when its envelope overlaps the top footprint and its bottom is
+    /// within [`RIDE_SKIN_MM`] of the top. A capsule rides only when its bottom
+    /// point — the centre in x/z — is over the top face: the envelope is 300 mm
+    /// wide, but the sphere touches the top at one point. A capsule whose envelope
+    /// overlaps the edge while its centre is outside is leaning past the platform,
+    /// not standing on it.
+    fn rides_platform(body: &Body, platform: &Aabb) -> bool {
+        let aabb = body.aabb();
+        let vertical = (aabb.min[1] - platform.max[1]).abs() <= RIDE_SKIN_MM;
+        if !vertical {
+            return false;
+        }
+        match body.shape {
+            Shape::Box => {
+                aabb.max[0] > platform.min[0]
+                    && aabb.min[0] < platform.max[0]
+                    && aabb.max[2] > platform.min[2]
+                    && aabb.min[2] < platform.max[2]
+            }
+            Shape::Capsule(_) => {
+                body.center_mm[0] >= platform.min[0]
+                    && body.center_mm[0] <= platform.max[0]
+                    && body.center_mm[2] >= platform.min[2]
+                    && body.center_mm[2] <= platform.max[2]
+            }
+        }
+    }
+
     /// Move every platform by `velocity * dt` and carry its riders.
     ///
     /// Riders are found on the *old* box: a body whose bottom sits on the top face
@@ -1524,14 +1554,8 @@ impl World {
                 if !interacts(previous.layer(), previous.mask(), body.layer, body.mask) {
                     continue;
                 }
-                let box_now = body.aabb();
-                let standing = (box_now.min[1] - old.max[1]).abs() <= RIDE_SKIN_MM
-                    && box_now.max[0] > old.min[0]
-                    && box_now.min[0] < old.max[0]
-                    && box_now.max[2] > old.min[2]
-                    && box_now.min[2] < old.max[2];
-                if standing {
-                    let mut carried = box_now;
+                if Self::rides_platform(body, &old) {
+                    let mut carried = body.aabb();
                     for axis in 0..3 {
                         carried.min[axis] += delta[axis];
                         carried.max[axis] += delta[axis];
