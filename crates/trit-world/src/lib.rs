@@ -951,6 +951,81 @@ impl World {
         self.overlaps_inner(zone, query, Some((layer, mask)))
     }
 
+    /// Every body and static box that overlaps a vertical capsule query.
+    ///
+    /// The capsule's AABB is only the broad phase. Bodies and statics are then
+    /// tested by their real shape: a box uses the rounded capsule-box distance,
+    /// a capsule uses the segment gap plus both radii. `center` is the query
+    /// capsule's center, in the same millimetre space as the zone.
+    pub fn overlaps_capsule(&self, zone: u64, center: [i64; 3], query: Capsule) -> ZoneOverlap {
+        self.overlaps_capsule_inner(zone, center, query, None)
+    }
+
+    /// [`World::overlaps_capsule`] for a query on `layer` that reacts to `mask`.
+    pub fn overlaps_capsule_filtered(
+        &self,
+        zone: u64,
+        center: [i64; 3],
+        query: Capsule,
+        layer: u16,
+        mask: u16,
+    ) -> ZoneOverlap {
+        self.overlaps_capsule_inner(zone, center, query, Some((layer, mask)))
+    }
+
+    fn overlaps_capsule_inner(
+        &self,
+        zone: u64,
+        center: [i64; 3],
+        query: Capsule,
+        filter: Option<(u16, u16)>,
+    ) -> ZoneOverlap {
+        let Some(zone_ref) = self.zone(zone) else {
+            return ZoneOverlap {
+                zone,
+                ..ZoneOverlap::default()
+            };
+        };
+        let broad = query.aabb(center);
+        let bodies = zone_ref
+            .grid
+            .query(broad)
+            .into_iter()
+            .filter_map(|index| zone_ref.bodies.get(index as usize))
+            .filter(|body| match filter {
+                Some((layer, mask)) => interacts(body.layer, body.mask, layer, mask),
+                None => true,
+            })
+            .filter(|body| match body.shape {
+                Shape::Box => query.overlaps_aabb(center, &body.aabb()),
+                Shape::Capsule(other) => query.overlaps_capsule(center, &other, body.center_mm),
+            })
+            .map(|body| body.id)
+            .collect();
+        let statics = zone_ref
+            .static_grid
+            .query(broad)
+            .into_iter()
+            .filter_map(|index| zone_ref.statics.get(index as usize))
+            .filter(|wall| match filter {
+                Some((layer, mask)) => wall.interacts_with(layer, mask),
+                None => true,
+            })
+            .filter(|wall| match wall.shape() {
+                Shape::Box => query.overlaps_aabb(center, &wall.aabb()),
+                Shape::Capsule(other) => {
+                    query.overlaps_capsule(center, &other, wall.aabb().center())
+                }
+            })
+            .map(StaticBox::id)
+            .collect();
+        ZoneOverlap {
+            zone,
+            bodies,
+            statics,
+        }
+    }
+
     fn overlaps_inner(&self, zone: u64, query: Aabb, filter: Option<(u16, u16)>) -> ZoneOverlap {
         let Some(zone_ref) = self.zone(zone) else {
             return ZoneOverlap {

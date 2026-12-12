@@ -156,3 +156,70 @@ fn raycast_tests_a_capsule_body_by_its_rounded_shape() {
     assert_eq!(hit.target, HitTarget::Body(body));
     assert!((hit.t - 968.78).abs() < 0.05, "t = {}", hit.t);
 }
+
+#[test]
+fn a_capsule_query_tests_a_box_by_the_round_shape() {
+    let mut world = World::new(1_000);
+    let corner = world.spawn(0, cube([80, 370, 80], 10), [0; 3], 1);
+    let side = world.spawn(0, cube([80, 0, 0], 10), [0; 3], 1);
+
+    let hit = world.overlaps_capsule(0, [0, 0, 0], Capsule::new(100, 300));
+    assert_eq!(hit.bodies, vec![side]);
+    assert!(
+        !hit.bodies.contains(&corner),
+        "the envelope corner is not a hit"
+    );
+}
+
+#[test]
+fn a_capsule_query_tests_a_capsule_by_the_segment_gap() {
+    let mut world = World::new(1_000);
+    let body = world.spawn_capsule_filtered(
+        0,
+        [180, 290, 0],
+        Capsule::new(100, 100),
+        [0; 3],
+        1,
+        LAYER_DEFAULT,
+        u16::MAX,
+    );
+
+    // The envelopes overlap at x 90..100, y 190..200, but the segments are
+    // sqrt(180^2 + 90^2) = 201.2 mm apart against a 200 mm reach.
+    let corner = world.overlaps_capsule(0, [0, 0, 0], Capsule::new(100, 100));
+    assert!(corner.bodies.is_empty(), "the envelope corner is not a hit");
+
+    let hit = world.overlaps_capsule(0, [100, 180, 0], Capsule::new(100, 100));
+    assert_eq!(hit.bodies, vec![body]);
+}
+
+#[test]
+fn a_capsule_query_honours_layers() {
+    let mut world = World::new(1_000);
+    let ignored =
+        world.spawn_capsule_filtered(0, [0, 0, 0], Capsule::new(100, 100), [0; 3], 1, 0b01, 0b10);
+    let seen =
+        world.spawn_capsule_filtered(0, [80, 0, 0], Capsule::new(100, 100), [0; 3], 1, 0b10, 0b01);
+
+    let all = world.overlaps_capsule(0, [0, 0, 0], Capsule::new(100, 100));
+    assert_eq!(all.bodies, vec![ignored, seen]);
+
+    let filtered =
+        world.overlaps_capsule_filtered(0, [0, 0, 0], Capsule::new(100, 100), 0b01, 0b10);
+    assert_eq!(filtered.bodies, vec![seen]);
+}
+
+#[test]
+fn a_capsule_query_tests_static_boxes_and_capsules_by_shape() {
+    let mut world = World::new(1_000);
+    let corner_box = world.add_static(0, box3([80, 370, 80], [95, 390, 95]));
+    let side_box = world.add_static(0, box3([80, 0, 0], [95, 10, 10]));
+    let capsule_wall = world.add_static_capsule_asset(0, [180, 290, 0], Capsule::new(100, 100), 0);
+
+    let side = world.overlaps_capsule(0, [0, 0, 0], Capsule::new(100, 100));
+    assert_eq!(side.statics, vec![side_box]);
+
+    let cap = world.overlaps_capsule(0, [100, 180, 0], Capsule::new(100, 100));
+    assert!(cap.statics.contains(&capsule_wall));
+    assert!(!cap.statics.contains(&corner_box));
+}

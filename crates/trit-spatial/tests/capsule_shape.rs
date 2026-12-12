@@ -34,3 +34,17 @@ fn contains_point_follows_the_rounded_cap() {
     assert!(capsule.contains_point([0, 0, 0], [0, 190, 0]));
     assert!(!capsule.contains_point([0, 0, 0], [90, 190, 0]));
 }
+
+#[test]
+fn two_capsules_overlap_by_their_segment_distance() {
+    let a = Capsule::new(100, 100);
+    let b = Capsule::new(100, 100);
+    // Envelopes overlap at (90..100, 180..200), but the segments are
+    // sqrt(180^2 + 90^2) = 201.2 mm apart.
+    let corner = [180, 290, 0];
+    assert!(a.aabb([0, 0, 0]).overlaps(&b.aabb(corner)));
+    assert!(!a.overlaps_capsule([0, 0, 0], &b, corner));
+
+    let touching = [170, 270, 0];
+    assert!(a.overlaps_capsule([0, 0, 0], &b, touching));
+}

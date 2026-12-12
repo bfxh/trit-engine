@@ -3921,3 +3921,16 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
   - 两个 `r=1, hh=1` 的胶囊，一个从 -500 扫到 +500，静态胶囊在 x=6：旧 80 采样每步 12.5 mm 会跳过 2 mm 的相交窗口，新距离根报 `StaticPassThrough=1`。
 - **测试账**：默认 **604 → 610**、SQLite **609 → 615**、`crc-soft` **604 → 610**；world 115 → 117（查询 7 → 9），check 98 → 101（相机 3 → 5、静态胶囊 5 → 6），spatial 17 → 18（胶囊形状 3 → 4），runtime 78、sim 51、view-adapter 68、swrast 24、game 15、input 15 不变。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - **边界**：`overlaps` 的查询形状仍是 `Aabb`，没有新增“胶囊形 query”API；它对盒 query 与胶囊 body 是精确的，但调用方若把胶囊自己的 AABB 当 query，圆角外仍可能包含盒体。`raycast` 只在 zone 含胶囊体时退化为线性遍历，全盒 zone 仍走 DDA；body 间同 `t` 的排序按表顺序，不额外按 id 打破平局。`swept_distance_toi` 仍是 80 次三分 + 60 次二分，不是闭式解；静态扫掠只是换了距离函数和根搜索，不改变 `swept_distance_toi` 的收敛预算。`camera-inside` 的 `amount_mm` 仍是包络面距离，不是胶囊真实表面的最近距离。`trit-world 6`、`trit-pack 2`、LSSMJ `view-api/1` 都没有改。
+
+#### 5.95 M1.117：查询也有胶囊形入口
+
+- **旧缺口**：M1.116 让 `World::overlaps` 的 body 通道按 body 形状过滤，但 query 仍是 `Aabb`。调用方要问“这个竖直胶囊碰到了什么”，只能把胶囊包络当 query：圆角外的盒体会被返回，胶囊对胶囊也会把包络角当成命中。查询侧缺的不是目标形状，而是 query 自己的形状。
+- **几何先落在 L1**：`Capsule::overlaps_capsule(center, other, other_center)` 取两个竖直胶囊段的 y 区间，算出竖向间隙 `dy`，再用 `dx² + dy² + dz² <= (r1 + r2)²` 判重叠；`dx` / `dz` 是中心差。全部转 `i128`，表面接触（等号）算重叠。它就是两条竖直线段的最近距离加半径和，不引入旋转或 OBB。
+- **世界层先宽后窄**：`World::overlaps_capsule` / `overlaps_capsule_filtered` 用 `query.aabb(center)` 查 body grid 和 static grid；body 盒体走 `query.overlaps_aabb(center, &body.aabb())`，body 胶囊走 `query.overlaps_capsule(center, &other, body.center_mm)`；静态盒体走同一个圆角距离，静态胶囊用 `wall.aabb().center()` 取回中心再走线段间隙。层过滤与 `overlaps` 一致：body 用 `interacts(body.layer, body.mask, layer, mask)`，静态用 `wall.interacts_with(layer, mask)`。返回顺序仍是 body 表 / 静态表顺序。
+- **实测**：
+  - 盒体在胶囊包络角里：`r=100, hh=300` 的 query 对中心 `[80,370,80]`、半长 10 的盒，包络相交但圆角距离 116 mm，`overlaps_capsule` 为空；同一 query 对 `[80,0,0]` 的盒返回它。
+  - 胶囊体在包络角里：两个 `r=100, hh=100` 的胶囊，一个在原点、一个在 `[180,290,0]`，包络在 x 90..100、y 190..200 相交，但线段距离 `sqrt(180² + 90²)=201.2 > 200`，返回空；query 移到 `[100,180,0]` 后命中。
+  - 静态侧同样分形状：盒静态 `[80,370,80]..[95,390,95]` 不返回，盒静态 `[80,0,0]..[95,10,10]` 返回；静态胶囊 `[180,290,0]` 在原点 query 下不返回，在 `[100,180,0]` 下返回。
+  - 层过滤：body A `layer=1, mask=2`、body B `layer=2, mask=1`，query `layer=1, mask=2` 只返回 B；未过滤查询返回 A、B。
+- **测试账**：默认 **610 → 615**、SQLite **615 → 620**、`crc-soft` **610 → 615**；world 117 → 121（查询 9 → 13），spatial 18 → 19（胶囊形状 4 → 5），check 101、runtime 78、sim 51、view-adapter 68、swrast 24、game 15、input 15 不变。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- **边界**：query 仍是竖直胶囊，不支持旋转/OBB；宽相位仍用 query 的 AABB，圆角外的候选会在窄相位被过滤，不改变索引；没有胶囊形 raycast，也没有把 `overlaps_capsule` 接进 `trit-check` / `trit-runtime` / `trit-game`；`trit-world 6`、`trit-pack 2`、LSSMJ `view-api/1` 都没有改。

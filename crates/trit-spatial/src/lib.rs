@@ -107,6 +107,35 @@ impl Capsule {
         self.overlaps_aabb(center, &Aabb::new(point, point))
     }
 
+    /// Whether this capsule at `center` overlaps another vertical capsule.
+    ///
+    /// Both are vertical segments with hemispherical caps, so the gap is the
+    /// horizontal separation plus the vertical gap between the segments; the
+    /// radii add. Surface contact counts as overlap.
+    pub fn overlaps_capsule(
+        &self,
+        center: [i64; 3],
+        other: &Capsule,
+        other_center: [i64; 3],
+    ) -> bool {
+        let low_a = center[1] - self.half_height_mm;
+        let high_a = center[1] + self.half_height_mm;
+        let low_b = other_center[1] - other.half_height_mm;
+        let high_b = other_center[1] + other.half_height_mm;
+        let dy = if high_a < low_b {
+            low_b - high_a
+        } else if high_b < low_a {
+            low_a - high_b
+        } else {
+            0
+        };
+        let dx = (center[0] - other_center[0]) as i128;
+        let dy = dy as i128;
+        let dz = (center[2] - other_center[2]) as i128;
+        let reach = self.radius_mm as i128 + other.radius_mm as i128;
+        dx * dx + dy * dy + dz * dz <= reach * reach
+    }
+
     /// Distance along `ray` to the capsule's surface at `center`, or `None`.
     ///
     /// Exact for a vertical capsule: the side is a cylinder clipped to the

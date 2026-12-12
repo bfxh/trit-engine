@@ -561,3 +561,11 @@ Boot ──► Running ──► Paused
 - **体检仍是侧车**：`trit-check` 的 `camera-inside` 只多读 `geometry.shape`，静态扫掠只把剩余的 80 采样分支换成 `swept_distance_toi` + 圆角距离；它仍只依赖 `trit-spatial`，不反向依赖 `trit-sim` / `trit-world`，也没有被接进 `trit-runtime` 的帧循环。
 - **契约不动**：场景格式仍是 `trit-world 6`，`trit-pack 2`、LSSMJ `view-api/1`、`SceneFrame` / `InstanceView` 都没有新字段；查询结果仍只返回 body id / static 索引，不把形状或深度塞进渲染层。
 - **边界**：`overlaps` 的 query 仍是 `Aabb`，没有胶囊形 query API；含胶囊体的 `raycast` 是 O(body 数) 的线性回退，全盒 zone 不受影响；`swept_distance_toi` 仍是数值根，不是闭式 TOI；`camera-inside` 的深度仍按包络面算。轴对齐盒 + 竖直胶囊仍是没有旋转/OBB 的形状集。
+
+## 7.53 M1.117 实际动了什么：形状 query 是 L1 几何 + L2 组合，契约不动
+
+- **胶囊对胶囊归 L1**：`Capsule::overlaps_capsule` 只做竖直段间隙加半径和，和 `overlaps_aabb` / `ray_hit` 一样是 `trit-spatial` 内的纯几何；它不读世界表，也不知道层。
+- **世界层只组合已有形状**：`World::overlaps_capsule` / `overlaps_capsule_filtered` 仍用 body grid 和 static grid 做宽相位，窄相位按 `Shape` 分派到 `overlaps_aabb` 或 `overlaps_capsule`；没有新索引、没有新持久化结构，静态胶囊的中心仍从 `wall.aabb().center()` 取，不复制形状表。
+- **层规则不分裂**：body 走 `interacts`，静态走 `interacts_with`，与 `overlaps` / `raycast_filtered` 同一个判断；返回顺序仍是表顺序，调用方可以继续按 id 或索引解释结果。
+- **契约不动**：场景格式仍是 `trit-world 6`，`trit-pack 2`、LSSMJ `view-api/1`、`SceneFrame` / `InstanceView` 都没有新字段；查询 API 只返回 `ZoneOverlap`，不把形状送进渲染层。
+- **没有破的边**：`trit-world` 仍不依赖 `trit-check` / `trit-runtime` / 渲染；`trit-check` 仍不依赖 `trit-world`；`trit-runtime` 的帧循环仍不调用体检；轴对齐盒 + 竖直胶囊仍是没有旋转/OBB 的形状集。
