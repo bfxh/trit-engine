@@ -1,4 +1,4 @@
-# TRIT Engine · M0 + M1.124
+# TRIT Engine · M0 + M1.125
 
 > 远端：[`bfxh/trit-engine`](https://github.com/bfxh/trit-engine)
 
@@ -179,6 +179,8 @@ M1.123 让平台上的滚动第一次反向影响平动：`Platform` 新增 `rol
 
 M1.124 把同一套接触冲量从移动平台扩到静态支撑：`World::static_rolling_grip(id)` 按静态体给出 `0..=1000` 的抓地值，默认 `1000`；`set_static_rolling_grip(zone, id, p)` 越界夹到 `1000`，`0` 是冰面。球体每 tick 用 **solver 前** 的球心查询 `RIDE_SKIN_MM` 内的静态几何，盒取最近点、竖直胶囊取轴段最近点，只接受朝上的法线（`n_y > 0`），并优先最高法线；然后用与 M1.123 相同的 `J = -(2m/7)·grip/1000·v_slip` 同时更新线速度与自旋。平台静态体被跳过，避免和平台自己的 support 路径重复施冲量；球体没有位置搬运，静摩擦由 solver 的法向接触负责。静态体没有表面速度，所以滑动的球会转成滚动，已有的自旋也能把球推走。场景格式升到 `trit-world 10`，static 行末尾追加 `grip:<permille>`；解析器接受 11–14 字段，旧 v1–v9 缺省 `1000`，写文件总是 v10。新增 7 条 world 测试：静态盒地板上 `[1000,0,0]` 变成 `[715,0,0]` / `-7125 mrad/s`、静止球 `-5000` 自旋推 14 mm、grip 0 保持滑动、胶囊顶帽同样滚、v10 往返、setter 夹值与解析器拒绝 `grip:1001`。默认 **650**、SQLite **655**、`crc-soft` **650**（§5.102）。
 
+M1.125 把 M1.124 留下的两条边界补上。静态接触不再只接受朝上的法线：`static_contact_normal_millionths` 对盒的最近点、竖直胶囊的轴段最近点返回任意方向的单位法线，`apply_static_contacts` 按静态表顺序把该 tick 内的所有候选逐个交给同一个 `tangent_contact_impulse`。因此球在楼层-墙角的两个切向约束都会生效，而不是只选 `n_y` 最大的一个；平台静态体仍通过 `platforms.contains_key` 跳过，平台乘员仍只走 M1.123 的路径。球-球新增 `sphere_pair_impulse`：法线从 `b` 指向 `a`，接触点是 `-Ra n` 与 `+Rb n`，相对接触速度包含两边的自旋；切向有效质量是 `2·ma·mb/(7·(ma+mb))`，同一个 `J` 等大反向更新两球的线速度与角速度。`apply_sphere_contacts` 用 **本步开始中心** 重建一个只含球体的小网格做宽相位、用 `prev_center_mm` 判接触，每对只处理一次，并按 body 表顺序把前一对的冲量给后一对看到；这样两个都快到已分开的球，仍按本步开始时是否接触来施冲量。球-球抓地固定 `1000`，没有逐对材质字段。场景仍是 `trit-world 10`，`trit-pack 2`、LSSMJ `view-api/2`、`SceneFrame` / `InstanceView` 均未改。新增 4 条 `contact_m1125.rs` 测试：静态侧壁把 `[0,0,1000]` 变成 `[0,0,715]` / `+7125 mrad/s` y 自旋；grip 0 保持滑动；两球 `[0,0,1000]` 与静止球给出 858 / 142 mm/s，两球 y 自旋都是 `+3550 mrad/s`；5000 / 3000 mm/s 的快球对仍按本步开始的接触得到 4715 / 3285 mm/s、两球 y 自旋 `+7125 mrad/s`，证明宽相位用的是本步开始中心而不是 solver 后的位置。默认 **654**、SQLite **659**、`crc-soft` **654**（§5.103）。
+
 - `crates/trit-spatial`（M1.51、M1.52；M1.61 起只剩几何）：零依赖的空间结构——`Aabb`（触碰面不算重叠）、`Grid`（均匀网格宽相位，`pairs`/`query`/`raycast` DDA）、`AabbM` 与 `Frustum`（保守 8 角判定，给 `trit-swrast` 剔除用）、`Ray`、`sweep_toi`（闵可夫斯基 + slab）。它被两条分支共用：求解器和渲染器都可以依赖它，它谁都不依赖。13 个测试（§5.29、§5.30）。示例：`--example spatial_demo`、`--example sweep_demo`。
 - `crates/trit-sim`（M1.55、M1.57–M1.60；M1.61 从 `trit-spatial` 拆出）：动力学层，只依赖几何——`move_and_slide`/`Slider`（停在墙前 1 mm、沿墙滑动、起点陷进去会推出来）、`Sim`/`SpaceSim`（拥有 body 表，每空间一份静态网格、只在地形改动时重建，按 space 隔离）、M1.59 起 body 之间走真 swept（宽相位 `prev ∪ prev+plan`、窄相位相对运动求 TOI 后按比例截断，`swept`/`sweep_passes` 可配）、M1.60 在接触上做按质量加权的完全非弹性动量交换（`mass` 可设、0 = 无限大），静态挡住的轴把速度清零，于是“推”成立。25 个测试（§5.33、§5.35–§5.38）。示例：`--example swept_demo`、`--example push_demo`、`--example slide_demo`。
 - `crates/trit-sched`（M1.48）：唯一允许 FFI 的 crate——`deny(unsafe_code)` + 平台模块 `#[allow]`，Windows 走 `kernel32`、Linux 走 `setpriority`/`sched_setaffinity`；`set_current_thread_priority` / `pin_current_thread` / `current_thread_priority` / `core_count`，全部返回 `io::Result`，失败由调用方报告。不接线，`Pacer` 与 `RenderThread` 保持无副作用（§5.26）。
@@ -225,7 +227,7 @@ trit-engine/
 │  ├─ trit-check/         # 只看位置的场景检查：十三项（含关卡几何、越界、相机与卡住）+ 多场景（--example health_demo / scene_demo / wall_demo / door_sweep_demo / platform_demo / stuck_demo / scene_set_demo）
 │  ├─ trit-spatial/       # 零依赖几何与空间：Aabb/Grid/Frustum/Ray/sweep（--example spatial_demo / sweep_demo）
 │  ├─ trit-sim/           # 动力学层：move_and_slide（可带碰撞层）/ Sim / 动量交换（--example swept_demo / push_demo / slide_demo）
-│  ├─ trit-world/         # 世界：zone（场景）/ body / 静态体（盒或胶囊，可分层、可设滚动抓地）/ 触发器 / 边界 / 平台（盒或胶囊，可设侧向摩擦与滚动抓地）/ 每 tick 重建的网格 / 形状感知扫掠 / 场景文本存档 v10 / 关卡包 manifest v2 与事务保存（--example scene_file_demo、level_pack_demo）
+│  ├─ trit-world/         # 世界：zone（场景）/ body / 静态体（盒或胶囊，可分层、可设滚动抓地、任意方向切向接触）/ 触发器 / 边界 / 平台（盒或胶囊，可设侧向摩擦与滚动抓地）/ 每 tick 重建的网格 / 形状感知扫掠 / 场景文本存档 v10 / 关卡包 manifest v2 与事务保存（--example scene_file_demo、level_pack_demo）
 │  └─ trit-headless/      # 坐标/区域验收演示 + 回归测试
 ├─ lean/                  # Lean 4 模型与证明
 ├─ scripts/dev-env.ps1    # 环境自检/修复：盘符、target-dir、git 依赖、设计文档链
@@ -339,8 +341,8 @@ origin rebase                  landing 世界坐标 before == after，preserved=
 
 ## 验收
 
-- `cargo test --workspace`：650 项通过（32 内核单测 + 1 无头演示回归 + 8 store 单测 + 5 CAS/GC + 6 cold queue + 5 cold start + 11 CommitCoordinator + 22 Journal/reader/GC + 1 multi-zone + 6 Snapshot + 2 zone GC + 1 online GC + 3 GC scheduler + 68 view-adapter + 16 latency + 15 input（5 帧 + 10 录制/held）+ 152 world（6 世界 + 6 触发器 + 5 接触 + 5 接触边 + 13 查询 + 6 静态体 + 4 移动静态体 + 7 静态扫掠 + 5 层过滤 + 2 边界 + 14 平台 + 3 卡住 + 3 刚体搬运 + 5 场景集 + 6 场景文件 + 19 关卡包 + 4 胶囊 + 3 静态胶囊 + 13 胶囊平台 + 8 球体滚动 + 8 滚动牵引 + 7 静态支撑滚动）+ 79 runtime（含 6 状态机单元 + 5 状态集成 + 2 分层 + 7 输入接帧 + 2 录制回放 + 6 世界接帧 + 3 静态实例 + 6 场景集 + 1 场景文件 + 3 关卡包 + 1 形状槽 + 1 球体旋转）+ 25 swrast（含 3 集成 + 3 形状槽 + 1 球体条带）+ 4 sched + 17 game（落地 + 撞墙 + 跳跃 + runtime 钩子 + 两场景 + 台阶 + 蹲伏 + 跑 + 持键 + 内建相机 + 纯逻辑相机 + 坡道 + owned 持键 + 玩家胶囊 + 推箱 + 圆形足底 + 胶囊站起）+ 101 check（19 场景 + 6 世界 + 5 看门狗 + 17 gate + 5 inspector + 7 关卡几何 + 1 门扫过 + 3 层过滤 + 4 越界 + 5 相机 + 2 卡住 + 3 场景集 + 2 场景轮转 + 13 胶囊 + 3 三轴盒 + 6 静态胶囊）+ 19 spatial（14 单测 + 5 胶囊形状）+ 51 sim（含 14 胶囊））。
-- `cargo test --workspace --features trit-store/sqlite`：655 项通过（默认 650 + 5 个 `cold.rs` SQLite 冷层测试）；`--features trit-store/crc-soft` 同样 650 项（回 slicing-by-8，值逐位相同）。`crc-hw` 自 M1.29 起默认开。
+- `cargo test --workspace`：654 项通过（32 内核单测 + 1 无头演示回归 + 8 store 单测 + 5 CAS/GC + 6 cold queue + 5 cold start + 11 CommitCoordinator + 22 Journal/reader/GC + 1 multi-zone + 6 Snapshot + 2 zone GC + 1 online GC + 3 GC scheduler + 68 view-adapter + 16 latency + 15 input（5 帧 + 10 录制/held）+ 156 world（6 世界 + 6 触发器 + 5 接触 + 5 接触边 + 13 查询 + 6 静态体 + 4 移动静态体 + 7 静态扫掠 + 5 层过滤 + 2 边界 + 14 平台 + 3 卡住 + 3 刚体搬运 + 5 场景集 + 6 场景文件 + 19 关卡包 + 4 胶囊 + 3 静态胶囊 + 13 胶囊平台 + 8 球体滚动 + 8 滚动牵引 + 7 静态支撑滚动 + 4 球体接触）+ 79 runtime（含 6 状态机单元 + 5 状态集成 + 2 分层 + 7 输入接帧 + 2 录制回放 + 6 世界接帧 + 3 静态实例 + 6 场景集 + 1 场景文件 + 3 关卡包 + 1 形状槽 + 1 球体旋转）+ 25 swrast（含 3 集成 + 3 形状槽 + 1 球体条带）+ 4 sched + 17 game（落地 + 撞墙 + 跳跃 + runtime 钩子 + 两场景 + 台阶 + 蹲伏 + 跑 + 持键 + 内建相机 + 纯逻辑相机 + 坡道 + owned 持键 + 玩家胶囊 + 推箱 + 圆形足底 + 胶囊站起）+ 101 check（19 场景 + 6 世界 + 5 看门狗 + 17 gate + 5 inspector + 7 关卡几何 + 1 门扫过 + 3 层过滤 + 4 越界 + 5 相机 + 2 卡住 + 3 场景集 + 2 场景轮转 + 13 胶囊 + 3 三轴盒 + 6 静态胶囊）+ 19 spatial（14 单测 + 5 胶囊形状）+ 51 sim（含 14 胶囊））。
+- `cargo test --workspace --features trit-store/sqlite`：659 项通过（默认 654 + 5 个 `cold.rs` SQLite 冷层测试）；`--features trit-store/crc-soft` 同样 654 项（回 slicing-by-8，值逐位相同）。`crc-hw` 自 M1.29 起默认开。
 - `cargo test -p trit-store --features duckdb --test cold_duckdb`：5 项通过（DuckDB 冷层 catalog）。
 - `TRIT_PG_URL=... cargo test -p trit-store --features postgres --test cold_postgres -- --ignored`：5 项通过（Ubuntu 22.04 + PostgreSQL 14.25，`--test-threads=8`）。不带 `TRIT_PG_URL` 时同一命令报 5 ignored，不是通过。
 - `cargo clippy -p trit-store --features postgres --all-targets -- -D warnings`：通过。

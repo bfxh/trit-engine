@@ -4042,3 +4042,16 @@ capsule 480x270: 480 triangles, 4016 covered px, hash 25941f3ea3563c38
   - v10 往返保留 `grip:600`；旧 v9 static 行缺省 `1000`；`grip:1001` 解析报“exceeds 1000”；setter 把 4000 夹到 1000。
 - **测试账**：默认 **643 → 650**、SQLite **648 → 655**、`crc-soft` **643 → 650**；world **145 → 152**（新增 7 条 `static_roll.rs`），其余 crate 计数不变。`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - **边界**：只处理朝上的静态支撑（盒顶 / 胶囊顶帽），不做静态侧壁摩擦；仍只有球体；没有重力、法向冲量、Coulomb μN、滚动阻力、球-球接触、OBB、持久角动量张量或连续冲量队列。查询用 solver 前球心，因此刚离开支撑的那一 tick 仍可能收到最后一次冲量；这是单次接触的近似，不是连续碰撞求解。
+
+#### 5.103 M1.125：静态侧壁与球-球切向接触
+
+- **静态接触不再挑朝上法线**：`static_contact_normal_millionths` 对盒取最近点、竖直胶囊取轴段最近点，只要求球心不在静态包络内部，返回任意方向的单位法线。`apply_static_contacts` 仍用 `prev_center_mm` 和 `RIDE_SKIN_MM` 查询，但把本 tick 的所有候选按静态表顺序逐个施加同一个 `tangent_contact_impulse`；一个球在楼层-墙角会连续收到地面与墙面的两个切向约束，而不是只保留 `n_y` 最大的一个。平台静态体仍被 `platforms.contains_key` 跳过。
+- **球-球冲量**：`sphere_pair_impulse` 的 `normal` 从 `b` 指向 `a`，接触点分别是 `-Ra n` 与 `+Rb n`，两边接触速度 `v + ω×r` 都参与相对滑移。切向有效质量 `2·ma·mb/(7·(ma+mb))`，`J` 等大反向加到两球线速度；角冲量 `r×J` / `r×(-J)` 用各自 `I = 2/5 mR²` 更新自旋，仍夹在 `MAX_BODY_SPIN_MRAD_S`。抓地固定 `1000`，这是每对每 tick 一次的理想切向冲量。
+- **宽相位与顺序**：`apply_sphere_contacts` 用 `prev_center_mm` 重建一个只含球体的小网格做宽相位，再用同一个开始中心计算接触几何（solver 已把本步的球移开），按 body 表顺序每对只处理一次；局部 body 表让前一对的冲量对后一对可见。球-球路径在静态接触之后运行，法向去穿透仍归 `trit-sim`。
+- **实测**：
+  - 静态侧壁 `x=500..600`、球 `r=100` 在 `[400,0,0]`、速度 `[0,0,1000]`、100 ms、grip 1000：速度 `[0,0,715]`，角速度 `[0,+7125,0]`。
+  - 同一侧壁 grip 0：速度仍 `[0,0,1000]`、自旋 0、朝向 identity。
+  - 两球 `r=100` 在 `[0,0,0]` / `[200,0,0]`，左球速度 `[0,0,1000]`、右球静止、100 ms：左 858、右 142 mm/s，两球 `angular_velocity=[0,3550,0]`；整数冲量把相对接触滑移压到约 6 mm/s。
+  - 同一对球，左球 `[0,0,5000]`、右球 `[0,0,3000]`：本步结束已分开，仍按开始时的接触得到 4715 / 3285 mm/s、两球 `[0,7125,0]`；宽相位用的是 `prev_center_mm` 重建的开始网格，不是 solver 后的位置。
+- **测试账**：默认 **650 → 654**、SQLite **655 → 659**、`crc-soft` **650 → 654**；world **152 → 156**（新增 4 条 `contact_m1125.rs`），其余 crate 计数不变。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- **边界**：球-球抓地是固定常量，没有逐对材质、静摩擦阈值或 μN 上限；没有重力、法向冲量、恢复系数、滚动阻力、OBB、持久角动量张量或连续冲量队列。静态路径仍是“每 tick 一次”的接触近似，多接触按表顺序 Gauss-Seidel 一遍，不迭代；球-球也只处理球体，盒 / 分段胶囊仍不参与。场景 `trit-world 10`、`trit-pack 2`、LSSMJ `view-api/2`、`SceneFrame` / `InstanceView` 未改。

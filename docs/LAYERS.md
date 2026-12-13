@@ -630,3 +630,12 @@ Boot ──► Running ──► Paused
 - **v10 是 L2 持久化**：`trit-world 10` 只在 static 行尾加 `grip:<permille>`；解析器接受 11–14 字段，旧 v1–v9 缺省 `1_000`，写出总是 v10。platform 行仍是 v9 的 8 字段，`trit-pack 2`、LSSMJ `view-api/2`、`SceneFrame` / `InstanceView` 没有新字段。
 - **没有破的边**：`trit-world` 仍不依赖 `trit-check` / `trit-runtime` / 渲染；`trit-check` / `trit-game` 仍不读 `orientation_q30`；`trit-swrast` 仍只认 `SceneFrame`。静态 grip 只影响球体的线速度 / 角速度，不改变静态几何或渲染实例。
 - **边界**：只处理朝上的静态支撑（盒顶 / 胶囊顶帽），不做静态侧壁摩擦；仍只有球体；没有重力、法向冲量、Coulomb μN、滚动阻力、球-球接触、OBB、持久角动量张量或连续冲量队列。查询用 solver 前球心，刚离开支撑的那一 tick 仍可能收到最后一次冲量，这是单次接触近似。
+
+## 7.61 M1.125 实际动了什么：任意方向静态接触与球-球冲量仍归世界
+
+- **法线仍由世界组合**：`static_contact_normal_millionths` 只读 `trit-spatial` 的 `Shape` / `Aabb` / `Capsule` 字段，盒取最近点、竖直胶囊取轴段最近点，不再要求 `n_y > 0`。`trit-spatial` 仍不知道“支撑”或“滚动”，`trit-sim` 不参与这个查询。
+- **多接触是世界的单遍顺序**：`apply_static_contacts` 用局部 `Body` 副本依次施加每个静态候选的 `tangent_contact_impulse`，所以地面和侧壁的冲量会互相看到；这是本层的 Gauss-Seidel 一遍，不是求解器迭代，也不改变 `trit-sim` 的静态窄相位。
+- **球-球冲量归世界**：`sphere_pair_impulse` 自己算接触点、相对接触速度、切向有效质量和角冲量；`apply_sphere_contacts` 用 `prev_center_mm` 重建本步开始的球体小网格做宽相位，只把最终的线速度 / 角速度写回 `Body` 和 `Mover`。`trit-sim` 仍只收线速度，不知道球-球摩擦或角速度。
+- **求解器与视图契约不动**：`trit-sim` 的法向响应、扫掠、去穿透和层过滤一行未改；`SceneFrame` / `InstanceView` 没有新字段，`Runtime::owned_instances` 和 `trit-swrast` 仍只读已有的 `rotation`。
+- **持久化不动**：场景仍是 `trit-world 10`，球-球抓地没有场景字段；`trit-pack 2`、LSSMJ `view-api/2` 不变。`World` 仍不依赖 `trit-check` / `trit-runtime` / 渲染。
+- **边界**：球-球抓地固定 `1000`，没有逐对材质、μN 上限、静摩擦阈值或连续冲量队列；静态侧壁只是同一 `J` 的扩展，没有法向力 / 重力 / 恢复系数。多接触和球-球都按表顺序一遍，不迭代，也不处理盒 / 分段胶囊的球-球接触。
