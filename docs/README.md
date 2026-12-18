@@ -13,6 +13,7 @@
 | [SNAPSHOTS.md](SNAPSHOTS.md) | 文件 Snapshot 的 envelope、CRC 布局与加载/保存路径 | 8 KB |
 | [ZONE-LOCK.md](ZONE-LOCK.md) | 谁能写一个 Zone、在线 reader 怎么共存 | 6 KB |
 | [NOISE-STABILITY.md](NOISE-STABILITY.md) | 哪些数字差异算噪声、哪些算回归（判据本身） | 5 KB |
+| [test-budget-note.md](test-budget-note.md) | `trit-cli` / self-update / `trit-build` 组合测试的预算判断：哪些维度可砍、哪些因故障相关性必须保留 | 12 KB |
 | [M0.md](M0.md) | M0 的验收记录与失败修复 | 5 KB |
 
 原始数据（`*-raw.txt`）是上面几份文档里数字的出处，**不清理**：结论可以改，证据要留。
