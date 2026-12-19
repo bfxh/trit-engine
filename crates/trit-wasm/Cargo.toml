@@ -1,0 +1,19 @@
+[package]
+name = "trit-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Layer L3: bounded WebAssembly sandbox that emits engine mod commands"
+
+[dependencies]
+trit-mod = { path = "../trit-mod" }
+trit-scene = { path = "../trit-scene" }
+wasmi = "=2.0.6"
+
+[dev-dependencies]
+wat = "=1.264.0"
+trit-world = { path = "../trit-world" }
+trit-replay = { path = "../trit-replay" }

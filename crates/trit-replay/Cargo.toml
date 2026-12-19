@@ -1,0 +1,16 @@
+[package]
+name = "trit-replay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Layer L3: deterministic command replay, state digests and reproducible gameplay RNG"
+
+[dependencies]
+trit-kernel = { workspace = true }
+trit-mod = { path = "../trit-mod" }
+trit-scene = { path = "../trit-scene" }
+trit-scene-runtime = { path = "../trit-scene-runtime" }
+trit-world = { path = "../trit-world" }

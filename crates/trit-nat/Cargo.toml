@@ -1,0 +1,12 @@
+[package]
+name = "trit-nat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Layer L3: STUN mapped-address discovery, UDP hole-punch and UDP relay fallback primitives"
+
+[dependencies]
+getrandom = "=0.3.4"

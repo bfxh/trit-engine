@@ -1,0 +1,56 @@
+TRITRUNTIMESAVE 2
+2ce8c0bc2b750d77
+slot slot_1
+generation 1
+label_len 17
+label golden 存档 ✨
+tick 5
+elapsed_ns 80000000
+entities 2
+resources 3
+events 2
+timers 1
+checkpoint_version 2
+payload_len 1089
+payload_digest caf7e0f57e8931ff4afcd399f230b3e0
+payload
+trit-scene-runtime-checkpoint 2
+time 5 80000000 16000000 16000000
+accumulator_ns 0
+dropped_steps 0
+resources 3
+resource flags list[true,null]
+resource label text:"关卡 1"
+resource score int:12
+timers 1
+timer pulse 50000000 true 30000000 80000000 1 false false
+events_capacity 1024
+events_dropped 0
+events_emitted_total 2
+events_next_seq 2
+events_next_subscription_id 3
+events 2
+event 0 1 run.step int:1
+event 1 3 run.step int:3
+subscriptions 2
+subscription 1 0 0 all
+subscription 2 0 0 name run.step
+system_states 0
+scene_bytes 555
+trit-scene 1
+next_id 3
+entity 1
+parent none
+children
+component mover vec3i(10,0,-5)
+component name text:"runner"
+component transform map{"rotation_q30":list[int:0,int:0,int:0,int:1073741824],"scale_q16":list[int:65536,int:65536,int:65536],"translation_mm":vec3i(150,0,-25)}
+component visible true
+end
+entity 2
+parent none
+children
+component name text:"spinner 旋转"
+component spin int:8
+component transform map{"rotation_q30":list[int:0,int:0,int:0,int:1073741824],"scale_q16":list[int:65536,int:65536,int:65536],"translation_mm":vec3i(250,75,-15)}
+end

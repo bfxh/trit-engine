@@ -42,6 +42,24 @@
 | L3 | `trit-game` | 玩家规则：输入意图 → 速度，重力/跳跃/落地探测；跑在 `World::tick` 之前 | spatial · world | 帧循环、渲染器、检查器、帧格式 |
 | L3 | `trit-check` | 只看位置的场景体检（可接调用方的体表，也可接循环拥有的世界与关卡几何） | spatial · world | 帧循环、渲染器、怎么 tick |
 | L3 | `trit-store` | Journal / Snapshot / CAS / GC | kernel | 帧内的一切 |
+| L1 | `trit-audio` | 确定性 PCM 混音、WAV 解码、空间衰减/声像、事件队列与优先级/限额配音（不接设备） | 无 | 世界、帧循环、后端、真实音频设备 |
+| L1（设备） | `trit-audio-device` | Windows WASAPI 共享模式事件驱动输出流（原始 COM FFI，零第三方依赖）、f32/PCM16/PCM32 混音格式编码、`WavSink` 离线输出、`StreamResampler`（非 Windows 返回 Unsupported） | 无 | 世界、帧循环、渲染、混音算法 |
+| 独立（3D 物理） | `trit-physics` | 确定性 3D 刚体求解器：球/有向盒/胶囊、SAT 15 轴+面裁剪与边-边接触、顺序冲量、库仑摩擦/恢复/阻尼、四元数精确积分、分裂冲量位置修正（零依赖，不接入旧 World/帧循环） | 无 | 旧 World 求解器、帧循环、渲染、视图契约 |
+| 独立 | `trit-media` | 2D 素材/合成编辑文档、混合/蒙版/效果/预设、撤销与 CLI | 无 | 帧循环、物理、渲染、音频设备 |
+| 独立 | `trit-scene` | 通用实体/组件、层级整数变换、预制体与库、场景组合/引用、schema、diff/patch、索引、生命周期事件与订阅 | 无 | body/物理世界、帧循环、渲染、视图契约 |
+| 独立 | `trit-cook` | 资产 GUID/路径库、importer 注册表、依赖拓扑、内容寻址缓存、增量 cook 清单/bundle、变更检测 | 解码器、场景格式、物理世界、帧循环、渲染 |
+| L3 | `trit-anim` | 通用场景关键帧 clip、缓动/四元数 slerp、标记、播放器与交叉淡入、状态机与文本快照、BlendTree（含 Blend2D）/层/事件/根运动、IK 元数据与 FABRIK IK 求解器（`solve_ik_chain`/`solve_ik_chain_scene`，极向量/权重/不可达拉伸）、统一动画图 | 物理/World、帧循环、渲染、视图契约 |
+| L3 | `trit-scene-runtime` | 通用场景固定步阶段调度、顺序约束、原子回滚、查询、资源、事件/订阅、计时器、命令缓冲、变更检测、并行系统、v1/v2 checkpoint | World/求解器、帧循环、渲染、视图契约 |
+| L3 | `trit-assets` | 实际内置 importer、项目配置、cook CLI、外部 importer 协议、GUID 运行时资产库/热重载、场景资产引用校验、bundle/签名工具 | 不依赖运行时调度器、物理求解器、帧循环、渲染器；图片/glTF 解码由 LSSMJ 适配 crate 提供 |
+| L3 | `trit-netcode` | 通用实体复制快照/增量编码、可靠 UDP+拥塞控制、通用 Predictable 预测回滚 | 不认物理 World/求解器/帧循环/渲染/视图契约；可靠层不建 socket/线程，不加密 |
+| L3 | `trit-netsvc` | 基于 link/secure/nat/predict 的 TLS 权威服务循环、租约重连、客户端预测服务、NAT UDP 通道；通用 `SceneRuntime` 权威服务/客户端（增量/全量快照、AOI、带宽预算、校验器、录制回放、组件命令预测、可靠 UDP 直连/NAT 数据面与回退、响应式重连基线、`trit-netserver` 无头服务端） | 不直接依赖求解器/帧循环/渲染/视图契约，不改 link/secure/nat/predict 格式，不加密 NAT 明文载荷；通用场景帧经中性 link Snapshot 信封承载 |
+| 独立 | `trit-config` | CVar/配置值、注册表、控制台命令与变量持久化 | 无（不依赖运行时/World/渲染） |
+| 独立 | `trit-l10n` | Locale、消息表、回退/插值、目录加载与确定性文本 | 无（不依赖运行时/World/渲染） |
+| 质量（harness） | `trit-qa` | golden 兼容基线（v1 冻结 + v2 当前）、格式版本迁移/检测（含 v1→v2）、确定性 fuzz/属性、10k 实体与高丢包 soak、基准预算、质量脚本/CI | 不进入运行时依赖图；只读调用各格式/资产/编辑 crate API 与 `trit-netcode`；不伪造历史版本格式 |
+| L3 | `trit-mod` | manifest 治理、确定性脚本 VM、预算内命令产出 | kernel | 可变世界、帧循环、渲染 |
+| L3 | `trit-link` | 服务器权威命令、快照与有界 wire 协议 | kernel · world | 帧循环、求解器、渲染 |
+| L3 | `trit-stream` | 场景距离滞回、容量/每帧预算、Runtime 装卸 | kernel · runtime · world | 求解器、渲染、体检 |
+| L3 | `trit-editor` | 无界面编辑命令、事务、撤销重做、保存基线 | world | 帧循环、求解器、渲染、UI |
 | L4 | `trit-swrast` | 把 `SceneFrame` 变成真像素 | view-adapter · spatial | body、tick、循环 |
 | — | `trit-headless` | M0 演示（示例，不是层） | kernel | — |
 
@@ -116,7 +134,7 @@ Boot ──► Running ──► Paused
 - **输入层只有"一帧输入"，没有设备线程模型**：`InputSource` 是拉取式（`poll(now_ns)`），谁在什么线程上采集、要不要自己的环形缓冲，都没定。真设备仍然走 `ViewBackend::drain_input` / `latest_pointer`；`trit-input` 目前服务于回放、脚本和测试。
 - **世界只有盒子，且串行**：没有球/胶囊/凸包/三角网格；8 个 zone 顺序 tick；网格每 tick 全量重建（128 体约 115 µs/tick，见 §5.41.4），没有睡眠体或脏区增量。
 - **zone 不卸载**：按需创建，但没有"离得远就休眠/流式加载"。
-- **输入层只有指针 + 事件，没有输入语义**：没有按键重复、没有 IME 组字态、没有多指/触摸、没有手柄轴，也没有"这一帧按下了什么"的边沿查询——那些要么进 `InputFrame`，要么进下一层（绑定/动作映射），现在都不存在。
+- **输入语义仍有设备边界**：`InputState` 已提供持键快照的按下/释放边沿，`ActionMap` 已提供多键动作和数字轴；按键重复、IME 组字态、多指/触摸和手柄模拟轴尚未提供。设备失焦由调用方清理输入源和动作状态，运行时进入暂停/关闭时会清掉待消费输入。
 
 ## 7.1 M1.62 实际动了什么：输入成为一层
 
@@ -639,3 +657,53 @@ Boot ──► Running ──► Paused
 - **求解器与视图契约不动**：`trit-sim` 的法向响应、扫掠、去穿透和层过滤一行未改；`SceneFrame` / `InstanceView` 没有新字段，`Runtime::owned_instances` 和 `trit-swrast` 仍只读已有的 `rotation`。
 - **持久化不动**：场景仍是 `trit-world 10`，球-球抓地没有场景字段；`trit-pack 2`、LSSMJ `view-api/2` 不变。`World` 仍不依赖 `trit-check` / `trit-runtime` / 渲染。
 - **边界**：球-球抓地固定 `1000`，没有逐对材质、μN 上限、静摩擦阈值或连续冲量队列；静态侧壁只是同一 `J` 的扩展，没有法向力 / 重力 / 恢复系数。多接触和球-球都按表顺序一遍，不迭代，也不处理盒 / 分段胶囊的球-球接触。
+
+## 8. 基础扩展模块（2026-12-17）
+
+本节记录非物理基础 crate 的层边界；求解器、视图契约和前端职责不变。
+
+| crate | 层 | 依赖 | 对外只做 | 不越过的边 |
+| --- | --- | --- | --- | --- |
+| `trit-audio` | L1 | 无 | 原始 PCM 解码与确定性混音输出 | 不认世界/帧/后端，不接音频设备或 FFI |
+| `trit-mod` | L3 | `trit-kernel` | manifest/版本/能力治理、字节码 VM、命令队列 | 不持有可变 `World`、不驱动帧循环、不建沙箱假象 |
+| `trit-link` | L3 | `trit-kernel` · `trit-world` | 权威命令校验与 tick、全量快照、有界 wire/TCP 帧 | 不预测、不求解、不处理加密/认证、不建前端 |
+| `trit-stream` | L3 | `trit-kernel` · `trit-runtime` · `trit-world` · `trit-scene` · `trit-jobs` | World 路径按观测位置滞回装卸场景；通用路径把 Scene 文件 compose/despawn 到宿主 Scene；异步有界解析加载器 | 不直接解析场景策略、不删外部 SceneId、不清理宿主已有实体，不做渲染或 Zone 求解 |
+| `trit-editor` | L3 | `trit-world` · `trit-scene` | World 整数编辑命令/事务/撤销重做/保存基线；通用 SceneDocument 命令/预制体实例化/事务/保存 | 不驱动 tick、不做物理校验、不实现 GUI，不绕过历史直接给出可变 Scene |
+| `trit-jobs` | L1 | 无 | 有界后台 worker、取消、超时、panic 隔离、优雅关闭 | 不认世界、帧循环或后端，不抢占正在运行的任务 |
+| `trit-replay` | L3 | `trit-kernel` · `trit-mod` · `trit-world` · `trit-scene` | World 命令/摘要/TRITREPLAY 回放；通用 SceneReplayCommand、advance 钩子、diff 报告与 TRITSCENEREPLAY；可复现 RNG | 不伪造物理/求解器或 Scene 自动 tick，不自动捕获输入，不使用加密摘要 |
+| `trit-save` | L3 | `trit-runtime` · `trit-scene` | 多槽多代 RuntimeCheckpoint 存档；SceneSaveLibrary 多代通用 Scene 存档、TRITSCENESAVE 与损坏回退 | 不驱动帧循环、不求解、不加密或认证，不改旧 TRITSAVE 或检查点格式 |
+| `trit-wasm` | L3 | `trit-mod` · `wasmi` | 受限 WASM 模块、严格导入 ABI、燃料/内存/命令限制、命令输出 | 不接 WASI/OS、不持世界、不驱动帧循环，不冒充进程隔离 |
+| `trit-secure` | L3 | `trit-link` · `rustls`/`ring`/`hmac`/`argon2` | TLS 1.2/1.3 传输、强制证书/主机名校验、mTLS、HMAC-PSK 与 Argon2id 密码认证、限流、PSK/TLS 热轮换 | 不提供跳过校验接口，不直接改 link 状态，不做无认证明文降级，不是用户数据库/CA 管理系统 |
+| `trit-nat` | L3 | `getrandom` | STUN 映射探测、固定包 UDP 打洞、应用级 UDP 中继与直连失败自动兜底 | 不认得游戏状态/会话/帧循环，不含 TURN/ICE/UPnP，中继不加密/认证业务载荷 |
+| `trit-predict` | L3 | `trit-link` | 本地玩家自由运动预测、pending 重放、权威快照校正与可视偏差 | 不拥有权威世界、不求解碰撞物理、不预测远端玩家 |
+| `trit-scene` | 独立（L0 无依赖） | 无 | 稳定实体/组件、整数层级变换、预制体、场景组合、有界生命周期事件、版本化确定性文本 | 不依赖或提及 body/物理世界、帧循环、渲染器或帧契约；不是编辑器/GUI |
+| `trit-cook` | 独立（无依赖） | 无 | 资产 GUID/路径库、importer 注册表、依赖图拓扑、内容寻址缓存、增量 cook 清单、打包依赖闭包、热重载变更集与原子文件 | 不解码图片/glTF、不认场景格式、不持物理世界/帧循环/渲染器 |
+| `trit-anim` | L3（通用场景） | `trit-scene` | 确定性关键帧 clip、富插值/四元数 slerp、文本格式、标记事件、循环播放器与交叉淡入 | 不认物理/帧循环/渲染，不改 `trit-scene` 自身语义，不依赖 demo |
+| `trit-scene-runtime` | L3（通用场景） | `trit-scene` | 固定步阶段/顺序约束系统调度、失败原子回滚、SceneQuery、命名资源、有界事件与 Timer | 不依赖 World/物理求解器/帧契约/渲染器，不另建渲染或物理循环 |
+
+`crates/trit-runtime/tests/layers.rs` 的 `ALLOWED` 与 `FORBIDDEN` 已覆盖全部扩展 crate，并禁止它们提及帧契约、渲染后端或上层运行时；`trit-scene` 另外被禁止提及 `trit-world`/`trit-sim` 与物理求解入口；`trit-mod` 的脚本在集成测试中只把命令应用到真实 `World`，`trit-link` 的权威服务器通过公开世界 API 驱动真实 body，`trit-stream` 通过 `Runtime` 稳定 `SceneId` 装卸真实场景文件，`trit-editor` 只读/经自身命令修改 `World`。
+
+**能力边界**：`trit-mod` 的 fingerprint 仅用于确定性比对（非加密签名），能力 allowlist 是准入不是安全沙箱；`trit-link` 是显式驱动的阻塞 TCP 帧库和服务器权威核心，不含自动 accept/tick 线程、UDP、预测/回滚、加密认证或跨服迁移；`trit-stream` 的 `SceneStreamer` 是同步内存调度，`AsyncSceneLoader` 只是有界后台读取/解析原语（不包含自动区域策略），运行中任务不可抢占；`trit-audio` 没有真实设备输出；`trit-editor` 不是 GUI 且不检查物理合理性；`trit-jobs` 是协作取消，不能强杀阻塞闭包；`trit-replay` 只复现 canonical 场景文本承载的状态，摘要与校验为非加密 FNV，不自动捕获输入；`trit-save` 只做损坏检测与多代回退，不做加密/认证，代轮换在并发写者下需要足够的最大代数。它们补齐的是引擎侧可测试基础，不是这些产品能力的全部实现。
+
+**v0.2 补充（2026-12-17）**：`trit-jobs` 的任务句柄与取消、`trit-replay` 的命令转换/摘要/编解码/文件、`trit-save` 的代文件/恢复/列表、`trit-stream` 的异步加载器均有独立测试；`trit-replay` 使用真实 `World` 和 `ModHost` 验证“命令→录制→回放→同摘要”，`trit-save` 使用真实 `RuntimeCheckpoint` 恢复并验证损坏回退。v0.2 新增依赖只涉及 trit 内部 crate。
+
+**v0.3 补充（2026-12-17）**：`trit-wasm` 使用 `wasmi 2.0.6` 解释真实 WASM 字节并把命令接入 replay/world 测试；`trit-secure` 使用 rustls/ring 做强制证书验证的 TLS 和 HMAC-SHA256 PSK 认证，并在真实 TCP 上验证错误密钥、错误证书、错误主机名、明文垃圾和失败后恢复；`trit-nat` 用假 STUN 服务器和真实 loopback UDP 验证映射探测/打洞；`trit-predict` 与真实 `AuthoritativeServer` 逐 tick 验证自由运动整数积分一致、pending 重放、快照偏差与校正平滑。v0.3 首次引入验证过的第三方基础库：`wasmi`、`rustls`、`ring`、`hmac`、`sha2`、`rustls-pemfile`、`getrandom`（测试 `wat`、`rcgen`），不触碰求解器、帧渲染和音频设备。
+
+**v0.4 补充（2026-12-17）**：`trit-secure` 增加强制 mTLS（`WebPkiClientVerifier` 无跳过模式）、Argon2id 密码存储（`argon2 0.6.0`、PHC、随机盐、未知用户 dummy 验证、凭据 zeroize）、按 IP/用户名限流（TLS 前查 IP、用户名已知且昂贵 Argon2 之前复查）、协议 v3 PSK key-id 宽限轮换与 TLS 证书/私钥/密码热替换；`trit-nat` 增加 128-bit token 应用级 UDP 中继服务/客户端与直连失败自动兜底。真实 TCP/TLS/rcgen CA 测试覆盖 mTLS、不信任证书、错误密码/密钥、限流锁定与恢复、轮换后旧/新连接行为及并发；UDP 测试覆盖中继转发、端点隔离、过期和掉线回退。仍不触碰物理求解器、GUI、真实音频设备。
+
+**v0.5 补充（2026-12-17）**：新增独立无依赖 `trit-scene`（实体/组件/层级变换/预制体/组合/生命周期事件/确定性文本）；`trit-editor`、`trit-stream`、`trit-replay`、`trit-save` 分别增量接入通用 `Scene`（`SceneDocument`、`GenericSceneStreamer`/`GenericAsyncSceneLoader`、`SceneReplay*`、`SceneSaveLibrary`），旧 `World` API、旧格式与旧测试全部保留；`ALLOWED` 表已登记四 crate 对 `trit-scene` 的依赖，`FORBIDDEN` 继续禁止它们触碰帧契约/渲染/上层循环。
+
+**v0.6 补充（2026-12-17）**：新增三个通用场景/资产能力 crate：`trit-cook`（零依赖资产 GUID/路径库、importer 注册、依赖拓扑、内容寻址缓存、增量 cook 清单/bundle 与变更检测）、`trit-anim`（依赖 `trit-scene` 的关键帧 clip/采样/标记/播放器/交叉淡入）、`trit-scene-runtime`（依赖 `trit-scene` 的固定步阶段调度/系统/原子回滚/查询/资源/事件/Timer）；`ALLOWED` 与 `FORBIDDEN` 已覆盖并保持不触碰 World/物理/帧契约/渲染。
+
+**v0.7 补充（2026-12-17）**：`trit-scene-runtime` 增加检查点、运行时 `Timers`、`Commands` 延迟缓冲、`SceneChanges` 组件变更检测、`ParallelSystem` 并行执行与 `Events` 订阅；`trit-save` 新增 `SceneRuntimeSaveLibrary`（`TRITRUNTIMESAVE 1`/`.runtime.sav`），`trit-replay` 新增 `SceneRuntimeReplay`（`TRITSCENERTREPLAY` v1）；新增 `trit-assets`（5 个内置 importer、`ProjectConfig`、`RuntimeAssetLibrary`/`RuntimeHotReload`、`validate_scene_assets`、bundle/verify、`trit-cook` CLI）；50-app 的 `trit-cook-lssmj` 提供 PNG/GLB importer 适配。分层 `ALLOWED`/`FORBIDDEN` 已覆盖并有测试；上述路径不涉及物理求解器与真实音频设备。
+
+**v0.8 补充（2026-12-17）**：`trit-scene` 增加嵌套预制体/`PrefabLibrary`/`ComponentRegistry`/`SceneDiff`+patch/`SceneIndex`；`trit-anim` 增加 `AnimationStateMachine`/`BlendTree`+`AnimationLayerStack`/`AnimationEventRouter`；新增 `trit-netcode`（`TRITNCD1` 快照增量、`TRITRUD1` 可靠 UDP/AIMD、`RollbackPredictor`）与 `trit-netsvc`（TLS 权威服务循环、身份租约重连、`ClientService`、NAT UDP 通道）；`trit-editor` 增加 `SceneWorkspace`/完整命令/三路合并/资产引用/`trit-editor` CLI；新增 `trit-qa`（golden/fuzz/bench/迁移/脚本）并扩展跨平台 CI 与 `docs/QUALITY.md`。`ALLOWED`/`FORBIDDEN` 已覆盖新 crate；仍不触碰物理求解器与真实音频设备。
+
+**v0.9 补充（2026-12-17）**：`trit-netsvc` 新增通用 `SceneRuntime` 权威服务/客户端（`SceneServerService`/`SceneClientService`、`ReplicationFilter`、`SnapshotHistory` 增量/全量快照、`SceneInputHandler`/`KinematicInputHandler`、`ScenePredictionConfig`+`RollbackPredictor<EntityKinematicState>`、身份租约重连、`RequestFull`）；50-app 的 `trit-cook-lssmj` 新增 cooked→LSSMJ `AssetLibrary` 加载（`build_lssmj_assets`/`LssmjAssetLoader`）与原子热重载（`LssmjAssetHotReload`），并扩展 PNG/GLB importer 的 `texture_id`/`model_id` 产物。旧 World 服务/客户端、物理求解器、真实音频设备与 demo 均未改动。
+
+**v1.0 补充（2026-12-19）**：通用场景网络数据面补齐可靠 UDP 直连与 NAT 中继（`SceneUdpClientConfig`/`SceneUdpServerConfig`、`ReliableConnection` 握手/分片/ACK/RTO、`UdpDisable` 回退、suspend/resume、`UdpChannel::try_recv` 非阻塞中继接收）、AOI 焦点与滞回（清焦点强制全量）、每客户端带宽预算、输入校验器链（速度/速率/链）、服务端网络录制导出 `SceneNetReplay`、组件命令预测/回滚（`predict_command`/`SceneComponentCommand`）、无头服务端二进制 `trit-netserver`（配置文件/日志/JSON 指标/优雅退出/多实例）；`trit-audio` 增加 `SceneAudio`/`spatialize`/事件队列/配音限额与优先级抢占（仍不接设备）；`trit-anim` 增加 IK 元数据/统一动画图/状态机文本快照；`trit-qa` 增加 v1→v2 迁移（checkpoint/save）、10k 实体场景索引与最大快照 delta soak、31% 丢包可靠 UDP soak、`netcode_delta`/`reliable_udp_loss` 基准、真实 `fuzz/`（`cargo-fuzz` + `libfuzzer-sys`）5 个目标；`trit-netsvc` 增加确定性 wire 帧 fuzz、高级场景测试与 2 客户端重连 soak；50-app `trit-cook-lssmj` 增加 `CookedAssetRuntime`/场景引用往返/外部 importer 接入与变异 fuzz。`ALLOWED`/`FORBIDDEN` 已同步（`trit-qa` 新增 `trit-netcode`）；仍不实现物理求解器与真实音频设备。
+
+**v1.1 补充（2026-12-20）**：全引擎补全新增两个零第三方依赖 crate：`trit-physics`（独立 3D 刚体物理：球/有向盒/胶囊、SAT 面裁剪+边-边接触、顺序冲量+库仑摩擦/恢复、四元数精确积分、分裂冲量位置修正）与 `trit-audio-device`（L1 设备层：Windows WASAPI 共享模式事件驱动输出流、原始 COM FFI、f32/PCM16/PCM32 编码、`WavSink` 离线输出、`StreamResampler`；非 Windows 返回 `Unsupported`）；`trit-anim` 在 IK 元数据之上新增纯 FABRIK 求解器（`solve_ik_chain`/`solve_ik_chain_scene`，精确保持骨长、极向量旋转弯曲平面、权重混合与不可达拉伸）。`trit-runtime` 的 `ALLOWED` 表补入 `trit-physics`、`trit-audio-device` 与既有的 `trit-media`（均为零依赖），`layers` 测试全绿。50-app 新增 `trit-gui`（MCP JSON-RPC 2.0 stdio 服务 + `call` 单次 CLI，19 个时间线工具）并把 `DeviceAudio` 接入游戏窗口（默认输出端点、暂停静音、事件提示音、无设备时静默回退）。旧的 `World` 物理、`trit-audio` 纯 PCM 混音与 `trit-physics`/`trit-audio-device` 互不替换、可并存。
+
+
+**v1.2 补充（2026-12-20）**：新增 `trit-video`（独立视频解码：GIF/APNG/MJPEG·RGB AVI/Y4M → 有界 RGBA 帧缓冲与缩略图，依赖外部 `gif`/`weezl`/`jpeg-decoder`/`png`，不依赖任何引擎 crate 也不被引擎运行时依赖）；`trit-runtime` `layers` 测试 `ALLOWED` 补入 `("trit-video", &[])`，全工作区 292 个测试套件 2381 项通过。

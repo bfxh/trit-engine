@@ -118,7 +118,70 @@ pub struct CameraDrive {
     smoothing_tau_ns: Option<f64>,
 }
 
+/// Persistent camera drive state, without a device timestamp.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraDriveState {
+    /// Displayed yaw in degrees.
+    pub yaw_deg: f32,
+    /// Displayed pitch in degrees.
+    pub pitch_deg: f32,
+    /// Target yaw in degrees.
+    pub yaw_target_deg: f32,
+    /// Target pitch in degrees.
+    pub pitch_target_deg: f32,
+    /// Degrees per pointer pixel.
+    pub sensitivity_deg_per_px: f32,
+    /// Symmetric pitch limit in degrees.
+    pub max_pitch_deg: f32,
+    /// Positive smoothing time constant, or no smoothing.
+    pub smoothing_tau_ns: Option<f64>,
+}
+
 impl CameraDrive {
+    /// Snapshot rotation and settings, excluding the device clock.
+    pub fn snapshot(&self) -> CameraDriveState {
+        CameraDriveState {
+            yaw_deg: self.yaw_deg,
+            pitch_deg: self.pitch_deg,
+            yaw_target_deg: self.yaw_target_deg,
+            pitch_target_deg: self.pitch_target_deg,
+            sensitivity_deg_per_px: self.sensitivity_deg_per_px,
+            max_pitch_deg: self.max_pitch_deg,
+            smoothing_tau_ns: self.smoothing_tau_ns,
+        }
+    }
+
+    /// Restore valid state exactly, starting a fresh device timestamp axis.
+    pub fn from_state(state: CameraDriveState) -> Option<Self> {
+        if !state.yaw_deg.is_finite()
+            || !(-180.0..180.0).contains(&state.yaw_deg)
+            || !state.yaw_target_deg.is_finite()
+            || !(-180.0..180.0).contains(&state.yaw_target_deg)
+            || !state.max_pitch_deg.is_finite()
+            || !(0.0..=89.9).contains(&state.max_pitch_deg)
+            || !state.pitch_deg.is_finite()
+            || state.pitch_deg.abs() > state.max_pitch_deg
+            || !state.pitch_target_deg.is_finite()
+            || state.pitch_target_deg.abs() > state.max_pitch_deg
+            || !state.sensitivity_deg_per_px.is_finite()
+            || state
+                .smoothing_tau_ns
+                .is_some_and(|tau| !tau.is_finite() || tau <= 0.0)
+        {
+            return None;
+        }
+        Some(Self {
+            yaw_deg: state.yaw_deg,
+            pitch_deg: state.pitch_deg,
+            yaw_target_deg: state.yaw_target_deg,
+            pitch_target_deg: state.pitch_target_deg,
+            sensitivity_deg_per_px: state.sensitivity_deg_per_px,
+            max_pitch_deg: state.max_pitch_deg,
+            last_sample_ns: None,
+            smoothing_tau_ns: state.smoothing_tau_ns,
+        })
+    }
+
     /// Drive with the given sensitivity and a symmetric pitch limit.
     pub fn new(sensitivity_deg_per_px: f32, max_pitch_deg: f32) -> Self {
         Self {

@@ -1,0 +1,46 @@
+trit-component-schema 1
+component bounds.size
+kind vec3i -1000 1000
+default none
+required false
+end
+component camera.enabled
+kind bool
+default false
+required false
+end
+component custom.any
+kind any
+default none
+required false
+end
+component game.health
+kind int 0 1000
+default int:100
+required true
+end
+component label.title
+kind text 64
+default text:"标题"
+required false
+end
+component motion.friction
+kind float 0 1
+default float:0.5
+required false
+end
+component name
+kind text 4096
+default none
+required false
+end
+component transform
+kind transform
+default none
+required false
+end
+component visible
+kind bool
+default none
+required false
+end

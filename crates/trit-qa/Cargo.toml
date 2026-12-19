@@ -1,0 +1,26 @@
+[package]
+name = "trit-qa"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Golden compatibility tests, deterministic fuzz harnesses, benchmarks and format migration checks"
+
+
+[dependencies]
+trit-anim = { path = "../trit-anim" }
+trit-assets = { path = "../trit-assets" }
+trit-cook = { path = "../trit-cook" }
+trit-netcode = { path = "../trit-netcode" }
+trit-replay = { path = "../trit-replay" }
+trit-save = { path = "../trit-save" }
+trit-scene = { path = "../trit-scene" }
+trit-scene-runtime = { path = "../trit-scene-runtime" }
+
+[dev-dependencies]
+# The editor compatibility golden test loads the frozen scene fixture through
+# SceneDocument / SceneWorkspace / merge_scenes; the library and the benchmark
+# example do not depend on trit-editor.
+trit-editor = { path = "../trit-editor" }

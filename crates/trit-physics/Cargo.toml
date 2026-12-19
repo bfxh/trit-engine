@@ -1,0 +1,11 @@
+[package]
+name = "trit-physics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Deterministic 3D rigid-body physics: oriented boxes, spheres, capsules, sequential-impulse contacts"
+
+[dependencies]

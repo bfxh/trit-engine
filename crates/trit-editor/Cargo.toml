@@ -1,0 +1,14 @@
+[package]
+name = "trit-editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Layer L3: headless scene editing commands with undo, redo and save baselines"
+
+[dependencies]
+trit-assets = { path = "../trit-assets" }
+trit-scene = { path = "../trit-scene" }
+trit-world = { path = "../trit-world" }

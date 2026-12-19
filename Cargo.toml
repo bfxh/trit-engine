@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["fuzz"]
 members = [
     "crates/trit-kernel",
     "crates/trit-headless",
@@ -15,6 +16,32 @@ members = [
     "crates/trit-input",
     "crates/trit-world",
     "crates/trit-game",
+    "crates/trit-audio",
+    "crates/trit-mod",
+    "crates/trit-link",
+    "crates/trit-stream",
+    "crates/trit-editor",
+    "crates/trit-jobs",
+    "crates/trit-replay",
+    "crates/trit-save",
+    "crates/trit-wasm",
+    "crates/trit-secure",
+    "crates/trit-nat",
+    "crates/trit-predict",
+    "crates/trit-scene",
+    "crates/trit-cook",
+    "crates/trit-anim",
+    "crates/trit-scene-runtime",
+    "crates/trit-assets",
+    "crates/trit-netcode",
+    "crates/trit-netsvc",
+    "crates/trit-qa",
+    "crates/trit-config",
+    "crates/trit-l10n",
+    "crates/trit-media",
+    "crates/trit-physics",
+    "crates/trit-audio-device",
+    "crates/trit-video",
 ]
 
 [workspace.package]

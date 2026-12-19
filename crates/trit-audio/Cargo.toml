@@ -1,0 +1,11 @@
+[package]
+name = "trit-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Layer L1: deterministic PCM mixing and WAV decoding without a device backend"
+
+[dependencies]

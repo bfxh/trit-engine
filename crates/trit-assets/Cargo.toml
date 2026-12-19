@@ -1,0 +1,25 @@
+[package]
+name = "trit-assets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Built-in asset importers, project config, cook CLI, GUID runtime asset library, scene asset validation and hot reload"
+
+[dependencies]
+sha2 = "=0.10.9"
+hmac = "=0.12.1"
+trit-anim = { path = "../trit-anim" }
+trit-cook = { path = "../trit-cook" }
+trit-scene = { path = "../trit-scene" }
+trit-world = { path = "../trit-world" }
+
+[[bin]]
+name = "trit-cook"
+path = "src/bin/trit-cook.rs"
+
+[[bin]]
+name = "trit-importer-mock"
+path = "src/bin/trit-importer-mock.rs"

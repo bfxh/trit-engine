@@ -50,6 +50,57 @@ pub const BOX_LARGE_MAX_DIM_MM: u32 = BOX_DIM_MASK * BOX_LARGE_UNIT_MM;
 /// The spare 22nd payload bit: all three axes use [`BOX_COARSE_UNIT_MM`].
 pub const BOX_COARSE_BIT: u32 = 1 << 31;
 
+/// First bit of the optional uniform model-scale hint carried in
+/// [`InstanceSpec::flags`](crate::InstanceSpec::flags). Bits 1..=7 (7 bits)
+/// store a logarithmic scale code; bit 0 stays free for backend flags and bits
+/// 8..32 keep the legacy shape hint. Code `0` means "no hint" (scale 1.0), so
+/// legacy instances with `flags = 0` render models unscaled.
+pub const MODEL_SCALE_SHIFT: u32 = 1;
+/// Mask covering the 7 model-scale hint bits.
+pub const MODEL_SCALE_MASK: u32 = 0x7f << MODEL_SCALE_SHIFT;
+const MODEL_SCALE_MIN_EXP: f32 = -4.0;
+const MODEL_SCALE_MAX_EXP: f32 = 4.0;
+const MODEL_SCALE_STEPS: f32 = 126.0;
+
+/// Encodes a uniform model scale into the low flag bits (bit 1..=7).
+///
+/// The code is `0` when `scale == 1.0` so existing consumers see no hint;
+/// otherwise `log2(scale)` is mapped linearly onto `-4..=4` (scale
+/// `0.0625..=16`) with 126 steps. Non-finite/out-of-range scales are clamped.
+pub fn model_scale_code(scale: f32) -> u32 {
+    if !scale.is_finite() || (scale - 1.0).abs() < 1.0e-4 {
+        return 0;
+    }
+    let log2 = scale
+        .max(1.0e-6)
+        .log2()
+        .clamp(MODEL_SCALE_MIN_EXP, MODEL_SCALE_MAX_EXP);
+    let step = ((log2 - MODEL_SCALE_MIN_EXP) / (MODEL_SCALE_MAX_EXP - MODEL_SCALE_MIN_EXP)
+        * MODEL_SCALE_STEPS)
+        .round() as u32;
+    (step + 1).min(127)
+}
+
+/// Returns `flags` with the uniform model-scale hint bits replaced.
+///
+/// Backend flags in bit 0 and the legacy shape hint in bits 8..32 survive.
+pub fn with_model_scale(flags: u32, scale: f32) -> u32 {
+    (flags & !MODEL_SCALE_MASK)
+        | ((model_scale_code(scale) << MODEL_SCALE_SHIFT) & MODEL_SCALE_MASK)
+}
+
+/// Decodes the uniform model scale hint from `flags`; absent/invalid code is
+/// identity (`1.0`).
+pub fn model_scale(flags: u32) -> f32 {
+    let code = (flags & MODEL_SCALE_MASK) >> MODEL_SCALE_SHIFT;
+    if code == 0 {
+        return 1.0;
+    }
+    let log2 = MODEL_SCALE_MIN_EXP
+        + (code - 1) as f32 * (MODEL_SCALE_MAX_EXP - MODEL_SCALE_MIN_EXP) / MODEL_SCALE_STEPS;
+    2.0_f32.powf(log2)
+}
+
 /// Encode a capsule into the reserved flag bits.
 ///
 /// `radius_mm` and `half_height_mm` are the same values as `Capsule`: the
@@ -235,5 +286,23 @@ mod tests {
             decode_box(box_hint([12_700, 100, 12_700]).unwrap()),
             Some([12_700, 100, 12_700])
         );
+    }
+
+    #[test]
+    fn model_scale_hint_round_trips_and_preserves_other_flags() {
+        assert_eq!(model_scale(0), 1.0);
+        assert_eq!(model_scale_code(1.0), 0);
+        let flags = with_box(0b0000_0001, [500, 500, 500]);
+        assert_eq!(model_scale(flags), 1.0);
+        for scale in [0.25_f32, 0.5, 0.85, 1.5, 2.0, 4.0] {
+            let hinted = with_model_scale(flags, scale);
+            assert_eq!(hinted & 1, 0b0000_0001, "bit 0 backend flag survives");
+            assert_eq!(decode_box(hinted), Some([500, 500, 500]));
+            let decoded = model_scale(hinted);
+            let rel = (decoded - scale).abs() / scale;
+            assert!(rel < 0.05, "scale {scale} -> {decoded} ({rel})");
+        }
+        assert_eq!(model_scale(with_model_scale(0, f32::NAN)), 1.0);
+        assert!((model_scale(with_model_scale(0, 1e9)) - 16.0).abs() < 0.5);
     }
 }

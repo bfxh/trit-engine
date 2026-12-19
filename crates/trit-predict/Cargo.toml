@@ -1,0 +1,12 @@
+[package]
+name = "trit-predict"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Layer L3: client-side movement prediction and authoritative reconciliation for trit-link"
+
+[dependencies]
+trit-link = { path = "../trit-link" }

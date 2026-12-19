@@ -1,0 +1,41 @@
+trit-scene 1
+next_id 6
+entity 1
+parent none
+children 2 3
+component name text:"世界 root"
+component transform map{"rotation_q30":list[int:0,int:0,int:0,int:1073741824],"scale_q16":list[int:65536,int:65536,int:65536],"translation_mm":vec3i(1000,-250,3000)}
+component visible true
+end
+entity 2
+parent 1
+children 4
+component camera.follow true
+component game.stats map{"alive":true,"anchor":vec3i(1,-2,3),"health":int:100,"inventory":list[text:"sword 剑",null,int:-3,float:0.25],"speed":float:2.5}
+component name text:"player ✨ \"hero\"\nline2\ttab"
+component transform map{"rotation_q30":list[int:0,int:0,int:0,int:1073741824],"scale_q16":list[int:131072,int:65536,int:65536],"translation_mm":vec3i(-12,34,56)}
+component visible false
+end
+entity 3
+parent 1
+children
+component loot.table list[text:"coin",int:7]
+component name text:"补给箱 crate"
+component physics.mass_kg float:12.5
+component transform map{"rotation_q30":list[int:0,int:0,int:0,int:1073741824],"scale_q16":list[int:65536,int:65536,int:65536],"translation_mm":vec3i(-400,0,125)}
+component visible true
+end
+entity 4
+parent 2
+children
+component item.affix null
+component item.damage int:42
+component name text:"剑/weapon"
+end
+entity 5
+parent none
+children
+component name text:"spawn-point"
+component spawn.radius_mm int:750
+component tags list[text:"start"]
+end

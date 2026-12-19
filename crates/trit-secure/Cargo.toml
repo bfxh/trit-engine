@@ -1,0 +1,22 @@
+[package]
+name = "trit-secure"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Layer L3: rustls transport and HMAC challenge authentication for trit-link messages"
+
+[dependencies]
+trit-link = { path = "../trit-link" }
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "ring", "tls12"] }
+rustls-pemfile = "=2.2.0"
+hmac = "=0.12.1"
+sha2 = "=0.10.9"
+ring = "=0.17.14"
+argon2 = "=0.6.0"
+zeroize = "=1.9.2"
+
+[dev-dependencies]
+rcgen = "=0.13.2"

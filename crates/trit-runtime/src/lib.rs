@@ -36,16 +36,24 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
 
 use trit_kernel::prelude::*;
 use trit_latency::{FrameClock, FrameTrace, LatencyReport, Marker, PresentPolicy, TraceRing};
+mod checkpoint;
 mod pacing;
+mod resources;
 mod state;
+mod timers;
 
+pub use checkpoint::{CheckpointError, RuntimeCheckpoint};
 pub use pacing::{PaceReport, Pacer, Pacing};
+pub use resources::ResourceCache;
 pub use state::{GameState, StateMachine, TransitionError};
+use timers::Timers;
+pub use timers::{TimerError, TimerId};
 pub use trit_input::{InputFrame as FrameInput, InputSource as FrameInputSource};
 pub use trit_world::{Body, LevelPack, PackError, PackMeta, SceneError, Shape, World, WorldSet};
 
@@ -223,6 +231,39 @@ impl SceneId {
     }
 }
 
+/// Maximum lifecycle and timer notifications waiting for a consumer.
+pub const MAX_RUNTIME_EVENTS: usize = 1024;
+
+/// A lifecycle change or a timer firing, in occurrence order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeEvent {
+    /// A legal state transition completed.
+    StateChanged {
+        /// Previous state.
+        from: GameState,
+        /// Current state.
+        to: GameState,
+    },
+    /// A scene was adopted by the runtime.
+    SceneAttached(SceneId),
+    /// A scene was removed and its handle became invalid.
+    SceneRemoved(SceneId),
+    /// The scene selected for presentation changed.
+    ActiveSceneChanged {
+        /// Previously selected scene, if any.
+        previous: Option<SceneId>,
+        /// Currently selected scene, if any.
+        current: Option<SceneId>,
+    },
+    /// A timer expired after a simulation step completed.
+    TimerFired {
+        /// Timer that fired.
+        id: TimerId,
+        /// Completed simulation tick, on the same axis as `Step::tick`.
+        tick: Tick,
+    },
+}
+
 /// A camera position that follows one body after every tick.
 ///
 /// This is deliberately generic: the loop knows a scene, a body and an eye
@@ -309,6 +350,9 @@ pub struct Runtime {
     held: Vec<u32>,
     /// Optional built-in camera follow, applied after the tick.
     camera_follow: Option<CameraFollow>,
+    timers: Timers,
+    notifications: VecDeque<RuntimeEvent>,
+    dropped_notifications: u64,
 }
 
 /// Entity id for a static box in the view.
@@ -368,6 +412,9 @@ impl Runtime {
             supplied_pointer: None,
             held: Vec::new(),
             camera_follow: None,
+            timers: Timers::default(),
+            notifications: VecDeque::new(),
+            dropped_notifications: 0,
         }
     }
 
@@ -781,6 +828,11 @@ impl Runtime {
     /// can be switched off" split at scene level: `advance_owned_dt` ticks all of
     /// them and submits nothing.
     pub fn with_scenes(mut self, scenes: WorldSet) -> Self {
+        let previous = self.active_scene();
+        for id in self.scene_ids.clone() {
+            self.notify(RuntimeEvent::SceneRemoved(id));
+        }
+        self.camera_follow = None;
         self.scenes = scenes;
         self.pack = None;
         self.active_scene = 0;
@@ -793,6 +845,13 @@ impl Runtime {
                 prev_camera: self.prev_camera,
             })
             .collect();
+        for id in self.scene_ids.clone() {
+            self.notify(RuntimeEvent::SceneAttached(id));
+        }
+        let current = self.active_scene();
+        if previous != current {
+            self.notify(RuntimeEvent::ActiveSceneChanged { previous, current });
+        }
         self
     }
 
@@ -825,6 +884,7 @@ impl Runtime {
 
     /// Adopt one more scene, returning its stable handle. It is not made active.
     pub fn attach_scene(&mut self, world: World) -> SceneId {
+        let previous = self.active_scene();
         let index = self.scenes.add(world);
         let id = self.fresh_scene_id();
         self.scene_ids.push(id);
@@ -834,6 +894,11 @@ impl Runtime {
         });
         if index == 0 {
             self.active_scene = 0;
+        }
+        self.notify(RuntimeEvent::SceneAttached(id));
+        let current = self.active_scene();
+        if previous != current {
+            self.notify(RuntimeEvent::ActiveSceneChanged { previous, current });
         }
         id
     }
@@ -885,6 +950,7 @@ impl Runtime {
     /// last scene leaves the loop with no world ([`RuntimeError::NoWorld`]).
     pub fn remove_scene(&mut self, id: SceneId) -> Option<World> {
         let index = self.scene_index(id)?;
+        let previous = self.active_scene();
         let world = self.scenes.remove(index)?;
         self.scene_ids.remove(index);
         self.views.remove(index);
@@ -895,6 +961,14 @@ impl Runtime {
         } else if index == self.active_scene {
             self.active_scene = index.min(self.scenes.len() - 1);
             self.load_view(self.active_scene);
+        }
+        if self.camera_follow.is_some_and(|follow| follow.scene == id) {
+            self.camera_follow = None;
+        }
+        self.notify(RuntimeEvent::SceneRemoved(id));
+        let current = self.active_scene();
+        if previous != current {
+            self.notify(RuntimeEvent::ActiveSceneChanged { previous, current });
         }
         Some(world)
     }
@@ -954,9 +1028,14 @@ impl Runtime {
         if index == self.active_scene {
             return true;
         }
+        let previous = self.active_scene();
         self.save_view();
         self.active_scene = index;
         self.load_view(index);
+        self.notify(RuntimeEvent::ActiveSceneChanged {
+            previous,
+            current: Some(id),
+        });
         true
     }
 
@@ -1286,8 +1365,15 @@ impl Runtime {
     /// frame back on. [`Runtime::set_render_enabled`] still exists for toggles
     /// *inside* `Running` (the M1.54 key binding); this is the layer above it.
     pub fn set_state(&mut self, next: GameState) -> Result<GameState, TransitionError> {
+        let from = self.state.state();
         let now = self.state.try_transition(next)?;
         self.render_enabled = now.presents();
+        self.last_frame_ns = None;
+        if !now.ticks() {
+            self.reset_input();
+            self.accumulator_ns = 0;
+        }
+        self.notify(RuntimeEvent::StateChanged { from, to: now });
         Ok(now)
     }
 
@@ -1332,9 +1418,14 @@ impl Runtime {
             Some(frame) => {
                 self.supplied_pointer = frame.pointer;
                 self.held = frame.held;
+                self.held.sort_unstable();
+                self.held.dedup();
                 frame.events
             }
-            None => self.adapter.drain_input(backend),
+            None => {
+                self.held.clear();
+                self.adapter.drain_input(backend)
+            }
         };
         if !drained.is_empty() {
             self.pending_events.extend(drained);
@@ -1362,6 +1453,7 @@ impl Runtime {
                         held: &self.held,
                     },
                 );
+                self.finish_tick(Tick(tick));
                 steps = 1;
             }
             Some(step_ns) => {
@@ -1384,6 +1476,7 @@ impl Runtime {
                             held: &self.held,
                         },
                     );
+                    self.finish_tick(Tick(tick));
                     steps += 1;
                 }
                 if self.accumulator_ns >= step_ns {
@@ -1406,6 +1499,62 @@ impl Runtime {
             render_camera: self.render_camera(alpha),
             snapshot_tick: Tick(self.next_tick.saturating_sub(1)),
         }
+    }
+
+    /// Schedule a one-shot or repeating timer in completed simulation ticks.
+    pub fn schedule_timer(
+        &mut self,
+        delay_ticks: u64,
+        repeat_ticks: Option<u64>,
+    ) -> Result<TimerId, TimerError> {
+        self.timers.schedule(delay_ticks, repeat_ticks)
+    }
+
+    /// Cancel a timer; already queued firing notifications remain observable.
+    pub fn cancel_timer(&mut self, id: TimerId) -> bool {
+        self.timers.cancel(id)
+    }
+
+    /// Whether a timer is still scheduled.
+    pub fn timer_pending(&self, id: TimerId) -> bool {
+        self.timers.contains(id)
+    }
+
+    /// Number of scheduled timers.
+    pub fn timer_count(&self) -> usize {
+        self.timers.len()
+    }
+
+    /// Consume lifecycle and timer notifications in occurrence order.
+    pub fn drain_events(&mut self) -> impl Iterator<Item = RuntimeEvent> + '_ {
+        self.notifications.drain(..)
+    }
+
+    /// Notifications dropped because the consumer did not drain the bounded queue.
+    pub fn dropped_notifications(&self) -> u64 {
+        self.dropped_notifications
+    }
+
+    fn notify(&mut self, event: RuntimeEvent) {
+        if self.notifications.len() == MAX_RUNTIME_EVENTS {
+            self.notifications.pop_front();
+            self.dropped_notifications = self.dropped_notifications.saturating_add(1);
+        }
+        self.notifications.push_back(event);
+    }
+
+    fn finish_tick(&mut self, tick: Tick) {
+        for id in self.timers.advance() {
+            self.notify(RuntimeEvent::TimerFired { id, tick });
+        }
+    }
+
+    /// Clear sampled and queued input after device focus is lost.
+    pub fn reset_input(&mut self) {
+        self.pending_events.clear();
+        self.supplied = None;
+        self.supplied_pointer = None;
+        self.held.clear();
     }
 
     /// Report over the frames kept in the ring.

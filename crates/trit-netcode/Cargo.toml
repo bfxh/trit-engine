@@ -1,0 +1,12 @@
+[package]
+name = "trit-netcode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Generic delta snapshots, reliable UDP with congestion control, and generic entity prediction/rollback"
+
+[dependencies]
+trit-scene = { path = "../trit-scene" }

@@ -1,0 +1,19 @@
+[package]
+name = "trit-save"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Layer L3: multi-slot save library with generations, checksums and corruption fallback"
+
+[dependencies]
+trit-runtime = { path = "../trit-runtime" }
+trit-scene = { path = "../trit-scene" }
+trit-scene-runtime = { path = "../trit-scene-runtime" }
+
+[dev-dependencies]
+trit-kernel = { workspace = true }
+trit-view-adapter = { path = "../trit-view-adapter" }
+trit-world = { path = "../trit-world" }

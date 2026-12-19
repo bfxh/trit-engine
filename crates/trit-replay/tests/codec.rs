@@ -1,0 +1,730 @@
+//! Binary format: roundtrips, strict rejection of corrupt data, allocation guards
+//! and atomic file save/load behaviour.
+
+mod common;
+
+use std::fs;
+
+use common::TempDir;
+use trit_replay::{
+    digest_world, Replay, ReplayCommand, ReplayError, ReplayRecorder, WorldDigest,
+    MAX_COMMANDS_PER_FRAME, MAX_DT_NS, MAX_FRAMES, MAX_INITIAL_WORLD_BYTES, MAX_REPLAY_BYTES,
+    MAX_SIGNAL_BYTES,
+};
+use trit_world::World;
+
+const DT: u64 = 1_000_000;
+
+fn seeded_world() -> World {
+    let mut world = World::new(2_000);
+    world.zone_mut(1);
+    world
+}
+
+/// A real recording that uses every command variant plus Unicode, newline and
+/// empty signals.
+fn recording() -> Replay {
+    let mut world = seeded_world();
+    let mut recorder = ReplayRecorder::new(&world, DT).unwrap();
+    recorder
+        .step(
+            &mut world,
+            &[
+                ReplayCommand::AddStatic {
+                    zone: 1,
+                    min_mm: [-500, -50, -500],
+                    max_mm: [500, 0, 500],
+                    asset: 9,
+                },
+                ReplayCommand::SpawnBox {
+                    zone: 1,
+                    center_mm: [0, 100, 0],
+                    half_mm: [25, 25, 25],
+                    velocity_mm_s: [120, 0, 0],
+                    mass: 3,
+                    asset: 4,
+                },
+                ReplayCommand::Signal("信号\n\t\r\"\\✓🎉".to_owned()),
+                ReplayCommand::Signal(String::new()),
+            ],
+        )
+        .unwrap();
+    recorder
+        .step(
+            &mut world,
+            &[
+                ReplayCommand::SetVelocity {
+                    zone: 1,
+                    body: 1,
+                    velocity_mm_s: [0, 300, 0],
+                },
+                ReplayCommand::SetBodyAsset {
+                    zone: 1,
+                    body: 1,
+                    asset: 77,
+                },
+                ReplayCommand::Teleport {
+                    zone: 1,
+                    body: 1,
+                    center_mm: [10, 200, -10],
+                },
+            ],
+        )
+        .unwrap();
+    recorder
+        .step(
+            &mut world,
+            &[
+                ReplayCommand::RemoveStatic { zone: 1, id: 1 },
+                ReplayCommand::Despawn { zone: 1, body: 1 },
+            ],
+        )
+        .unwrap();
+    recorder.finish()
+}
+
+fn other_recording() -> Replay {
+    let mut world = seeded_world();
+    let mut recorder = ReplayRecorder::new(&world, 2 * DT).unwrap();
+    recorder
+        .step(&mut world, &[ReplayCommand::Signal("other".to_owned())])
+        .unwrap();
+    recorder.finish()
+}
+
+/// Representative valid header pieces: canonical text of an empty seeded world.
+fn valid_head_parts() -> (String, WorldDigest) {
+    let world = seeded_world();
+    (world.to_scene_text(), digest_world(&world))
+}
+
+/// Independent FNV-1a 64 (the file checksum) for crafting checksum-valid payloads.
+fn fnv64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Wrap a payload in magic, version 1 and a correct checksum.
+fn wrap(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(22 + payload.len());
+    out.extend_from_slice(b"TRITREPLAY");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&fnv64(payload).to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn push_u32(payload: &mut Vec<u8>, value: u32) {
+    payload.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u64(payload: &mut Vec<u8>, value: u64) {
+    payload.extend_from_slice(&value.to_le_bytes());
+}
+
+/// `dt`, initial text, initial digest and frame count.
+fn head(dt: u64, text: &str, digest: WorldDigest, frame_count: u32) -> Vec<u8> {
+    let mut payload = Vec::new();
+    push_u64(&mut payload, dt);
+    push_u32(&mut payload, text.len() as u32);
+    payload.extend_from_slice(text.as_bytes());
+    payload.extend_from_slice(&digest.as_bytes());
+    push_u32(&mut payload, frame_count);
+    payload
+}
+
+/// Fixed frame header: index, digest and command count.
+fn frame_head(payload: &mut Vec<u8>, index: u64, digest: WorldDigest, command_count: u32) {
+    push_u64(payload, index);
+    payload.extend_from_slice(&digest.as_bytes());
+    push_u32(payload, command_count);
+}
+
+#[test]
+fn recorded_replay_roundtrips_with_magic_version_and_checksum() {
+    let replay = recording();
+    let bytes = replay.to_bytes();
+
+    assert_eq!(&bytes[..10], b"TRITREPLAY");
+    assert_eq!(&bytes[10..14], &1u32.to_le_bytes());
+    let stored = u64::from_le_bytes(bytes[14..22].try_into().unwrap());
+    assert_eq!(stored, fnv64(&bytes[22..]));
+
+    let decoded = Replay::from_bytes(&bytes).unwrap();
+    assert_eq!(decoded, replay);
+    assert_eq!(decoded.len(), 3);
+    assert_eq!(decoded.dt_ns(), DT);
+    assert_eq!(decoded.initial_text(), replay.initial_text());
+    assert_eq!(decoded.initial_digest(), digest_world(&seeded_world()));
+    assert_eq!(
+        decoded.to_bytes(),
+        bytes,
+        "decoded replay re-encodes byte-identically"
+    );
+
+    // Signals survive with Unicode, control characters and the empty string.
+    assert_eq!(
+        decoded.frames()[0].commands()[2],
+        ReplayCommand::Signal("信号\n\t\r\"\\✓🎉".to_owned())
+    );
+    assert_eq!(
+        decoded.frames()[0].commands()[3],
+        ReplayCommand::Signal(String::new())
+    );
+    assert_eq!(decoded.frames()[1].commands().len(), 3);
+    assert_eq!(decoded.frames()[2].commands().len(), 2);
+
+    // The decoded replay still plays cleanly and ends at the recorded digest.
+    let report = decoded.play().unwrap();
+    assert!(report.is_clean(), "{:?}", report.divergence);
+    assert_eq!(report.frames_played, 3);
+    assert_eq!(report.final_digest, decoded.frames()[2].digest());
+}
+
+#[test]
+fn extreme_but_applicable_values_roundtrip_through_recording() {
+    // mass u32::MAX (immovable), asset u64::MAX, maximum-length signal made of
+    // multi-byte characters and ASCII, and a one-nanosecond step.
+    let signals = [
+        "é".repeat(MAX_SIGNAL_BYTES / 2),
+        "a".repeat(MAX_SIGNAL_BYTES),
+    ];
+    assert_eq!(signals[0].len(), MAX_SIGNAL_BYTES);
+    assert_eq!(signals[1].len(), MAX_SIGNAL_BYTES);
+
+    let mut world = seeded_world();
+    let mut recorder = ReplayRecorder::new(&world, 1).unwrap();
+    recorder
+        .step(
+            &mut world,
+            &[
+                ReplayCommand::SpawnBox {
+                    zone: 1,
+                    center_mm: [0, 1_000, 0],
+                    half_mm: [10, 10, 10],
+                    velocity_mm_s: [0, 0, 0],
+                    mass: u32::MAX,
+                    asset: u64::MAX,
+                },
+                ReplayCommand::AddStatic {
+                    zone: 1,
+                    min_mm: [-100, -100, -100],
+                    max_mm: [100, 100, 100],
+                    asset: u64::MAX,
+                },
+                ReplayCommand::Signal(signals[0].clone()),
+                ReplayCommand::Signal(signals[1].clone()),
+            ],
+        )
+        .unwrap();
+    let replay = recorder.finish();
+
+    let bytes = replay.to_bytes();
+    let decoded = Replay::from_bytes(&bytes).unwrap();
+    assert_eq!(decoded, replay);
+    assert_eq!(decoded.to_bytes(), bytes);
+    assert_eq!(
+        decoded.frames()[0].commands()[0],
+        ReplayCommand::SpawnBox {
+            zone: 1,
+            center_mm: [0, 1_000, 0],
+            half_mm: [10, 10, 10],
+            velocity_mm_s: [0, 0, 0],
+            mass: u32::MAX,
+            asset: u64::MAX,
+        }
+    );
+    assert_eq!(
+        decoded.frames()[0].commands()[2],
+        ReplayCommand::Signal(signals[0].clone())
+    );
+    assert_eq!(
+        decoded.frames()[0].commands()[3],
+        ReplayCommand::Signal(signals[1].clone())
+    );
+    assert!(decoded.play().unwrap().is_clean());
+}
+
+#[test]
+fn bad_magic_version_header_and_checksum_are_rejected() {
+    let bytes = recording().to_bytes();
+
+    // Bad magic.
+    let mut bad = bytes.clone();
+    bad[0] ^= 0xff;
+    assert!(matches!(
+        Replay::from_bytes(&bad),
+        Err(ReplayError::BadMagic)
+    ));
+    let mut bad = bytes.clone();
+    bad[9] = b'X';
+    assert!(matches!(
+        Replay::from_bytes(&bad),
+        Err(ReplayError::BadMagic)
+    ));
+
+    // Unsupported version (the version field is checked before the checksum).
+    for version in [0u32, 2, u32::MAX] {
+        let mut bad = bytes.clone();
+        bad[10..14].copy_from_slice(&version.to_le_bytes());
+        match Replay::from_bytes(&bad) {
+            Err(ReplayError::UnsupportedVersion(found)) => assert_eq!(found, version),
+            other => panic!("expected UnsupportedVersion({version}), got {other:?}"),
+        }
+    }
+
+    // Truncated header: shorter than magic or shorter than the 22-byte header.
+    for cut in [0usize, 1, 9, 10, 13, 14, 21] {
+        assert!(
+            matches!(
+                Replay::from_bytes(&bytes[..cut]),
+                Err(ReplayError::Truncated)
+            ),
+            "cut at {cut}"
+        );
+    }
+
+    // Truncating a valid file breaks the checksum first.
+    match Replay::from_bytes(&bytes[..bytes.len() - 1]) {
+        Err(ReplayError::ChecksumMismatch { expected, actual }) => {
+            assert_eq!(
+                expected,
+                u64::from_le_bytes(bytes[14..22].try_into().unwrap())
+            );
+            assert_ne!(expected, actual);
+        }
+        other => panic!("expected ChecksumMismatch, got {other:?}"),
+    }
+
+    // Flip a payload byte: checksum mismatch naming stored and computed values.
+    let mut bad = bytes.clone();
+    *bad.last_mut().unwrap() ^= 0x01;
+    let expected = u64::from_le_bytes(bad[14..22].try_into().unwrap());
+    let actual = fnv64(&bad[22..]);
+    match Replay::from_bytes(&bad) {
+        Err(ReplayError::ChecksumMismatch {
+            expected: e,
+            actual: a,
+        }) => {
+            assert_eq!(e, expected);
+            assert_eq!(a, actual);
+            assert_ne!(e, a);
+        }
+        other => panic!("expected ChecksumMismatch, got {other:?}"),
+    }
+}
+
+#[test]
+fn truncated_payloads_and_trailing_bytes_are_rejected() {
+    let bytes = recording().to_bytes();
+    let payload = &bytes[22..];
+
+    // Checksum-valid payloads truncated at several structural boundaries.
+    for cut in [
+        0usize,
+        4,
+        8,
+        10,
+        8 + 4 + 5,
+        payload.len() / 2,
+        payload.len() - 1,
+    ] {
+        let truncated = wrap(&payload[..cut]);
+        assert!(
+            matches!(Replay::from_bytes(&truncated), Err(ReplayError::Truncated)),
+            "payload cut at {cut}: {:?}",
+            Replay::from_bytes(&truncated)
+        );
+    }
+
+    // Trailing bytes after a complete payload, with a valid checksum.
+    for extra in [1usize, 2, 7] {
+        let mut padded = payload.to_vec();
+        padded.extend(std::iter::repeat_n(0u8, extra));
+        let wrapped = wrap(&padded);
+        match Replay::from_bytes(&wrapped) {
+            Err(ReplayError::TrailingBytes { extra: got }) => assert_eq!(got, extra),
+            other => panic!("expected TrailingBytes({extra}), got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn semantic_corruption_is_rejected() {
+    let (text, digest) = valid_head_parts();
+    let frame_digest = WorldDigest::from_bytes([0x5a; 16]);
+
+    // Unknown command tag.
+    let mut payload = head(DT, &text, digest, 1);
+    frame_head(&mut payload, 0, frame_digest, 1);
+    payload.push(0xee);
+    match Replay::from_bytes(&wrap(&payload)) {
+        Err(ReplayError::UnknownCommandTag(tag)) => assert_eq!(tag, 0xee),
+        other => panic!("expected UnknownCommandTag, got {other:?}"),
+    }
+
+    // Invalid UTF-8 in the initial world text.
+    let mut payload = Vec::new();
+    push_u64(&mut payload, DT);
+    push_u32(&mut payload, 3);
+    payload.extend_from_slice(&[0x74, 0xff, 0x0a]);
+    payload.extend_from_slice(&[0u8; 16]);
+    push_u32(&mut payload, 0);
+    assert!(matches!(
+        Replay::from_bytes(&wrap(&payload)),
+        Err(ReplayError::InvalidUtf8)
+    ));
+
+    // Invalid UTF-8 in a signal payload.
+    let mut payload = head(DT, &text, digest, 1);
+    frame_head(&mut payload, 0, frame_digest, 1);
+    payload.push(8);
+    push_u32(&mut payload, 2);
+    payload.extend_from_slice(&[0xff, 0xfe]);
+    assert!(matches!(
+        Replay::from_bytes(&wrap(&payload)),
+        Err(ReplayError::InvalidUtf8)
+    ));
+
+    // dt = 0 and dt above the maximum.
+    assert!(matches!(
+        Replay::from_bytes(&wrap(&head(0, &text, digest, 0))),
+        Err(ReplayError::ZeroDt)
+    ));
+    match Replay::from_bytes(&wrap(&head(MAX_DT_NS + 1, &text, digest, 0))) {
+        Err(ReplayError::LimitExceeded {
+            what: "dt_ns",
+            value,
+            max,
+        }) => {
+            assert_eq!(value, MAX_DT_NS + 1);
+            assert_eq!(max, MAX_DT_NS);
+        }
+        other => panic!("expected dt limit, got {other:?}"),
+    }
+
+    // Duplicate frame index.
+    let mut payload = head(DT, &text, digest, 2);
+    frame_head(&mut payload, 0, frame_digest, 0);
+    frame_head(&mut payload, 0, frame_digest, 0);
+    match Replay::from_bytes(&wrap(&payload)) {
+        Err(ReplayError::DuplicateFrame(frame)) => assert_eq!(frame, 0),
+        other => panic!("expected DuplicateFrame, got {other:?}"),
+    }
+
+    // Skipped first frame index and a gap between frames.
+    let mut payload = head(DT, &text, digest, 1);
+    frame_head(&mut payload, 1, frame_digest, 0);
+    match Replay::from_bytes(&wrap(&payload)) {
+        Err(ReplayError::FrameGap { expected, found }) => {
+            assert_eq!(expected, 0);
+            assert_eq!(found, 1);
+        }
+        other => panic!("expected FrameGap, got {other:?}"),
+    }
+    let mut payload = head(DT, &text, digest, 2);
+    frame_head(&mut payload, 0, frame_digest, 0);
+    frame_head(&mut payload, 2, frame_digest, 0);
+    match Replay::from_bytes(&wrap(&payload)) {
+        Err(ReplayError::FrameGap { expected, found }) => {
+            assert_eq!(expected, 1);
+            assert_eq!(found, 2);
+        }
+        other => panic!("expected FrameGap, got {other:?}"),
+    }
+
+    // Stored initial digest does not match the initial text.
+    let mut wrong = digest.as_bytes();
+    wrong[0] ^= 0x01;
+    let wrong = WorldDigest::from_bytes(wrong);
+    match Replay::from_bytes(&wrap(&head(DT, &text, wrong, 0))) {
+        Err(ReplayError::InitialDigestMismatch { expected, actual }) => {
+            assert_eq!(expected, wrong);
+            assert_eq!(actual, digest);
+        }
+        other => panic!("expected InitialDigestMismatch, got {other:?}"),
+    }
+
+    // Initial text that is not a scene at all fails parsing.
+    let garbage = "trit-world 10\nnot a scene\n";
+    assert!(matches!(
+        Replay::from_bytes(&wrap(&head(
+            DT,
+            garbage,
+            WorldDigest::from_bytes([0; 16]),
+            0
+        ))),
+        Err(ReplayError::Scene(_))
+    ));
+}
+
+#[test]
+fn valid_non_canonical_initial_text_is_canonicalized_after_digest_check() {
+    let (text, digest) = valid_head_parts();
+    let commented = format!("# saved by a tool\n\n{text}");
+    assert_ne!(commented, text);
+    // The stored digest is the digest of the canonical text, not of the raw bytes.
+    let payload = head(DT, &text, digest, 0);
+    let decoded = Replay::from_bytes(&wrap(&payload)).unwrap();
+    assert_eq!(decoded.initial_text(), text);
+
+    // Same digest rule: comments and blank lines are fine because parsing
+    // canonicalizes before comparing, and the stored replay is canonical.
+    let decoded = Replay::from_bytes(&wrap(&head(DT, &commented, digest, 0))).unwrap();
+    assert_eq!(decoded.initial_text(), text);
+    assert_eq!(
+        decoded.to_bytes(),
+        Replay::from_bytes(&decoded.to_bytes()).unwrap().to_bytes()
+    );
+}
+
+#[test]
+fn absurd_lengths_are_rejected_before_allocation() {
+    let (text, digest) = valid_head_parts();
+    let frame_digest = WorldDigest::from_bytes([0x33; 16]);
+
+    // Enormous initial text lengths are refused before the payload length is even
+    // compared with the remaining bytes, so nothing is allocated.
+    for text_len in [MAX_INITIAL_WORLD_BYTES + 1, u32::MAX as usize] {
+        let mut payload = Vec::new();
+        push_u64(&mut payload, DT);
+        push_u32(&mut payload, text_len as u32);
+        match Replay::from_bytes(&wrap(&payload)) {
+            Err(ReplayError::LimitExceeded { what, value, max }) => {
+                assert_eq!(what, "initial world text bytes");
+                assert_eq!(value, text_len as u64);
+                assert_eq!(max, MAX_INITIAL_WORLD_BYTES as u64);
+            }
+            other => panic!("expected initial text limit, got {other:?}"),
+        }
+    }
+    // Within the limit but longer than the payload: truncated, no allocation.
+    let mut payload = Vec::new();
+    push_u64(&mut payload, DT);
+    push_u32(&mut payload, 1_000);
+    assert!(matches!(
+        Replay::from_bytes(&wrap(&payload)),
+        Err(ReplayError::Truncated)
+    ));
+
+    // Frame count limits.
+    for count in [MAX_FRAMES as u32 + 1, u32::MAX] {
+        let payload = head(DT, &text, digest, count);
+        match Replay::from_bytes(&wrap(&payload)) {
+            Err(ReplayError::LimitExceeded { what, value, max }) => {
+                assert_eq!(what, "frames");
+                assert_eq!(value, count as u64);
+                assert_eq!(max, MAX_FRAMES as u64);
+            }
+            other => panic!("expected frames limit, got {other:?}"),
+        }
+    }
+    // A plausible count without enough frame bytes is rejected as truncated before
+    // reserving the frame vector.
+    assert!(matches!(
+        Replay::from_bytes(&wrap(&head(DT, &text, digest, 3))),
+        Err(ReplayError::Truncated)
+    ));
+
+    // Command count limits within the first frame.
+    for count in [MAX_COMMANDS_PER_FRAME as u32 + 1, u32::MAX] {
+        let mut payload = head(DT, &text, digest, 1);
+        frame_head(&mut payload, 0, frame_digest, count);
+        match Replay::from_bytes(&wrap(&payload)) {
+            Err(ReplayError::LimitExceeded { what, value, max }) => {
+                assert_eq!(what, "commands per frame");
+                assert_eq!(value, count as u64);
+                assert_eq!(max, MAX_COMMANDS_PER_FRAME as u64);
+            }
+            other => panic!("expected command limit, got {other:?}"),
+        }
+    }
+    // Command count within the limit but more than the remaining bytes.
+    let mut payload = head(DT, &text, digest, 1);
+    frame_head(&mut payload, 0, frame_digest, 5);
+    payload.push(8);
+    assert!(matches!(
+        Replay::from_bytes(&wrap(&payload)),
+        Err(ReplayError::Truncated)
+    ));
+
+    // Signal length limit, checked before allocating the string.
+    for len in [MAX_SIGNAL_BYTES as u32 + 1, u32::MAX] {
+        let mut payload = head(DT, &text, digest, 1);
+        frame_head(&mut payload, 0, frame_digest, 1);
+        payload.push(8);
+        push_u32(&mut payload, len);
+        match Replay::from_bytes(&wrap(&payload)) {
+            Err(ReplayError::LimitExceeded { what, value, max }) => {
+                assert_eq!(what, "signal bytes");
+                assert_eq!(value, len as u64);
+                assert_eq!(max, MAX_SIGNAL_BYTES as u64);
+            }
+            other => panic!("expected signal limit, got {other:?}"),
+        }
+    }
+    // Signal length within the limit but beyond the payload.
+    let mut payload = head(DT, &text, digest, 1);
+    frame_head(&mut payload, 0, frame_digest, 1);
+    payload.push(8);
+    push_u32(&mut payload, 100);
+    assert!(matches!(
+        Replay::from_bytes(&wrap(&payload)),
+        Err(ReplayError::Truncated)
+    ));
+
+    // Whole-file limit is checked before the magic.
+    let huge = vec![0u8; MAX_REPLAY_BYTES + 1];
+    match Replay::from_bytes(&huge) {
+        Err(ReplayError::LimitExceeded { what, value, max }) => {
+            assert_eq!(what, "replay bytes");
+            assert_eq!(value, (MAX_REPLAY_BYTES + 1) as u64);
+            assert_eq!(max, MAX_REPLAY_BYTES as u64);
+        }
+        other => panic!("expected replay bytes limit, got {other:?}"),
+    }
+}
+
+#[test]
+fn save_load_roundtrip_overwrite_and_failure_cleanup() {
+    let dir = TempDir::new("save");
+    let target = dir.join("run.tritreplay");
+    let first = recording();
+    let second = other_recording();
+    assert_ne!(first, second);
+
+    // First save: no staging file remains.
+    first.save(&target).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), first.to_bytes());
+    assert_eq!(dir.entry_names(), vec!["run.tritreplay".to_owned()]);
+    let loaded = Replay::load(&target).unwrap();
+    assert_eq!(loaded, first);
+    assert!(loaded.play().unwrap().is_clean());
+
+    // Overwriting an existing file replaces it atomically and keeps the directory clean.
+    second.save(&target).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), second.to_bytes());
+    assert_eq!(dir.entry_names(), vec!["run.tritreplay".to_owned()]);
+    assert_eq!(Replay::load(&target).unwrap(), second);
+
+    // Saving onto a directory fails, leaves the directory (and the old file) intact
+    // and removes the staged temp file.
+    let blocked = dir.join("blocked");
+    fs::create_dir(&blocked).unwrap();
+    fs::write(blocked.join("keep.txt"), b"keep me").unwrap();
+    let error = first
+        .save(&blocked)
+        .expect_err("a directory is not a file destination");
+    assert!(matches!(error, ReplayError::Io(_)), "{error}");
+    assert!(blocked.is_dir());
+    assert_eq!(fs::read(blocked.join("keep.txt")).unwrap(), b"keep me");
+    assert_eq!(
+        fs::read(&target).unwrap(),
+        second.to_bytes(),
+        "old file survives"
+    );
+    assert_eq!(
+        dir.entry_names(),
+        vec!["blocked".to_owned(), "run.tritreplay".to_owned()],
+        "staging file removed"
+    );
+
+    // Saving into a missing parent directory fails and leaves nothing behind.
+    let missing = dir.join("no-such-dir").join("run.tritreplay");
+    let error = first.save(&missing).expect_err("missing parent");
+    assert!(matches!(error, ReplayError::Io(_)), "{error}");
+    assert_eq!(
+        dir.entry_names(),
+        vec!["blocked".to_owned(), "run.tritreplay".to_owned()]
+    );
+
+    // Loading problems map to explicit errors.
+    assert!(matches!(
+        Replay::load(dir.join("absent.replay")),
+        Err(ReplayError::Io(_))
+    ));
+    assert!(matches!(Replay::load(&blocked), Err(ReplayError::Io(_))));
+    let garbage = dir.join("garbage.bin");
+    fs::write(&garbage, b"definitely not a replay").unwrap();
+    assert!(matches!(Replay::load(&garbage), Err(ReplayError::BadMagic)));
+    assert_eq!(
+        dir.entry_names(),
+        vec![
+            "blocked".to_owned(),
+            "garbage.bin".to_owned(),
+            "run.tritreplay".to_owned()
+        ]
+    );
+
+    // A later valid save still works.
+    let final_path = dir.join("final.replay");
+    first.save(&final_path).unwrap();
+    assert_eq!(Replay::load(&final_path).unwrap(), first);
+    assert_eq!(fs::read(&final_path).unwrap(), first.to_bytes());
+}
+
+#[test]
+fn load_rejects_an_oversized_sparse_file_before_reading_it() {
+    // A file larger than MAX_REPLAY_BYTES on disk is refused from its metadata; the
+    // contents are never read or decoded. Written as a sparse file where supported
+    // so the test does not need to materialise 16 MiB of zeros on disk.
+    let dir = TempDir::new("oversized");
+    let path = dir.join("huge.replay");
+    let file = fs::File::create(&path).unwrap();
+    file.set_len(MAX_REPLAY_BYTES as u64 + 1).unwrap();
+    drop(file);
+    match Replay::load(&path) {
+        Err(ReplayError::LimitExceeded { what, value, max }) => {
+            assert_eq!(what, "replay bytes");
+            assert_eq!(value, MAX_REPLAY_BYTES as u64 + 1);
+            assert_eq!(max, MAX_REPLAY_BYTES as u64);
+        }
+        other => panic!("expected replay bytes limit, got {other:?}"),
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_locked_destination_keeps_old_file_and_cleans_stage() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = TempDir::new("locked");
+    let target = dir.join("run.tritreplay");
+    let first = recording();
+    let second = other_recording();
+    first.save(&target).unwrap();
+    let original = fs::read(&target).unwrap();
+
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&target)
+        .expect("open destination without sharing");
+    let error = second
+        .save(&target)
+        .expect_err("a locked destination must fail the rename");
+    assert!(matches!(error, ReplayError::Io(_)), "{error}");
+    drop(lock);
+
+    assert_eq!(
+        fs::read(&target).unwrap(),
+        original,
+        "the old replay survives the failed replacement"
+    );
+    assert_eq!(
+        dir.entry_names(),
+        vec!["run.tritreplay".to_owned()],
+        "the staged temp file was removed"
+    );
+    assert_eq!(Replay::load(&target).unwrap(), first);
+
+    // After unlocking, retrying the same save succeeds and replaces the file.
+    second.save(&target).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), second.to_bytes());
+    assert_eq!(Replay::load(&target).unwrap(), second);
+    assert_eq!(dir.entry_names(), vec!["run.tritreplay".to_owned()]);
+}

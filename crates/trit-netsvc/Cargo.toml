@@ -1,0 +1,24 @@
+[package]
+name = "trit-netsvc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Runnable authoritative server/client service loops over trit-link, trit-secure, trit-nat and trit-predict with leases and reconnect"
+
+[dependencies]
+trit-kernel = { workspace = true }
+trit-link = { path = "../trit-link" }
+trit-netcode = { path = "../trit-netcode" }
+trit-nat = { path = "../trit-nat" }
+trit-predict = { path = "../trit-predict" }
+trit-replay = { path = "../trit-replay" }
+trit-scene = { path = "../trit-scene" }
+trit-scene-runtime = { path = "../trit-scene-runtime" }
+trit-secure = { path = "../trit-secure" }
+trit-world = { path = "../trit-world" }
+
+[dev-dependencies]
+rcgen = "=0.13.2"

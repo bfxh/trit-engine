@@ -1,0 +1,9 @@
+[package]
+name = "trit-l10n"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Deterministic localization tables, placeholders, fallback locales and catalog persistence"

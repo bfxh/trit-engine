@@ -51,6 +51,83 @@ const ALLOWED: &[(&str, &[&str])] = &[
         ],
     ),
     ("trit-swrast", &["trit-view-adapter", "trit-spatial"]),
+    ("trit-audio", &[]),
+    ("trit-audio-device", &[]),
+    ("trit-media", &[]),
+    ("trit-physics", &[]),
+    ("trit-video", &[]),
+    ("trit-mod", &["trit-kernel", "trit-scene"]),
+    ("trit-link", &["trit-kernel", "trit-world"]),
+    (
+        "trit-stream",
+        &[
+            "trit-jobs",
+            "trit-kernel",
+            "trit-runtime",
+            "trit-scene",
+            "trit-world",
+        ],
+    ),
+    ("trit-editor", &["trit-assets", "trit-scene", "trit-world"]),
+    ("trit-jobs", &[]),
+    (
+        "trit-replay",
+        &[
+            "trit-kernel",
+            "trit-mod",
+            "trit-scene",
+            "trit-scene-runtime",
+            "trit-world",
+        ],
+    ),
+    (
+        "trit-save",
+        &["trit-runtime", "trit-scene", "trit-scene-runtime"],
+    ),
+    ("trit-wasm", &["trit-mod", "trit-scene"]),
+    ("trit-secure", &["trit-link"]),
+    ("trit-nat", &[]),
+    ("trit-predict", &["trit-link"]),
+    ("trit-scene", &[]),
+    ("trit-cook", &[]),
+    ("trit-anim", &["trit-scene"]),
+    ("trit-scene-runtime", &["trit-scene"]),
+    (
+        "trit-assets",
+        &["trit-anim", "trit-cook", "trit-scene", "trit-world"],
+    ),
+    ("trit-netcode", &["trit-scene"]),
+    (
+        "trit-netsvc",
+        &[
+            "trit-kernel",
+            "trit-link",
+            "trit-nat",
+            "trit-netcode",
+            "trit-predict",
+            "trit-replay",
+            "trit-scene",
+            "trit-scene-runtime",
+            "trit-secure",
+            "trit-world",
+        ],
+    ),
+    (
+        "trit-qa",
+        &[
+            "trit-anim",
+            "trit-assets",
+            "trit-cook",
+            "trit-editor",
+            "trit-netcode",
+            "trit-replay",
+            "trit-save",
+            "trit-scene",
+            "trit-scene-runtime",
+        ],
+    ),
+    ("trit-config", &[]),
+    ("trit-l10n", &[]),
 ];
 
 /// Names that must not appear in a crate's sources, with the reason.
@@ -146,6 +223,344 @@ const FORBIDDEN: &[(&str, &[(&str, &str)])] = &[
                 "InstanceSpec",
                 "the world is not drawable; the loop maps it",
             ),
+        ],
+    ),
+    (
+        "trit-audio",
+        &[
+            ("trit_runtime", "mixing must not know the loop"),
+            ("trit_world", "mixing must not know world state"),
+            ("SceneFrame", "mixing must not know a frame contract"),
+            ("ViewBackend", "mixing must not know a backend"),
+        ],
+    ),
+    (
+        "trit-mod",
+        &[
+            ("trit_runtime", "mods must not drive the loop"),
+            (
+                "trit_world",
+                "mods emit commands instead of mutating the world",
+            ),
+            ("trit_swrast", "mods must not know a renderer"),
+            ("SceneFrame", "mods must not know a frame contract"),
+            ("ViewBackend", "mods must not know a backend"),
+        ],
+    ),
+    (
+        "trit-link",
+        &[
+            ("trit_runtime", "the link ships snapshots, not frame loops"),
+            ("trit_sim", "the link must not solve bodies"),
+            ("trit_swrast", "the link must not know a renderer"),
+            ("SceneFrame", "the link has its own snapshot contract"),
+            ("ViewBackend", "the link must not know a backend"),
+        ],
+    ),
+    (
+        "trit-stream",
+        &[
+            ("trit_sim", "scene scheduling must not solve bodies"),
+            ("trit_swrast", "scene scheduling must not render"),
+            ("trit_check", "scene scheduling must not inspect bodies"),
+            ("SceneFrame", "scene scheduling must not build frames"),
+            ("ViewBackend", "scene scheduling must not know a backend"),
+        ],
+    ),
+    (
+        "trit-editor",
+        &[
+            ("trit_runtime", "editing must not drive the frame loop"),
+            ("trit_sim", "editing must not solve bodies"),
+            ("trit_swrast", "editing must not know a renderer"),
+            ("trit_check", "editing must not run the inspector"),
+            ("SceneFrame", "editing must not know a frame contract"),
+            ("ViewBackend", "editing must not know a backend"),
+        ],
+    ),
+    (
+        "trit-jobs",
+        &[
+            ("trit_runtime", "workers must not know the loop"),
+            ("trit_world", "workers must not know world state"),
+            ("trit_sim", "workers must not solve bodies"),
+            ("SceneFrame", "workers must not know a frame contract"),
+            ("ViewBackend", "workers must not know a backend"),
+        ],
+    ),
+    (
+        "trit-replay",
+        &[
+            (
+                "trit_runtime",
+                "replay drives world ticks directly, not frame loops",
+            ),
+            ("trit_sim", "replay applies commands through the world API"),
+            ("trit_swrast", "replay must not know a renderer"),
+            ("SceneFrame", "replay must not know a frame contract"),
+            ("ViewBackend", "replay must not know a backend"),
+        ],
+    ),
+    (
+        "trit-save",
+        &[
+            ("trit_sim", "save slots must not solve bodies"),
+            ("trit_swrast", "save slots must not know a renderer"),
+            ("SceneFrame", "save slots store checkpoints, not frames"),
+            ("ViewBackend", "save slots must not know a backend"),
+        ],
+    ),
+    (
+        "trit-wasm",
+        &[
+            ("trit_runtime", "wasm sandbox must not drive the loop"),
+            (
+                "trit_world",
+                "wasm sandbox emits commands, not world writes",
+            ),
+            ("trit_sim", "wasm sandbox must not solve bodies"),
+            ("trit_swrast", "wasm sandbox must not know a renderer"),
+            ("SceneFrame", "wasm sandbox must not know a frame contract"),
+            ("ViewBackend", "wasm sandbox must not know a backend"),
+        ],
+    ),
+    (
+        "trit-secure",
+        &[
+            ("trit_runtime", "secure transport must not know the loop"),
+            (
+                "trit_world",
+                "secure transport carries messages, not world state",
+            ),
+            ("trit_sim", "secure transport must not solve bodies"),
+            ("trit_swrast", "secure transport must not know a renderer"),
+            (
+                "SceneFrame",
+                "secure transport must not know a frame contract",
+            ),
+            ("ViewBackend", "secure transport must not know a backend"),
+        ],
+    ),
+    (
+        "trit-nat",
+        &[
+            ("trit_runtime", "nat traversal must not know the loop"),
+            ("trit_world", "nat traversal must not know world state"),
+            (
+                "trit_link",
+                "nat traversal is an independent transport helper",
+            ),
+            ("trit_sim", "nat traversal must not solve bodies"),
+            ("SceneFrame", "nat traversal must not know a frame contract"),
+            ("ViewBackend", "nat traversal must not know a backend"),
+        ],
+    ),
+    (
+        "trit-predict",
+        &[
+            ("trit_runtime", "client prediction must not drive the loop"),
+            (
+                "trit_world",
+                "prediction consumes snapshots, not authoritative worlds",
+            ),
+            (
+                "trit_sim",
+                "prediction must not link the authoritative solver",
+            ),
+            ("trit_swrast", "prediction must not know a renderer"),
+            ("SceneFrame", "prediction must not know a frame contract"),
+            ("ViewBackend", "prediction must not know a backend"),
+        ],
+    ),
+    (
+        "trit-scene",
+        &[
+            (
+                "trit_world",
+                "generic scenes are independent of body physics data",
+            ),
+            ("trit_sim", "generic scenes must not depend on the solver"),
+            ("trit_runtime", "generic scenes must not own the frame loop"),
+            ("trit_swrast", "generic scenes must not know a renderer"),
+            ("SceneFrame", "generic scenes define their own scene data"),
+            ("ViewBackend", "generic scenes must not know a backend"),
+        ],
+    ),
+    (
+        "trit-cook",
+        &[
+            (
+                "trit_world",
+                "asset cooking is independent of body physics data",
+            ),
+            ("trit_sim", "asset cooking must not depend on the solver"),
+            ("trit_runtime", "asset cooking must not own the frame loop"),
+            ("trit_swrast", "asset cooking must not know a renderer"),
+            ("SceneFrame", "asset cooking must not know a frame contract"),
+            ("ViewBackend", "asset cooking must not know a backend"),
+        ],
+    ),
+    (
+        "trit-anim",
+        &[
+            (
+                "trit_world",
+                "generic animation is independent of body physics data",
+            ),
+            (
+                "trit_sim",
+                "generic animation must not depend on the solver",
+            ),
+            (
+                "trit_runtime",
+                "generic animation must not own the frame loop",
+            ),
+            ("trit_swrast", "generic animation must not know a renderer"),
+            (
+                "SceneFrame",
+                "generic animation must not know a frame contract",
+            ),
+            ("ViewBackend", "generic animation must not know a backend"),
+        ],
+    ),
+    (
+        "trit-scene-runtime",
+        &[
+            (
+                "trit_world",
+                "generic scene runtime is independent of body physics data",
+            ),
+            (
+                "trit_sim",
+                "generic scene systems must not depend on the solver",
+            ),
+            (
+                "trit_runtime",
+                "generic scene runtime must not own the World frame loop",
+            ),
+            (
+                "trit_swrast",
+                "generic scene systems must not know a renderer",
+            ),
+            (
+                "SceneFrame",
+                "generic scene systems must not know a frame contract",
+            ),
+            (
+                "ViewBackend",
+                "generic scene systems must not know a backend",
+            ),
+        ],
+    ),
+    (
+        "trit-assets",
+        &[
+            ("trit_sim", "asset tooling must not depend on the solver"),
+            (
+                "trit_runtime",
+                "asset tooling must not own the World frame loop",
+            ),
+            (
+                "trit_scene_runtime",
+                "runtime asset loading is independent of the scene schedule",
+            ),
+            ("trit_swrast", "asset tooling must not know a renderer"),
+            ("SceneFrame", "asset tooling must not know a frame contract"),
+            ("ViewBackend", "asset tooling must not know a backend"),
+        ],
+    ),
+    (
+        "trit-netcode",
+        &[
+            (
+                "trit_world",
+                "netcode primitives are independent of body physics data",
+            ),
+            ("trit_sim", "netcode must not depend on the solver"),
+            ("trit_runtime", "netcode must not own the World frame loop"),
+            (
+                "trit_scene_runtime",
+                "netcode must not drive the scene schedule",
+            ),
+            ("trit_swrast", "netcode must not know a renderer"),
+            ("SceneFrame", "netcode must not know a frame contract"),
+            ("ViewBackend", "netcode must not know a backend"),
+        ],
+    ),
+    (
+        "trit-netsvc",
+        &[
+            (
+                "trit_sim",
+                "network services must not depend on the solver directly",
+            ),
+            (
+                "trit_runtime",
+                "network services must not own the World frame loop",
+            ),
+            ("trit_swrast", "network services must not know a renderer"),
+            (
+                "SceneFrame",
+                "network services must not know a frame contract",
+            ),
+            ("ViewBackend", "network services must not know a backend"),
+        ],
+    ),
+    (
+        "trit-qa",
+        &[
+            (
+                "trit_world",
+                "quality harness core stays independent of body physics data",
+            ),
+            (
+                "trit_sim",
+                "quality harness core must not depend on the solver",
+            ),
+            (
+                "trit_runtime",
+                "quality harness core must not own the frame loop",
+            ),
+            (
+                "trit_swrast",
+                "quality harness core must not know a renderer",
+            ),
+            (
+                "SceneFrame",
+                "quality harness core must not know a frame contract",
+            ),
+            (
+                "ViewBackend",
+                "quality harness core must not know a backend",
+            ),
+        ],
+    ),
+    (
+        "trit-config",
+        &[
+            (
+                "trit_world",
+                "config must stay independent of body physics data",
+            ),
+            ("trit_sim", "config must not depend on the solver"),
+            ("trit_runtime", "config must not own the frame loop"),
+            ("trit_swrast", "config must not know a renderer"),
+            ("SceneFrame", "config must not know a frame contract"),
+            ("ViewBackend", "config must not know a backend"),
+        ],
+    ),
+    (
+        "trit-l10n",
+        &[
+            (
+                "trit_world",
+                "localization must stay independent of body physics data",
+            ),
+            ("trit_sim", "localization must not depend on the solver"),
+            ("trit_runtime", "localization must not own the frame loop"),
+            ("trit_swrast", "localization must not know a renderer"),
+            ("SceneFrame", "localization must not know a frame contract"),
+            ("ViewBackend", "localization must not know a backend"),
         ],
     ),
 ];

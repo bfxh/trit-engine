@@ -1,0 +1,60 @@
+//! Deterministic 3D rigid-body physics for TRIT.
+//!
+//! The crate is a self-contained, dependency-free (`std` only) solver in
+//! metres/kilograms/seconds. It complements the engine's existing integer-mm
+//! world solver with full 3D rigid bodies:
+//!
+//! - **Shapes**: [`Shape::Sphere`], oriented [`Shape::Box`] and oriented
+//!   [`Shape::Capsule`] (segment along local Y), in any combination.
+//! - **Bodies**: fixed or dynamic, with mass, principal inertia tensor,
+//!   restitution, friction, damping, gravity scale, linear/angular velocity and
+//!   force/torque/impulse accumulation.
+//! - **Collision detection**: sphere-sphere, sphere-box, sphere-capsule,
+//!   capsule-capsule, box-capsule and box-box (SAT over 15 axes with
+//!   reference-face clipping for up to 4 contact points, or closest-point
+//!   edge-edge contacts).
+//! - **Solver**: semi-implicit Euler integration with sequential impulses,
+//!   accumulated normal impulses, Coulomb friction on two tangents, restitution
+//!   above a threshold and Baumgarte position correction with penetration slop.
+//! - **Determinism**: contacts are generated in ascending body-index order and
+//!   every iteration runs in a fixed order, so identical inputs produce
+//!   bit-identical state on every platform.
+//!
+//! ```
+//! use trit_physics::{BodyDesc, PhysicsWorld, Shape};
+//!
+//! let mut world = PhysicsWorld::earth();
+//! let ground = world.add_fixed(Shape::cube(5.0), [0.0, -5.0, 0.0]);
+//! let ball = world.add_body(
+//!     BodyDesc::dynamic(Shape::sphere(0.5))
+//!         .at([0.0, 2.0, 0.0])
+//!         .with_restitution(0.0),
+//! );
+//! for _ in 0..240 {
+//!     world.step(1.0 / 60.0);
+//! }
+//! let y = world.body(ball).position()[1];
+//! assert!((y - 0.5).abs() < 0.05, "ball rests on the ground: y={y}");
+//! assert!(ground.index() == 0);
+//! ```
+//!
+//! Non-goals: joints/constraints, continuous collision detection (TOI),
+//! soft bodies, cloth, fluid simulation, fracture, sleeping islands and
+//! multithreaded solving. Large time steps should be split by the caller
+//! (`step` clamps `dt` to 0.1 s).
+
+#![forbid(unsafe_code)]
+
+mod body;
+mod collide;
+mod math;
+mod shape;
+mod world;
+
+pub use body::{BodyDesc, BodyKind, RigidBody};
+pub use math::{Quat, Vec3};
+pub use shape::Shape;
+pub use world::{
+    meters_to_mm, mm_to_meters, BodyId, ContactManifold, ContactPoint, PhysicsWorld, SolverConfig,
+    StepStats,
+};

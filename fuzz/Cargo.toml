@@ -1,0 +1,58 @@
+[package]
+name = "trit-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+trit-anim = { path = "../crates/trit-anim" }
+trit-assets = { path = "../crates/trit-assets" }
+trit-cook = { path = "../crates/trit-cook" }
+trit-netcode = { path = "../crates/trit-netcode" }
+trit-netsvc = { path = "../crates/trit-netsvc" }
+trit-qa = { path = "../crates/trit-qa" }
+trit-replay = { path = "../crates/trit-replay" }
+trit-scene = { path = "../crates/trit-scene" }
+trit-scene-runtime = { path = "../crates/trit-scene-runtime" }
+
+[workspace]
+resolver = "2"
+
+[[bin]]
+name = "scene_text"
+path = "fuzz_targets/scene_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "anim_text"
+path = "fuzz_targets/anim_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire_frames"
+path = "fuzz_targets/wire_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "data_containers"
+path = "fuzz_targets/data_containers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "assets_cook"
+path = "fuzz_targets/assets_cook.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,501 @@
+//! Replay commands: validation, effects, zone rules and the broad-phase cell budget.
+
+use trit_replay::{
+    apply_command, digest_world, ReplayCommand, ReplayEffect, ReplayError, MAX_BOX_CELLS,
+    MAX_SIGNAL_BYTES,
+};
+use trit_world::{World, LAYER_DEFAULT};
+
+fn world_with_zones() -> World {
+    let mut world = World::new(2_000);
+    world.zone_mut(1);
+    world.zone_mut(2);
+    world
+}
+
+fn spawn_box(zone: u64, center_mm: [i64; 3]) -> ReplayCommand {
+    ReplayCommand::SpawnBox {
+        zone,
+        center_mm,
+        half_mm: [10, 10, 10],
+        velocity_mm_s: [1, 2, 3],
+        mass: 5,
+        asset: 9,
+    }
+}
+
+fn add_static(zone: u64) -> ReplayCommand {
+    ReplayCommand::AddStatic {
+        zone,
+        min_mm: [-100, -10, -100],
+        max_mm: [100, 10, 100],
+        asset: 42,
+    }
+}
+
+fn assert_err_unchanged(
+    world: &mut World,
+    command: &ReplayCommand,
+    check: impl Fn(&ReplayError) -> bool,
+) {
+    let before_text = world.to_scene_text();
+    let before_digest = digest_world(world);
+    let error = apply_command(world, command).expect_err("command must fail");
+    assert!(check(&error), "unexpected error: {error}");
+    assert_eq!(
+        world.to_scene_text(),
+        before_text,
+        "failed command changed the world"
+    );
+    assert_eq!(digest_world(world), before_digest);
+}
+
+#[test]
+fn every_command_kind_applies_with_the_expected_effect() {
+    let mut world = world_with_zones();
+
+    // SpawnBox: fields land on the body, layer/mask are the world defaults.
+    let effect = apply_command(&mut world, &spawn_box(1, [0, 100, 0])).unwrap();
+    assert_eq!(effect, ReplayEffect::Body(1));
+    {
+        let body = world.zone(1).and_then(|zone| zone.body(1)).expect("body 1");
+        assert_eq!(body.center_mm, [0, 100, 0]);
+        assert_eq!(body.half_mm, [10, 10, 10]);
+        assert_eq!(body.velocity_mm_s, [1, 2, 3]);
+        assert_eq!(body.mass, 5);
+        assert_eq!(body.asset, 9);
+        assert_eq!(body.layer, LAYER_DEFAULT);
+        assert_eq!(body.mask, u16::MAX);
+    }
+    assert!(
+        world.zone(2).unwrap().bodies().is_empty(),
+        "other zones untouched"
+    );
+
+    // AddStatic: stable id and asset round-trip.
+    let effect = apply_command(&mut world, &add_static(1)).unwrap();
+    assert_eq!(effect, ReplayEffect::Static(1));
+    assert_eq!(world.zone(1).unwrap().statics().len(), 1);
+    assert_eq!(world.static_asset(1), Some(42));
+
+    // Teleport, SetVelocity, SetBodyAsset: in-place changes.
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::Teleport {
+                zone: 1,
+                body: 1,
+                center_mm: [200, 300, 400],
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_eq!(
+        world.zone(1).unwrap().body(1).unwrap().center_mm,
+        [200, 300, 400]
+    );
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetVelocity {
+                zone: 1,
+                body: 1,
+                velocity_mm_s: [-7, 8, -9],
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_eq!(
+        world.zone(1).unwrap().body(1).unwrap().velocity_mm_s,
+        [-7, 8, -9]
+    );
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetBodyAsset {
+                zone: 1,
+                body: 1,
+                asset: 77,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_eq!(world.zone(1).unwrap().body(1).unwrap().asset, 77);
+
+    // Signal: emits text, never changes the world.
+    let before = digest_world(&world);
+    let text = "hello\n世界\t✓".to_owned();
+    assert_eq!(
+        apply_command(&mut world, &ReplayCommand::Signal(text.clone())).unwrap(),
+        ReplayEffect::Signal(text)
+    );
+    assert_eq!(digest_world(&world), before);
+
+    // RemoveStatic and Despawn.
+    assert_eq!(
+        apply_command(&mut world, &ReplayCommand::RemoveStatic { zone: 1, id: 1 }).unwrap(),
+        ReplayEffect::Changed
+    );
+    assert!(world.zone(1).unwrap().statics().is_empty());
+    assert_eq!(
+        apply_command(&mut world, &ReplayCommand::Despawn { zone: 1, body: 1 }).unwrap(),
+        ReplayEffect::Changed
+    );
+    assert!(world.zone(1).unwrap().body(1).is_none());
+
+    // Ids are world-wide and never reused, so the next spawn is body 2.
+    assert_eq!(
+        apply_command(&mut world, &spawn_box(2, [0, 0, 0])).unwrap(),
+        ReplayEffect::Body(2)
+    );
+}
+
+#[test]
+fn zone_zero_and_unknown_zones_are_rejected_without_creating_zones() {
+    let mut world = world_with_zones();
+    let zone_commands = |zone: u64| -> Vec<ReplayCommand> {
+        vec![
+            spawn_box(zone, [0, 0, 0]),
+            ReplayCommand::Despawn { zone, body: 1 },
+            ReplayCommand::Teleport {
+                zone,
+                body: 1,
+                center_mm: [0, 0, 0],
+            },
+            ReplayCommand::SetVelocity {
+                zone,
+                body: 1,
+                velocity_mm_s: [0, 0, 0],
+            },
+            ReplayCommand::SetBodyAsset {
+                zone,
+                body: 1,
+                asset: 1,
+            },
+            add_static(zone),
+            ReplayCommand::RemoveStatic { zone, id: 1 },
+        ]
+    };
+
+    for zone in [0u64, 3, u64::MAX] {
+        for command in zone_commands(zone) {
+            let expected_zone = zone;
+            assert_err_unchanged(
+                &mut world,
+                &command,
+                |error| matches!(error, ReplayError::ZoneNotFound(z) if *z == expected_zone),
+            );
+        }
+        assert!(
+            world.zone(zone).is_none(),
+            "zone {zone} was created implicitly"
+        );
+    }
+
+    // Zone 0 gets its own message; unknown zones name themselves.
+    assert_eq!(
+        ReplayError::ZoneNotFound(0).to_string(),
+        "zone 0 is not a valid zone"
+    );
+    assert_eq!(
+        ReplayError::ZoneNotFound(3).to_string(),
+        "zone 3 does not exist"
+    );
+
+    // A mod-style spawn into a zone nobody created is refused: the caller must
+    // seed zones (the same rule as the editor), not rely on World::spawn.
+    let mut fresh = World::new(2_000);
+    let before = fresh.to_scene_text();
+    let error = apply_command(&mut fresh, &spawn_box(7, [0, 500, 0])).unwrap_err();
+    assert!(matches!(error, ReplayError::ZoneNotFound(7)), "{error}");
+    assert_eq!(fresh.to_scene_text(), before);
+    assert!(fresh.zone(7).is_none());
+    assert!(fresh.zones().is_empty());
+}
+
+#[test]
+fn invalid_geometry_is_rejected_before_mutation() {
+    let mut world = world_with_zones();
+    apply_command(&mut world, &spawn_box(1, [0, 100, 0])).unwrap();
+    apply_command(&mut world, &add_static(1)).unwrap();
+
+    // SpawnBox: half extents must be strictly positive.
+    for half in [[0, 10, 10], [10, -1, 10], [10, 10, i64::MIN]] {
+        let command = ReplayCommand::SpawnBox {
+            zone: 1,
+            center_mm: [0, 0, 0],
+            half_mm: half,
+            velocity_mm_s: [0; 3],
+            mass: 1,
+            asset: 0,
+        };
+        assert_err_unchanged(
+            &mut world,
+            &command,
+            |error| matches!(error, ReplayError::NonPositiveHalf(h) if *h == half),
+        );
+    }
+
+    // SpawnBox: center +/- half must stay inside i64.
+    for (center, half, axis) in [
+        ([i64::MAX, 0, 0], [1, 1, 1], 0usize),
+        ([0, i64::MIN, 0], [1, 1, 1], 1usize),
+        ([0, 0, i64::MIN + 5], [10, 10, 10], 2usize),
+    ] {
+        let command = ReplayCommand::SpawnBox {
+            zone: 1,
+            center_mm: center,
+            half_mm: half,
+            velocity_mm_s: [0; 3],
+            mass: 1,
+            asset: 0,
+        };
+        assert_err_unchanged(
+            &mut world,
+            &command,
+            |error| matches!(error, ReplayError::CoordinateOverflow { axis: a } if *a == axis),
+        );
+    }
+
+    // AddStatic: min <= max on every axis.
+    for (min, max, axis) in [
+        ([10, 0, 0], [0, 0, 0], 0usize),
+        ([0, 5, 0], [0, 4, 0], 1usize),
+        ([0, 0, 10], [0, 0, 5], 2usize),
+    ] {
+        let command = ReplayCommand::AddStatic {
+            zone: 1,
+            min_mm: min,
+            max_mm: max,
+            asset: 0,
+        };
+        assert_err_unchanged(
+            &mut world,
+            &command,
+            |error| matches!(error, ReplayError::InvertedBounds { axis: a } if *a == axis),
+        );
+    }
+
+    // AddStatic: max - min must fit in i64.
+    for (min, max, axis) in [
+        ([i64::MIN, 0, 0], [i64::MAX, 0, 0], 0usize),
+        ([0, -1, 0], [0, i64::MAX, 0], 1usize),
+        ([0, 0, i64::MIN], [0, 0, 0], 2usize),
+    ] {
+        let command = ReplayCommand::AddStatic {
+            zone: 1,
+            min_mm: min,
+            max_mm: max,
+            asset: 0,
+        };
+        assert_err_unchanged(
+            &mut world,
+            &command,
+            |error| matches!(error, ReplayError::CoordinateOverflow { axis: a } if *a == axis),
+        );
+    }
+
+    // Teleport: center +/- the existing body's half must fit in i64.
+    for (center, axis) in [([i64::MAX, 0, 0], 0usize), ([0, i64::MIN, 0], 1usize)] {
+        let command = ReplayCommand::Teleport {
+            zone: 1,
+            body: 1,
+            center_mm: center,
+        };
+        assert_err_unchanged(
+            &mut world,
+            &command,
+            |error| matches!(error, ReplayError::CoordinateOverflow { axis: a } if *a == axis),
+        );
+    }
+
+    // The still-live body and static kept their original values.
+    let body = world.zone(1).unwrap().body(1).unwrap();
+    assert_eq!(body.center_mm, [0, 100, 0]);
+    assert_eq!(world.zone(1).unwrap().statics().len(), 1);
+}
+
+#[test]
+fn missing_targets_are_rejected_without_mutation() {
+    let mut world = world_with_zones();
+    // Body 1 lives in zone 2 only.
+    apply_command(&mut world, &spawn_box(2, [0, 0, 0])).unwrap();
+    apply_command(&mut world, &add_static(2)).unwrap();
+
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::Despawn { zone: 1, body: 1 },
+        |error| matches!(error, ReplayError::BodyNotFound { zone: 1, body: 1 }),
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::Teleport {
+            zone: 1,
+            body: 1,
+            center_mm: [1, 2, 3],
+        },
+        |error| matches!(error, ReplayError::BodyNotFound { zone: 1, body: 1 }),
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetVelocity {
+            zone: 1,
+            body: 1,
+            velocity_mm_s: [1, 2, 3],
+        },
+        |error| matches!(error, ReplayError::BodyNotFound { zone: 1, body: 1 }),
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetBodyAsset {
+            zone: 1,
+            body: 1,
+            asset: 5,
+        },
+        |error| matches!(error, ReplayError::BodyNotFound { zone: 1, body: 1 }),
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetVelocity {
+            zone: 2,
+            body: 99,
+            velocity_mm_s: [1, 2, 3],
+        },
+        |error| matches!(error, ReplayError::BodyNotFound { zone: 2, body: 99 }),
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::RemoveStatic { zone: 1, id: 1 },
+        |error| matches!(error, ReplayError::StaticNotFound { zone: 1, id: 1 }),
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::RemoveStatic { zone: 2, id: 99 },
+        |error| matches!(error, ReplayError::StaticNotFound { zone: 2, id: 99 }),
+    );
+
+    // The body and static in zone 2 still exist and are untouched.
+    let body = world.zone(2).unwrap().body(1).unwrap();
+    assert_eq!(body.center_mm, [0, 0, 0]);
+    assert_eq!(body.velocity_mm_s, [1, 2, 3]);
+    assert_eq!(world.zone(2).unwrap().statics().len(), 1);
+}
+
+#[test]
+fn enormous_boxes_are_rejected_by_the_broad_phase_cell_budget() {
+    let mut world = world_with_zones();
+    let before = world.to_scene_text();
+
+    // cell_mm = 2000, half = 101_000: cells [-51, 50] on each axis -> 102^3 cells.
+    let too_big = 102u128 * 102 * 102;
+    assert!(too_big > u128::from(MAX_BOX_CELLS));
+    let spawn = ReplayCommand::SpawnBox {
+        zone: 1,
+        center_mm: [0, 0, 0],
+        half_mm: [101_000, 101_000, 101_000],
+        velocity_mm_s: [0; 3],
+        mass: 1,
+        asset: 0,
+    };
+    assert_err_unchanged(
+        &mut world,
+        &spawn,
+        |error| matches!(error, ReplayError::BoundsTooLarge { cells } if *cells == too_big),
+    );
+    let add = ReplayCommand::AddStatic {
+        zone: 1,
+        min_mm: [-101_000, -101_000, -101_000],
+        max_mm: [101_000, 101_000, 101_000],
+        asset: 0,
+    };
+    assert_err_unchanged(
+        &mut world,
+        &add,
+        |error| matches!(error, ReplayError::BoundsTooLarge { cells } if *cells == too_big),
+    );
+    assert_eq!(world.to_scene_text(), before);
+    assert_eq!(world.body_count(), 0);
+    assert!(world.zone(1).unwrap().statics().is_empty());
+    assert_eq!(world.zone(1).unwrap().grid().len(), 0);
+
+    // A box saturating the cell product is still reported without overflow panic:
+    // min [0; 3], max [i64::MAX; 3] has valid i64 widths but ~4.6e15 cells per axis.
+    let huge = ReplayCommand::AddStatic {
+        zone: 1,
+        min_mm: [0; 3],
+        max_mm: [i64::MAX; 3],
+        asset: 0,
+    };
+    assert_err_unchanged(
+        &mut world,
+        &huge,
+        |error| matches!(error, ReplayError::BoundsTooLarge { cells } if *cells == u128::MAX),
+    );
+
+    // The budget follows the target zone's grid cell size. On a 500 mm grid the
+    // same half extent touches 102 cells per axis (rejected); on a 2000 mm grid it
+    // touches 26 per axis (17,576 cells, accepted).
+    let half = [25_400, 25_400, 25_400];
+    let mut coarse = World::new(500);
+    coarse.zone_mut(1);
+    assert_eq!(coarse.zone(1).unwrap().grid().cell_mm(), 500);
+    let command = ReplayCommand::SpawnBox {
+        zone: 1,
+        center_mm: [0; 3],
+        half_mm: half,
+        velocity_mm_s: [0; 3],
+        mass: 1,
+        asset: 0,
+    };
+    let coarse_before = coarse.to_scene_text();
+    assert_err_unchanged(
+        &mut coarse,
+        &command,
+        |error| matches!(error, ReplayError::BoundsTooLarge { cells } if *cells == 102u128.pow(3)),
+    );
+    assert_eq!(coarse.to_scene_text(), coarse_before);
+
+    let mut fine = World::new(2_000);
+    fine.zone_mut(1);
+    assert_eq!(
+        apply_command(&mut fine, &command).unwrap(),
+        ReplayEffect::Body(1),
+        "same box on a 2000 mm grid touches only 26^3 cells"
+    );
+}
+
+#[test]
+fn signal_payload_is_bounded_and_does_not_touch_the_world() {
+    let mut world = world_with_zones();
+    let before = world.to_scene_text();
+
+    let max = "s".repeat(MAX_SIGNAL_BYTES);
+    let effect = apply_command(&mut world, &ReplayCommand::Signal(max.clone())).unwrap();
+    assert_eq!(effect, ReplayEffect::Signal(max));
+    assert_eq!(world.to_scene_text(), before);
+
+    let too_long = ReplayCommand::Signal("s".repeat(MAX_SIGNAL_BYTES + 1));
+    assert_err_unchanged(&mut world, &too_long, |error| {
+        matches!(
+            error,
+            ReplayError::LimitExceeded { what: "signal bytes", value, max }
+                if *value == (MAX_SIGNAL_BYTES + 1) as u64 && *max == MAX_SIGNAL_BYTES as u64
+        )
+    });
+
+    // Multi-byte text is measured in UTF-8 bytes, not characters.
+    let unicode = "é".repeat(MAX_SIGNAL_BYTES / 2 + 1);
+    let too_long_unicode = ReplayCommand::Signal(unicode);
+    assert_err_unchanged(&mut world, &too_long_unicode, |error| {
+        matches!(
+            error,
+            ReplayError::LimitExceeded {
+                what: "signal bytes",
+                ..
+            }
+        )
+    });
+}

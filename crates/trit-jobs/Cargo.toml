@@ -1,0 +1,11 @@
+[package]
+name = "trit-jobs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Layer L1: bounded background job workers with cancellation and panic isolation"
+
+[dependencies]

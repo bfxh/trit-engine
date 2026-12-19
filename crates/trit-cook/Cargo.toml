@@ -1,0 +1,9 @@
+[package]
+name = "trit-cook"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Headless deterministic asset database, importer registry, content cache, dependency graph and cook manifests"

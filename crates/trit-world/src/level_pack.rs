@@ -17,8 +17,8 @@
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::io;
-use std::path::{Component, Path};
+use std::io::{self, Read as _};
+use std::path::{Component, Path, PathBuf};
 
 use crate::{SceneError, World, WorldSet};
 
@@ -59,6 +59,68 @@ impl PackMeta {
         &self.assets
     }
 
+    /// Find an asset reference by numeric id without accessing the filesystem.
+    pub fn asset_by_id(&self, id: u64) -> Option<&Asset> {
+        find_asset_by_id(&self.assets, id)
+    }
+
+    /// Find an asset reference by exact name without accessing the filesystem.
+    pub fn asset_by_name(&self, name: &str) -> Option<&Asset> {
+        find_asset_by_name(&self.assets, name)
+    }
+
+    /// Resolve a named asset to a canonical regular file inside the canonical package root.
+    pub fn resolve_asset(&self, dir: impl AsRef<Path>, name: &str) -> Result<PathBuf, PackError> {
+        let asset = self
+            .asset_by_name(name)
+            .ok_or_else(|| PackError::UnknownAssetName(name.to_string()))?;
+        resolve_package_file(dir.as_ref(), &asset.path)
+    }
+
+    /// Resolve an asset id to a canonical regular file inside the canonical package root.
+    pub fn resolve_asset_by_id(
+        &self,
+        dir: impl AsRef<Path>,
+        id: u64,
+    ) -> Result<PathBuf, PackError> {
+        let asset = self.asset_by_id(id).ok_or(PackError::UnknownAsset(id))?;
+        resolve_package_file(dir.as_ref(), &asset.path)
+    }
+
+    /// Read a named asset's raw bytes without decoding, importing or caching them.
+    pub fn read_asset(&self, dir: impl AsRef<Path>, name: &str) -> Result<Vec<u8>, PackError> {
+        self.read_asset_limited(dir, name, u64::MAX)
+    }
+
+    /// Read an asset id's raw bytes without decoding, importing or caching them.
+    pub fn read_asset_by_id(&self, dir: impl AsRef<Path>, id: u64) -> Result<Vec<u8>, PackError> {
+        self.read_asset_by_id_limited(dir, id, u64::MAX)
+    }
+
+    /// Read at most `max_bytes` from a named asset, returning `AssetTooLarge` instead of truncating.
+    pub fn read_asset_limited(
+        &self,
+        dir: impl AsRef<Path>,
+        name: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, PackError> {
+        let asset = self
+            .asset_by_name(name)
+            .ok_or_else(|| PackError::UnknownAssetName(name.to_string()))?;
+        read_asset_limited(dir.as_ref(), asset, max_bytes)
+    }
+
+    /// Read at most `max_bytes` from an asset id, returning `AssetTooLarge` instead of truncating.
+    pub fn read_asset_by_id_limited(
+        &self,
+        dir: impl AsRef<Path>,
+        id: u64,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, PackError> {
+        let asset = self.asset_by_id(id).ok_or(PackError::UnknownAsset(id))?;
+        read_asset_limited(dir.as_ref(), asset, max_bytes)
+    }
+
     /// Scene paths, in load order, when the package still has one path per scene.
     pub fn scene_files(&self) -> &[String] {
         &self.scene_files
@@ -92,8 +154,19 @@ pub enum PackError {
     Scene(SceneError),
     /// `save` refuses to mix a new package into an existing directory.
     NotEmpty(String),
-    /// A body points at an asset id the manifest does not define.
+    /// An asset id is not defined in the manifest.
     UnknownAsset(u64),
+    /// An asset name is not defined in the manifest.
+    UnknownAssetName(String),
+    /// An asset exceeds the caller's byte limit.
+    AssetTooLarge {
+        /// The requested asset id.
+        id: u64,
+        /// File size observed on the opened file.
+        size: u64,
+        /// Maximum number of bytes the caller permits.
+        limit: u64,
+    },
     /// The package clock is behind one of its scene files.
     TickMismatch {
         /// Tick count written in the manifest.
@@ -112,7 +185,11 @@ impl std::fmt::Display for PackError {
             Self::Io(message) => write!(f, "pack io: {message}"),
             Self::Scene(error) => write!(f, "pack scene: {error}"),
             Self::NotEmpty(path) => write!(f, "pack directory is not empty: {path}"),
-            Self::UnknownAsset(id) => write!(f, "scene references unknown asset {id}"),
+            Self::UnknownAsset(id) => write!(f, "unknown asset id {id}"),
+            Self::UnknownAssetName(name) => write!(f, "unknown asset name `{name}`"),
+            Self::AssetTooLarge { id, size, limit } => {
+                write!(f, "asset {id} is {size} bytes, exceeding limit {limit}")
+            }
             Self::TickMismatch {
                 manifest,
                 scene,
@@ -252,28 +329,86 @@ impl LevelPack {
         Ok(self.worlds.add(world))
     }
 
-    /// Assets whose relative path does not exist under `dir`.
+    /// Assets that do not resolve to regular files inside `dir`.
     pub fn missing_assets(&self, dir: impl AsRef<Path>) -> Vec<&Asset> {
         let root = dir.as_ref();
         self.assets
             .iter()
-            .filter(|asset| !root.join(&asset.path).is_file())
+            .filter(|asset| resolve_package_file(root, &asset.path).is_err())
             .collect()
+    }
+
+    /// Find an asset reference by numeric id without accessing the filesystem.
+    pub fn asset_by_id(&self, id: u64) -> Option<&Asset> {
+        find_asset_by_id(&self.assets, id)
+    }
+
+    /// Find an asset reference by exact name without accessing the filesystem.
+    pub fn asset_by_name(&self, name: &str) -> Option<&Asset> {
+        find_asset_by_name(&self.assets, name)
+    }
+
+    /// Resolve a named asset to a canonical regular file inside the canonical package root.
+    pub fn resolve_asset(&self, dir: impl AsRef<Path>, name: &str) -> Result<PathBuf, PackError> {
+        let asset = self
+            .asset_by_name(name)
+            .ok_or_else(|| PackError::UnknownAssetName(name.to_string()))?;
+        resolve_package_file(dir.as_ref(), &asset.path)
+    }
+
+    /// Resolve an asset id to a canonical regular file inside the canonical package root.
+    pub fn resolve_asset_by_id(
+        &self,
+        dir: impl AsRef<Path>,
+        id: u64,
+    ) -> Result<PathBuf, PackError> {
+        let asset = self.asset_by_id(id).ok_or(PackError::UnknownAsset(id))?;
+        resolve_package_file(dir.as_ref(), &asset.path)
+    }
+
+    /// Read a named asset's raw bytes without decoding, importing or caching them.
+    pub fn read_asset(&self, dir: impl AsRef<Path>, name: &str) -> Result<Vec<u8>, PackError> {
+        self.read_asset_limited(dir, name, u64::MAX)
+    }
+
+    /// Read an asset id's raw bytes without decoding, importing or caching them.
+    pub fn read_asset_by_id(&self, dir: impl AsRef<Path>, id: u64) -> Result<Vec<u8>, PackError> {
+        self.read_asset_by_id_limited(dir, id, u64::MAX)
+    }
+
+    /// Read at most `max_bytes` from a named asset, returning `AssetTooLarge` instead of truncating.
+    pub fn read_asset_limited(
+        &self,
+        dir: impl AsRef<Path>,
+        name: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, PackError> {
+        let asset = self
+            .asset_by_name(name)
+            .ok_or_else(|| PackError::UnknownAssetName(name.to_string()))?;
+        read_asset_limited(dir.as_ref(), asset, max_bytes)
+    }
+
+    /// Read at most `max_bytes` from an asset id, returning `AssetTooLarge` instead of truncating.
+    pub fn read_asset_by_id_limited(
+        &self,
+        dir: impl AsRef<Path>,
+        id: u64,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, PackError> {
+        let asset = self.asset_by_id(id).ok_or(PackError::UnknownAsset(id))?;
+        read_asset_limited(dir.as_ref(), asset, max_bytes)
     }
 
     /// Absolute path of a named asset inside `dir`.
     pub fn asset_path(&self, dir: impl AsRef<Path>, name: &str) -> Option<std::path::PathBuf> {
-        self.assets
-            .iter()
-            .find(|asset| asset.name == name)
+        self.asset_by_name(name)
             .map(|asset| dir.as_ref().join(&asset.path))
     }
 
     /// Absolute path of an asset by numeric id.
     pub fn asset_path_by_id(&self, dir: impl AsRef<Path>, id: u64) -> Option<std::path::PathBuf> {
-        self.assets
-            .iter()
-            .find(|asset| asset.id == id)
+        self.asset_by_id(id)
             .map(|asset| dir.as_ref().join(&asset.path))
     }
 
@@ -355,7 +490,7 @@ impl LevelPack {
         let text = std::fs::read_to_string(root.join(MANIFEST))?;
         let mut package = parse_manifest(&text)?;
         for path in &package.scene_files {
-            let world = World::load_scene(root.join(path))?;
+            let world = World::load_scene(resolve_package_file(root, path)?)?;
             if world.ticks() > package.worlds.ticks() {
                 return Err(PackError::TickMismatch {
                     manifest: package.worlds.ticks(),
@@ -370,6 +505,65 @@ impl LevelPack {
         }
         Ok(package)
     }
+}
+
+fn find_asset_by_id(assets: &[Asset], id: u64) -> Option<&Asset> {
+    assets.iter().find(|asset| asset.id == id)
+}
+
+fn find_asset_by_name<'a>(assets: &'a [Asset], name: &str) -> Option<&'a Asset> {
+    assets.iter().find(|asset| asset.name == name)
+}
+
+fn read_asset_limited(root: &Path, asset: &Asset, max_bytes: u64) -> Result<Vec<u8>, PackError> {
+    let path = resolve_package_file(root, &asset.path)?;
+    let file = std::fs::File::open(&path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(PackError::Io(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    let check_size = |size| {
+        if size > max_bytes {
+            Err(PackError::AssetTooLarge {
+                id: asset.id,
+                size,
+                limit: max_bytes,
+            })
+        } else {
+            Ok(())
+        }
+    };
+    check_size(metadata.len())?;
+    let mut bytes = Vec::new();
+    (&file).take(max_bytes).read_to_end(&mut bytes)?;
+    // Detect growth without reading even one byte beyond the caller's limit.
+    check_size(file.metadata()?.len())?;
+    Ok(bytes)
+}
+
+fn resolve_package_file(root: &Path, relative: &str) -> Result<PathBuf, PackError> {
+    validate_relative(relative, 0)?;
+    let root = std::fs::canonicalize(root)
+        .map_err(|error| PackError::Io(format!("{}: {error}", root.display())))?;
+    let joined = root.join(relative);
+    let candidate = std::fs::canonicalize(&joined)
+        .map_err(|error| PackError::Io(format!("{}: {error}", joined.display())))?;
+    if !candidate.starts_with(&root) {
+        return Err(PackError::Io(format!(
+            "{relative} resolves outside package root {}",
+            root.display()
+        )));
+    }
+    if !std::fs::metadata(&candidate)?.is_file() {
+        return Err(PackError::Io(format!(
+            "{} is not a regular file",
+            candidate.display()
+        )));
+    }
+    Ok(candidate)
 }
 
 fn manifest_text_for(
@@ -545,6 +739,18 @@ fn validate_relative(path: &str, line: usize) -> Result<(), PackError> {
         return Err(parse_error(
             line,
             "a scene or asset path cannot be the manifest itself",
+        ));
+    }
+    if path.contains(':') {
+        return Err(parse_error(
+            line,
+            "path must not contain Windows drive prefixes or alternate data streams",
+        ));
+    }
+    if path.split('/').any(|part| part == "." || part == "..") {
+        return Err(parse_error(
+            line,
+            "path must be relative to the package root and contain no `.` or `..`",
         ));
     }
     let path = Path::new(path);

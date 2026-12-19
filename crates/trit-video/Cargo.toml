@@ -1,0 +1,14 @@
+[package]
+name = "trit-video"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Headless video decoding for TRIT editor tools: animated GIF, APNG, MJPEG/raw AVI and Y4M into bounded RGBA frame buffers"
+
+[dependencies]
+gif = { version = "0.14.2", default-features = false, features = ["std", "raii_no_panic"] }
+jpeg-decoder = { version = "0.3.2", default-features = false }
+png = "0.18.1"

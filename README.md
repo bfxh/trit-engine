@@ -8,6 +8,194 @@
 - `crates/trit-store` 是引擎热存储（Journal / Snapshot / CAS / Zone GC），不是通用数据库；它依赖 `trit-kernel`，留在本仓。
 - 需要通用 DB 时，用 git dependency 接 `trit-db`；不要把 DB 源码塞进引擎仓。
 
+## 非物理基础功能
+
+这一组补齐已有输入、场景、资源和运行循环的基础接口，不修改物理求解器，也不在引擎内另建前端。
+
+| 能力 | 入口 |
+| --- | --- |
+| 持键、按下/释放边沿、失焦清理 | `trit_input::InputState`、`QueueInput::reset`、`Runtime::reset_input` |
+| 多键动作、数字轴、重绑定与移除 | `trit_input::ActionMap` |
+| 包资产 ID/名称查询、受限路径、限量原始字节读取 | `PackMeta` / `LevelPack` 的 `resolve_asset*` / `read_asset*` |
+| 共享资源缓存、重载失败保留旧数据、卸载 | `trit_runtime::ResourceCache` |
+| 场景装卸、活动场景切换、状态迁移通知 | `Runtime::drain_events` / `RuntimeEvent` |
+| 单次/重复 tick 计时器、取消、暂停冻结 | `Runtime::schedule_timer` / `cancel_timer` |
+| 会话检查点 | `Runtime::checkpoint` / `restore_checkpoint`、`RuntimeCheckpoint::save` / `load` |
+
+计时器只统计实际完成的模拟步，不统计零步帧、暂停时间或被丢弃的追帧积压；通知队列有界，丢失数由 `dropped_notifications` 披露。输入边沿来自完整持键快照，快照之间已经按下又释放的短按不在该接口中重建。
+
+资源缓存只管理不可变的原始字节；资产导入、解码、GPU 资源和界面仍归 LSSMJ。卸载释放缓存的引用，不会使消费者持有的字节失效。资产与场景解析会拒绝规范路径落在包目录之外的符号链接；这不承诺防御不可信写者并发替换目录。会话恢复需要已经初始化的相同 FrameGraph 和资产表，设备输入与延迟历史不跨会话恢复；暂停/关闭会清掉运行时内部待消费输入，后端已有的输入队列由设备驱动负责失焦清理。检查点先写同目录临时文件再替换；Windows 目标文件被占用时保留旧文件并返回错误。
+
+无物理演示：`cargo run -p trit-runtime --example foundation_demo --offline`。
+
+## 扩展基础模块（v0.1）
+
+这五个 crate 在非物理基础上补齐脚本/模组宿主、权威多人网络、自动场景流式调度、音频逻辑和编辑器文档核心。它们不修改求解器；渲染、窗口、GUI 和音频设备仍归 LSSMJ。
+
+| crate | 已实现 | 入口与边界 |
+| --- | --- | --- |
+| `trit-mod` | 受限 `mod.toml`、ID/SemVer/API 校验、依赖/冲突/环检查、能力 allowlist、稳定加载顺序、server/client 清单比对；确定性字节码脚本、持久变量、预算和命令队列 | `ModHost::load`、`Script::compile`、`ModHost::tick`；脚本只能通过命令间接影响世界，不提供 WASM/native 加载器或密码学签名 |
+| `trit-link` | 服务器权威会话与 tick、速度意图校验/限幅、序号窗口、每 client 最新命令、完整快照、Ack、回环 TCP 帧传输 | `AuthoritativeServer`、`Replica`、`encode`/`decode`、`FrameChannel`；只有 TCP 帧与显式驱动逻辑，无 UDP、预测/回滚、加密认证或自动服务器线程 |
+| `trit-stream` | 距离滞回、优先级/距离/key 确定性排序、容量驱逐、每帧加载/卸载预算、坏场景失败隔离、外部场景保护 | `SceneStreamer::pump`、`StreamRegion`、`StreamConfig`；同步内存级调度，同世界帧毫米坐标，不解析第二个场景格式 |
+| `trit-audio` | 不可变 PCM `Clip`、8/16-bit WAV 解码、线性重采样、常量功率 pan、循环、暂停/seek、SFX/Music 总线、master 和削波统计 | `Mixer::render`、`Clip::from_wav`；只产出交错 `f32` PCM，不打开设备、不做设备线程或 FFI |
+| `trit-editor` | 单场景编辑命令（生成/传送/速度/资产/删除/静态体）、事务、撤销/重做、选中校正、脏状态、原子保存、资源上限校验 | `EditorDocument::execute` / `undo` / `save`；无 GUI、无物理合理性检查，历史保存完整场景文本且不设上限 |
+
+模组脚本集成测试通过命令队列驱动真实 `World`；权威服务器直接拥有并推进真实 `World`，客户端 `Replica` 只消费快照；场景流式调度只装卸自己持有的 `SceneId`；编辑器不暴露可变 `World` 绕过历史。五个模块均无新增第三方依赖，使用现有事件/快照/场景文本基础。
+
+### 运行与确定性扩展（v0.2）
+
+| crate | 已实现 | 入口与边界 |
+| --- | --- | --- |
+| `trit-jobs` | 有界 worker 线程池、多生产者提交、任务取消、超时等待、panic 隔离、优雅关闭 | `JobSystem::submit`、`JobHandle::try_take` / `wait_timeout` / `cancel`；协作取消不能抢占已运行任务 |
+| `trit-replay` | 可回放世界命令（含 `trit_mod::Command` 转换）、固定步录制/回放、每帧稳定世界摘要、差异定位、版本化二进制文件、原子保存、SplitMix64 可复现 RNG | `ReplayRecorder::step`、`Replay::play` / `play_with`、`DeterministicRng`；摘要与校验为非加密 FNV，只覆盖场景文本可序列化状态 |
+| `trit-save` | 多槽存档元数据、只增代文件、严格校验、损坏最高代自动回退上一有效代、存档列表/删除/轮换、直接恢复到 `Runtime` | `SaveLibrary::save` / `load` / `load_into` / `list`；FNV 仅检损坏，代轮换有并发写者时按最大代数约束，不做加密 |
+| `trit-stream`（异步） | 在同步滞回调度之外新增 `AsyncSceneLoader`：后台读取并解析场景、限量字节、可取消、`max_attach` 预算、失败隔离，帧循环 poll 后附加到 `Runtime` | `AsyncSceneLoader::request` / `poll` / `cancel`；只附加成功 `World`，运行中任务取消为协作式，不替代同步 `SceneStreamer` 的区域策略 |
+
+示例命令：`cargo test -p trit-jobs -p trit-replay -p trit-save -p trit-stream --offline`。回放不会自动捕获帧输入，需要调用方按固定步提交命令；存档损坏回退是读取时行为，不会自动删除坏代；后台任务和异步加载不会强杀正在运行的闭包或线程。没有新增第三方依赖。
+
+### 安全、网络与预测扩展（v0.3）
+
+| crate | 已实现 | 入口与边界 |
+| --- | --- | --- |
+| `trit-wasm` | 基于 `wasmi 2.0.6` 的真实 `.wasm` 解释执行；严格 `trit` 导入白名单、导出的 `memory`、`on_load`/`on_tick` ABI；每 hook 燃料、线性内存/表上限、命令/信号上限，任意错误后清空并永久禁用实例 | `WasmSandbox::load`/`instantiate`、`WasmInstance::on_load`/`on_tick`；无 WASI、系统调用、外部导入、线程/多模块链接或宿主 IO |
+| `trit-secure` | `rustls 0.23.49` + `ring` 的阻塞 TLS 1.2/1.3 传输，强制根证书和主机名验证；TLS 上 HMAC-SHA256 双向挑战认证（随机 256-bit nonce、恒定时间校验），认证完成才收发 link 消息 | `SecureServer::bind`/`accept`、`SecureConnector::connect`、`SecureConnection::send_message`/`recv_message`；无跳过证书校验接口、mTLS、用户数据库/密钥轮换/速率限制或异步服务循环 |
+| `trit-nat` | 严格 STUN Binding 编解码与 IPv4/IPv6 XOR-MAPPED-ADDRESS 探测；UDP 固定长度 token 认证打洞、请求自动应答、坏包忽略、整体超时 | `discover_mapped`、`PunchSocket`、`PunchToken`；不含 TURN/relay、UPnP/PCP、ICE 状态机；对称 NAT 仍可能需要外部中继 |
+| `trit-predict` | 客户端本地玩家速度预测、按真实权威服务器整数积分逐位对齐、按 `last_seq` 清理/重放 pending 输入、快照校正、视觉偏移半衰平滑 | `Predictor::predict`、`on_snapshot`、`decay_correction`；只预测本地玩家自由平移，不预测碰撞/平台/远端玩家，无回滚其他实体 |
+
+这些模块使用了验证过的第三方基础库（`wasmi`、`rustls`、`ring`、`hmac`、`sha2`、`rustls-pemfile`、`getrandom`）；WASM 测试用 `wat`，TLS 测试用 `rcgen`，均在离线缓存与锁文件内。物理求解器、GUI 和真实音频设备未改动。**安全边界**：`trit-wasm` 是受限命令执行沙箱，不是进程沙箱；摘要/FNV 校验仍不具备抗篡改能力；预测器不替代权威服务器。
+
+### 线上安全基础（v0.4）
+
+| 能力 | 入口与语义 |
+| --- | --- |
+| mTLS | `SecureServer::bind_mtls*` / `bind_mtls_with_auth` 强制客户端证书链验证（CA 根由调用方显式给出，无跳过/可选模式）；`SecureConnector::with_client_identity` 提供客户端证书；`peer_cert_sha256` 暴露已验证叶子 SHA-256 |
+| 密码认证 | `PasswordStore` 使用 Argon2id PHC 哈希（默认 m=19456KiB,t=2,p=1，随机盐），`set_password`/`set_hash`；未知用户也做 dummy 验证；`PasswordCredentials` 仅经 TLS 传输并 `zeroize`，`connect_password`/`ServerAuth::PskOrPassword` 支持单独或混合认证 |
+| 限流 | `RateLimitConfig`/`RateLimiter` 按 IP 与用户名分别计失败窗口、指数退避锁定、桶容量有界；在 `accept` TLS 前检查 IP、收到用户名后且在 Argon2id 前检查 IP+用户，失败记录、成功清除，超限返回 `SecureError::RateLimited` |
+| PSK 轮换 | `AuthStore::rotate_psk` 保留旧 key 作为 previous 宽限期；`PskKeyId` 单调不复用，每用户最多 `MAX_PSK_KEYS_PER_USER=4` 把；`retire_psk` 只能退役旧 key；客户端 `AuthCredentials::new_with_key_id`；`SecureServer::rotate_psk`/`retire_psk` 热替换未来连接快照，协议 v3 MAC 绑定方法/名称/nonce/实际 key id |
+| 密码/TLS 热轮换 | `SecureServer::set_password`/`remove_password` 在锁外算哈希、原子替换；`rotate_tls_identity` 重建并校验新证书/私钥后替换，保留当前 mTLS 要求；`rotate_client_roots` 仅用于 mTLS 并保留服务器身份；失败不改旧配置，已建立连接继续可用 |
+| NAT 中继兜底 | `RelayServer`/`RelaySocket` 以 128-bit `RelayToken` 建应用级 UDP 中继（每 token 最多两端点、空闲过期、第三端点不可抢占、不转发未注册/畸形包）；`PunchFallback` 先尝试直连，失败次数耗尽后自动 `RelaySocket::register` 返回 `RelayReady` |
+
+示例命令：`cargo test -p trit-secure -p trit-nat --offline`。`trit-secure` 的密码认证安全性基于“强制 TLS 服务器证书校验 + 每连接 fresh nonce + Argon2id”，不提供明文降级；`PasswordStore::with_policy`/`PasswordHasherConfig` 允许测试用低成本参数，文档明确生产应使用默认安全参数；没有外部用户数据库、CRL/OCSP、全局限流或异步服务循环。`trit-nat` 中继是非标准 TURN 的明文 UDP 应用中继（无认证/加密/多 relay 故障转移），敏感数据应由上层 TLS 承载；NAT 仍不保证对称 NAT 下直连，通过中继兜底。
+
+示例命令：`cargo test -p trit-audio -p trit-mod -p trit-link -p trit-stream -p trit-editor --offline`。脚本/MOD 沙箱、真实线上权威服务（认证、加密、NAT、预测、水平扩展）和 LSSMJ 的 GUI/音频/输入设备仍需各自的正本实现，不能把本轮基础设施当作它们已完成。
+
+### 通用场景层与四模块通用接入（v0.5）
+
+本轮新增零依赖的通用场景层，并把编辑器、流式、回放、存档增量接到通用 `Scene` 数据上。**旧的 `World` 路径全部保留**：`EditorDocument`、`SceneStreamer` / `AsyncSceneLoader`、`ReplayCommand` / `ReplayRecorder` / `Replay` 与 `TRITREPLAY`、`SaveLibrary` 与 `TRITSAVE 1` 未删除、未改行为或格式，新旧接口可在同一工程共存。
+
+| crate | 通用场景能力 | 入口与边界 |
+| --- | --- | --- |
+| `trit-scene` | 稳定非零不复用 `EntityId`、排序命名组件与类型化 `ComponentValue`、`Transform` 层级整数变换（Q30 四元数/Q16 缩放、环与深度检查、i128 溢出报错）、`Prefab` 捕获/实例化、`Scene::compose` 组合、有界生命周期事件、版本化确定性文本 `trit-scene 1` / `trit-prefab 1` | `Scene::{spawn,try_spawn,spawn_named,despawn,set_parent,set_component,set_transform,world_transform,compose,to_text,from_text}`、`Prefab::{capture,instantiate_at}`；零依赖，不提及 body/物理 World、帧循环、渲染或视图契约；不含通用反射/脚本组件注册/嵌套 Prefab |
+| `trit-editor`（通用） | `SceneDocument`：实体生成/删除/父级/变换/名称/可见性/组件/预制体实例化命令、整场原子回滚、撤销重做、事务、选中校正、脏状态、原子保存与打开 | `SceneDocument::{new,open,save,apply,apply_labeled,undo,redo,begin_transaction,commit_transaction,rollback_transaction,capture_prefab}`、`SceneEditCommand`、`SceneCommandReport`、`SceneDocumentSummary`；`EditorDocument` 原样保留；无 GUI |
+| `trit-stream`（通用） | `GenericSceneStreamer`：按与旧流式相同的半径滞回、priority/距离/key 排名、容量驱逐、装卸预算和失败隔离，把场景文件解析为 `Scene` 后 `compose` 进宿主，卸载按映射根 `despawn`；`GenericAsyncSceneLoader` 后台有界读取/解析并预算附加、协作取消 | `GenericSceneStreamer::{new,pump,roots,mapping,unload_all,retry}`、`GenericAsyncSceneLoader::{new,request,poll,cancel}`；旧 `SceneStreamer`/`AsyncSceneLoader` 原样保留；只附加到宿主根，不修改宿主原有实体 |
+| `trit-replay`（通用） | `SceneReplayCommand`（含 `InstantiatePrefab`/`Signal`）原子应用、`SceneReplayRecorder::{step,step_with}` 整场备份回滚、`SceneReplay::{play,play_with}` 分歧报告、`digest_scene` 128-bit FNV 摘要、独立 `TRITSCENEREPLAY` v1 二进制与原子文件 | `apply_scene_command`、`SceneReplayRecorder`、`SceneReplay`、`SceneReplayCommand`、`SceneReplayError`；旧 World 回放与 `TRITREPLAY` 原样保留；`Scene` 无物理 tick，时间推进通过 `advance(&mut Scene,u64)` 钩子且由调用方保证确定性；摘要/校验非加密 |
+| `trit-save`（通用） | `SceneSaveLibrary`：多槽多代通用场景存档、严格校验、损坏最高代自动回退上一有效代、列表/删除/轮换、`load_into` | `SceneSaveLibrary::{new,save,load,load_generation,load_into,list,delete_slot}`、`SceneSaveMeta`、`LoadedSceneSave`；独立 `TRITSCENESAVE 1` 与 `.scene.sav` 文件，与旧 `SaveLibrary` 的 `.sav` 可在同一 root/slot 共存；FNV 仅检损坏，不加密 |
+
+示例命令：`cargo test -p trit-scene -p trit-editor -p trit-stream -p trit-replay -p trit-save --offline`。通用场景层限制：每种实体最多 65536、组件名 64B、值嵌套 32、层级深度 64、文本 16MiB；`Scene::spawn()` 在耗尽时 panic，可失败场景用 `try_spawn()`；`Scene::to_text()` 无失败返回，受限场景用 `try_to_text()`。四模块均为增量 API，没有用通用实现替换或删除旧 `World` 路径。
+
+### 通用场景运行与资产管线扩展（v0.6）
+
+本轮不涉及 demo，继续补齐引擎本体：确定性资产烘焙管线、通用场景关键帧动画与混合、通用场景固定步系统运行时。三个 crate 均为 std-only 新增能力，不修改旧 `World`/物理/渲染路径。
+
+| crate | 已实现 | 入口与边界 |
+| --- | --- | --- |
+| `trit-cook` | 稳定 128-bit `AssetGuid`（UUID 文本规范/严格解析）、安全相对 `AssetPath`、`AssetDatabase` 依赖记录/拓扑排序（未知依赖/环检测/反向依赖）、`ImporterRegistry` 与 importer 输出校验、内容寻址 `CookCache`（原子写/校验读/GC）、`CookManifest` 确定性严格文本、依赖传播的增量 `cook`（复用未变资产/源或 settings 或 importer version 或依赖变化触发重烘/坏产物自愈）、`CookBundle` 传递依赖闭包、`detect_changes` 热重载变更集 | `AssetGuid`、`AssetDatabase`、`Importer`/`ImporterRegistry`、`CookCache::{put,get,gc}`、`CookManifest::{to_text,from_text,save,load,bundle}`、`cook`/`cook_with_options`、`detect_changes*`；不解码图片/glTF、不认场景格式、不依赖 LSSMJ/物理/帧循环；FNV-1a 128 仅做完整性与变更检测（非加密），并发写者只保证完整文件可见，不防恶意并发替换 |
+| `trit-anim` | `AnimationClip` 整数纳秒关键帧：typed `Translation`/`Rotation`/`Scale` 与命名组件轨道、`Step`/线性/平方缓动/`SmoothStep`、Q30 最短弧 slerp、i64/Vec3i/Scale 溢出安全插值与 scale>0、float 有限校验、`LoopMode::{Once,Loop,PingPong}`、`apply_pose`/`apply_sample`（同一实体多 TRS 轨道合并保留未涉及分量、缺失实体跳过并报告、失败整体回滚）、`AnimationPlayer`（播放/停止/暂停/恢复/seek/Q16 time scale、marker 跨循环/回绕精确触发）、交叉淡入淡出混合、`trit-anim-clip 1` 确定性文本与原子保存/加载 | `AnimationClip::{new,evaluate,sample,apply_sample,to_text,from_text,save,load}`、`apply_pose`、`AnimationPlayer::{add_clip,play,advance,apply,...}`、`LoopMode`、`PlayOptions`；不依赖帧循环/渲染/物理，不实现骨骼蒙皮（GLB 骨骼动画仍归 LSSMJ）；scale 钳制最小 1，混合中 Int/Text/Bool 按中途切换，`stop(fade_ns)` 立即停止 |
+| `trit-scene-runtime` | 固定步 `SceneRuntime`：`First/PreUpdate/Update/PostUpdate/Last` 阶段、同阶段 `Order` before/after 拓扑排序（Kahn + 注册序 tie-break、未知/跨阶段/环报错）、`System` trait 与持久状态、`SystemContext`（time/scene/resources/events）、单步整体原子回滚（scene 含事件/next_id、resources、events、time 全恢复并报告失败阶段/系统）、`advance` 固定步累加器与 `max_steps` spiral guard/余数保留；`SceneQuery`（with/without/roots_only/parent/visible_only/name_equals 升序查询）；`Resources` 校验命名资源；有界 `Events` 丢最旧计数；`Timer` once/repeating/pause/reset 多次完成计数 | `SceneRuntime::{new,step,advance,scene,schedule,resources,...}`、`Schedule::{add_system,order,ordered_systems}`、`Stage`、`Order`、`System`/`SystemContext`、`SceneQuery`、`Resources`、`Events`、`Timer`；不依赖 World/物理求解器/帧契约/渲染器；系统内部状态不在失败回滚范围、`visible_only` 默认为 false、事件队列独立于 `Scene` 生命周期事件 |
+
+示例命令：`CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=E:/cargo-target/trit-engine TMP=D:/tmp TEMP=D:/tmp cargo test -p trit-cook -p trit-anim -p trit-scene-runtime --offline`。Windows 本地 C 盘空间紧张时务必显式把 `CARGO_TARGET_DIR`/`TMP`/`TEMP` 指到 E:/D:，不要在 C 盘编译。
+
+### 运行时补全与资产管线落地（v0.7）
+
+本轮把通用场景运行时和资产管线真正接通：运行时支持检查点、定时器集合、延迟命令、组件变更检测、并行系统、事件订阅，并接入存档/回放；资产侧提供实际 importer、项目配置、cook CLI、GUID 运行时资产库、场景资产引用校验、bundle 与热重载。旧 World/物理/渲染路径与旧格式、旧测试全部保留。
+
+| crate / 模块 | 已实现 | 入口与边界 |
+| --- | --- | --- |
+| `trit-scene-runtime`（扩展） | `Timers` 命名计时器集合（每步系统前按名排序自动 tick、回滚恢复）；`SceneRuntimeCheckpoint` 确定性文本 `trit-scene-runtime-checkpoint 1` 捕获 Scene/Resources/Events（含订阅与序号）/Timers/SimTime/accumulator/dropped_steps + `SceneRuntime::{checkpoint,restore_checkpoint}`（fixed_dt 不匹配拒绝、失败原子、schedule/系统私有状态不保存）；`Commands` 延迟缓冲（`PendingEntity`/`CommandTarget`、spawn/prefab/despawn/组件/变换/父级/名称/可见性，FIFO 按执行单元 flush，失败整步回滚）；`SceneChanges`/`ComponentChange` 组件增删改与实体生灭/重挂差异（`ctx.changes` 上一步、`runtime.changes()/take_changes()`、确定性截断计数）；`ParallelSystem`/`ParallelContext`/`ParallelOutput`（连续并行系统同组 `thread::scope` 并发、只读快照、按计划序合并事件与命令、与顺序系统共享 before/after 约束和整步回滚）；`Events::{subscribe,unsubscribe,poll_events,missed_events}` 序号游标订阅 | `SceneRuntimeCheckpoint`、`Timers`、`Commands`、`SceneChanges`、`ParallelSystem`、`EventFilter`/`SubscriptionId`；checkpoint 只含数据状态，不含 schedule/系统内部状态；并行系统只读场景/资源/计时器并返回命令/事件，同组互不可见修改 |
+| `trit-save`（运行时） | `SceneRuntimeSaveLibrary`：`TRITRUNTIMESAVE 1` + `.runtime.sav` 独立容器（FNV-1a 64 body 校验 + FNV-1a 128 payload 摘要），多槽多代、剪枝、损坏最高代回退、元数据与 checkpoint 交叉复核、`load_into` 恢复运行时（fixed_dt 不匹配等失败保持目标不变） | `SceneRuntimeSaveLibrary::{save,save_checkpoint,load,load_generation,load_into,list,delete_slot}`、`SceneRuntimeSaveMeta`、`LoadedSceneRuntimeSave`；与旧 `.sav`/`.scene.sav` 可在同一 root/slot 共存；校验非加密 |
+| `trit-replay`（运行时） | `digest_scene_runtime`（checkpoint 规范文本 128-bit FNV）；`SceneRuntimeReplayRecorder::{new,step,step_with,finish}` 记录每次固定步后的运行时摘要；`SceneRuntimeReplay::{play,play_with}` 恢复初始 checkpoint、逐帧 `step` 并比较摘要，失败/分歧报告帧号、期望/实际摘要与错误；独立二进制 `TRITSCENERTREPLAY` v1（strict 解码、原子保存/限大小加载） | `SceneRuntimeReplayRecorder`、`SceneRuntimeReplay`、`RuntimeReplayError`、`RuntimeReplayReport`；不保存 schedule/系统私有状态，回放需相同系统代码与初始系统状态；不自动捕获外部改动，可用 `step_with`/`play_with` 确定性注入 |
+| `trit-assets`（新） | 实际内置 importers：`text`（UTF-8+换行规范化）、`json`（严格解析/去重 key/规范排序输出）、`level`（`trit-scene 1` 与 `trit-world 10` 自动识别+规范文本）、`anim-clip`（`trit-anim-clip 1` 校验规范化）、`material-manifest`（材质清单 JSON schema/引用/范围校验）；`ProjectConfig` `trit-cook-project 1`（根/manifest/cache 相对项目文件解析、asset/setting/dep/label 规范行、严格解析与原子保存）；`RuntimeAssetLibrary`（按 GUID 校验全部 artifact 并对 `asset_id` 建立数字映射、`reload` 原子替换）；`RuntimeHotReload`（manifest 文件指纹轮询、失败保留旧库并记录 last_error、恢复重新加载）；`validate_scene_assets`（可配置组件名，支持数字 id / GUID 文本，分类报告问题）；`write_bundle_file`/`verify_bundle`/`verify_manifest_cache`；CLI 二进制 **`trit-cook`**：`cook`、`check [--fail-on-change]`、`bundle --out`、`verify`、`validate-scene [--component]`、`help` | `builtin_registry`、`ProjectConfig`、`RuntimeAssetLibrary`、`RuntimeHotReload`、`validate_scene_assets`、`SceneAssetRules`、`write_bundle_file`、`trit_assets::cli::run`、`trit-cook` bin；不解码 PNG/GLB（由 LSSMJ 适配）、不依赖运行时调度器/渲染/物理；JSON 数字保留已校验词法 token，未知材质清单字段拒绝 |
+| LSSMJ importer 适配（50-app `trit-cook-lssmj`） | 实现 `trit_cook::Importer`：`PngImporter`（name `image.png` v1，`ImageAsset::from_png` 严格解码，输出 `rgba8` 自描述 cooked 图 `TRITIMG1`+width/height LE+RGBA8 与 `meta`）与 `GlbImporter`（name `model.glb` v1，`ModelAsset::from_glb` 严格解析，输出 `glb` 原字节与 `meta` 顶点/索引/三角形/蒙皮/关节/动画时长）；`register_lssmj_importers`/`lssmj_registry` 原子注册 | `50-app/trit-cook-lssmj`、`PngImporter`、`GlbImporter`、`encode_cooked_image`/`decode_cooked_image`；只接受二进制 GLB 与 settings `format=glb`（其它 key/value 拒绝）；不解码外部 buffer `.gltf`；依赖 LSSMJ 独立 worktree，不塞进引擎核心 |
+
+示例命令（Windows 上务必显式把 target/TMP 指到非 C 盘）：
+`CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=E:/cargo-target/trit-engine TMP=D:/tmp TEMP=D:/tmp cargo test -p trit-scene-runtime -p trit-assets -p trit-save -p trit-replay --offline`
+与 `cargo run -p trit-assets --bin trit-cook -- --help`（同样带 target/TMP 环境）。运行时 checkpoint 最大 32 MiB；运行时回放文件最大 64 MiB、最多 250000 帧；`--fail-on-change`/`validate-scene` 有问题时 CLI 退出码 1，用法错误 2。
+
+### 场景/动画深化、网络服务化、编辑器工具链与质量基线（v0.8）
+
+| 方向 | crate / 文件 | 已实现 | 入口与边界 |
+| --- | --- | --- | --- |
+| 场景深化 | `trit-scene` | 嵌套预制体 `Prefab::embed`/`compose`/`embed_with_map`（展平合并、重编号映射、深度/上限/override 校验、失败原子）；`PrefabLibrary`（命名集合、`build_nested`/`nest`/`embed_into`/`add_nested`/`instantiate`、`trit-prefab-lib 1` 严格确定文本与原子 save/load）；`ComponentSchema`/`ComponentRegistry`（Bool/Int/Float/Text/Vec3i/Transform/Any 范围校验、默认值/required、内置 `name/visible/transform`、`validate_scene(allow_unknown)`、`trit-component-schema 1`）；`diff_scenes`/`SceneDiff`/`SceneOp`/`apply_patch`（`trit-scene-diff 1`、base 文本冲突检测、dry-run 后原子提交、应用后规范文本逐字节等价且不产生事件）；`SceneIndex::build`（按组件/名称/根/父子/计数的不可变确定性索引） | `Prefab::{embed,compose,embed_with_map}`、`PrefabLibrary`、`ComponentRegistry::with_builtins`、`Scene::{diff,apply_patch}`、`SceneIndex`；嵌套预制体在组合/保存时展平（不是运行时引用图）；索引是快照，不随场景自动更新 |
+| 动画深化 | `trit-anim` | `AnimationStateMachine`（Bool/Float 参数、Trigger、ExitTime/参数比较条件、All/Any 逻辑、State/Any 过渡、注册顺序确定评估、单 tick 一次过渡、交叉淡入、apply）；`BlendTree::{Clip,Blend,Blend1D}` + `AnimationLayerStack`（多层权重/速度/参数混合、采样/apply 原子、零权重跳过）；`AnimationEventRouter`（marker→命名事件绑定、通配 clip/指定 clip、注册顺序路由、`route_advance`） | `AnimationStateMachine`、`BlendTree`、`AnimationLayerStack`、`AnimationEventRouter`、`AnimEventBinding`；Blend2D 未实现（文档写明）；不依赖运行时/渲染，事件通过 `AnimationEvent` 交调用方转发 |
+| 网络编码层 | `trit-netcode` | `ReplicationSnapshot`/`SnapshotDelta`/`compute_delta`/`apply` + 自包含二进制（magic `TRITNCD1`、LEB128/zigzag、全 ComponentValue tag、严格上限/尾随/非有限 float/乱序拒绝）；`SnapshotHistory::encode_for`（按 ack baseline 选 delta，否则 full）；`ReliableConnection` 可靠 UDP（62 字节头 `TRITRUD1`、分片/乱序重组/按消息顺序交付/ACK+ack_bits、Karn RTT、RTO 退避、慢启动/拥塞避免/AIMD/3 dup-ACK 快速重传、in-flight 窗口、max retransmits 失败态）；`RollbackPredictor`/`Predictable`/`EntityKinematicState`（局部预测、权威 ack 后重放未确认输入、mispredicted 报告、失败原子） | `ReplicationSnapshot`、`encode_full`/`encode_delta`/`decode_encoded`、`SnapshotHistory`、`ReliableConnection::{send,poll_transmit,on_datagram,tick}`、`RollbackPredictor::{predict,on_authoritative}`、`EntityKinematicState`；可靠层不创建 socket/线程（调用方通过 UDP/NAT 发送 `poll_transmit` 包），不加密；回滚是通用 `Predictable` 状态（非物理求解器） |
+| 权威网络服务 | `trit-netsvc` | `ServerService`（真实 TCP+TLS accept 线程 + 每连接 worker，`AuthoritativeServer` 权威 tick，`poll/step_once/run`，`ServiceReport/ServiceStats`，`max_connections`/背压/坏帧隔离）；会话租约（按 `trit-secure` 认证 `peer_identity` 键，`lease_ticks` 内保留 ClientId/session/body，租约内同身份 Join 接管并重发原 Welcome，过期 `leave`，`lease_ticks=0` 立即离开）；`ClientService`（PSK/Password 认证、Hello/Join/Welcome、Snapshot/Ack、`Replica` + `Predictor` 预测/校正、`send_input`、`reconnect`、可选 auto-reconnect、状态机）；NAT UDP 通道 `establish_udp_channel`（`PunchFallback` 先直连后 relay，返回 `UdpChannel` 收发） | `ServerService::{new,new_with_world,poll,step_once,run,shutdown,lease,stats}`、`ClientService::{connect,poll,send_input,reconnect,disconnect}`、`ClientAuth`、`NatUdpConfig`/`establish_udp_channel`；租约重连依赖 security 认证身份（同名显示名不能接管）；NAT UDP 通道是明文不可靠数据助手（敏感数据需上层加密），不含 ICE/TURN 标准；不修改 link/secure/nat/predict 原有格式 |
+| 编辑器工具链 | `trit-editor` | `SceneWorkspace`（按名多场景文档、增删改名/active、按名路由 apply/undo/redo/事务/选中/捕获预制体、save/save_as/save_all、dirty/summary、上限 64）；新命令 `SpawnRich`/`SetComponents`/`RemoveComponents`/`ComposeScene`/`CapturePrefab` 与新 outcome；三路合并 `merge_scenes(base,ours,theirs,MergePreference)`（组件/父级/存在性冲突、`ParentCycle` 修复、Ours/Theirs/Unresolved、next_id/子顺序确定、稳定冲突列表）；`scan_scene_asset_refs`/`SceneWorkspace::asset_references`/`locate_asset_refs`（默认组件 `render.asset/asset/texture/model`，数字/文本匹配）；无界面 CLI 二进制度 `trit-editor`：`validate`（scene/prefab/world 自动识别批量）、`convert`（批量规范输出保护输入）、`diff`、`merge [--prefer]`、`refs [--component] [--asset]`、`help` | `SceneWorkspace`、`merge_scenes`/`MergePreference`/`MergeConflict`、`AssetRefRules`/`scan_scene_asset_refs`、`trit_editor::cli::run`、`crates/trit-editor/src/bin/trit-editor.rs`；无 GUI；合并不自动写冲突文件（CLI 无 prefer 冲突退出码 1） |
+| 质量与生产化 | `trit-qa`、`scripts/quality.ps1`、`docs/QUALITY.md`、`.github/workflows/ci.yml` | `trit-qa::migration`（12 个 `FormatFamily` 检测、`migrate_text` 规范化、`migrate_binary` 完整解码验证 replay/save 容器、Future/Unsupported 版本拒绝、v1 冻结基线）；12 个 canonical golden fixtures（scene/prefab/prefab-lib/schema/diff/anim clip/cook project/manifest/bundle/runtime checkpoint/runtime replay/runtime save），golden 测试含语义兼容与 `TRIT_QA_BLESS=1` bless；确定性 fuzz/属性测试（10 文本家族×240 变异、随机 Scene/AnimClip/Manifest/Bundle/Checkpoint 属性、错误字节鲁棒性）；6 项基准（`examples/quality_bench.rs`，release 约 0.5s 全部预算内，`--enforce-budget`）；`scripts/quality.ps1`（显式 E:/D: 目标，fmt/clippy/test/release bench）；CI 增加 Linux quality step、独立 `quality` job 与 macOS job（保留原 Linux/Windows/Lean） | `trit_qa::migration::{detect,migrate_text,migrate_binary}`、`trit-qa` tests/fixtures、`trit_qa::bench::run_benchmarks`、`scripts/quality.ps1`、`docs/QUALITY.md`；v1 是首个冻结格式（没有伪造历史 v0），版本迁移框架为未来 v2 留入口；benchmark 预算宽松且不用于正确性判定；CI macOS 未本地执行（本地验证 YAML/脚本） |
+
+示例命令（Windows 上务必显式 target/TMP 到 E:/D:，不要 C 盘编译）：
+`CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=E:/cargo-target/trit-engine TMP=D:/tmp TEMP=D:/tmp cargo test -p trit-scene -p trit-anim -p trit-editor -p trit-netcode -p trit-netsvc -p trit-qa --offline`
+与 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/quality.ps1`。本轮不涉及物理求解器、真实音频设备或 demo。
+
+### 通用场景网络服务与 LSSMJ 资产运行链路（v0.9）
+
+| 方向 | 位置 | 已实现 | 入口与边界 |
+| --- | --- | --- | --- |
+| 通用场景权威网络服务 | `trit-netsvc`（新增 `scene_*` 模块） | `SceneServerService`（接受已配置 `SecureServer` + 权威 `SceneRuntime`，accept/worker 线程 + 有界队列，`poll/step_once/run`，`tick_interval_ns` 与 runtime fixed_dt 独立可配；`ReplicationFilter::{all,only,without}` 生成 `ReplicationSnapshot`，每 tick `SnapshotHistory::encode_for` 按各客户端 ack 发全量/增量 `TRITNCD1` 快照；`SceneInputHandler` 通用输入回调 + `ResourceInputHandler` + `KinematicInputHandler`；`SceneClientId`/`SceneSessionToken` + secure `peer_identity` 租约、断线重连恢复同 client/session、`lease_ticks=0` 立即失效、在线同身份接管；输入 seq 严格递增/重复旧 seq 拒绝/handler 失败回 CommandAck 不推进 seq；backpressure/坏帧只影响该连接）与 `SceneClientService`（PSK/Password TLS 连接、Join/Welcome、镜像 `ReplicationSnapshot`、全量/增量应用与 base 缺失 `RequestFull`、Ack、`CommandAck/Reject`、显式/自动重连、`replicated()`/`entity_components()`）；独立 `TRSC` 帧经中性 link `Snapshot` 信封承载于 `SecureConnection`（因 secure 公开 API 只收发 link Message；3 处常量校验 link Limits，文档写明）；通用实体预测/回滚：`ScenePredictionConfig` + `RollbackPredictor<EntityKinematicState>`，`predict_velocity` 本地推进、快照 `acked_input_seq` 触发 `on_authoritative` 重放 pending、`predicted/visual/correction`、mispredicted 校正；`KinematicInputHandler` 以相同 `EntityKinematicState::advance` 在服务端应用 | `SceneServerService::{new,step_once,poll,run,shutdown,leases,stats}`、`SceneClientService::{connect,poll,send_input,predict_velocity,reconnect,disconnect,replicated}`、`ReplicationFilter`、`SceneInputHandler`、`ResourceInputHandler`、`KinematicInputHandler`、`ScenePredictionConfig`、`SceneNetError`；旧 `ServerService`/`ClientService`（World）完全保留；TLS 承载，不含加密 UDP 数据面整合（可靠 UDP/拥塞控制仍在 `trit-netcode::ReliableConnection`，通过 NAT `UdpChannel` 组合）；租约过期不自动 despawn runtime 实体；不触碰物理求解器/真实音频 |
+| LSSMJ 资产运行链路 | `50-app/trit-cook-lssmj` | `PngImporter` 可选 settings `texture_id`（产物 label `texture_id` 规范十进制）与 `GlbImporter` 可选 settings `model_id`（产物 `model_id`），无设置时旧产物不变；`build_lssmj_assets(&RuntimeAssetLibrary)` / `LssmjAssetLoader::{load_from_paths,load_from_runtime}`：`rgba8`（`TRITIMG1`）→ `ImageAsset::new_rgba` → `TextureLibrary`，`glb` → `ModelAsset::from_glb` → `ModelLibrary`，`manifest` → `AssetManifest::from_json` → `MaterialLibrary` + `bind_model` + `AssetLibrary::validate`；严格错误 `LssmjLoadError`（缺失/重复 numeric id、缺纹理/模型、坏 cooked 图/GLB/manifest、容量）；`LssmjAssetHotReload::{new,poll,reload_now}` 包装 `RuntimeHotReload`，重建 LSSMJ 库成功才原子替换、失败保留旧库并记录 `last_error` | `build_lssmj_assets`、`LssmjAssetLoader`、`LssmjRuntimeAssets`、`LssmjAssetHotReload`、`LssmjReloadReport`、`PNG_TEXTURE_ID_LABEL`/`GLB_MODEL_ID_LABEL`；仅 50-app 适配 crate，不在引擎核心依赖 LSSMJ；cooked 纹理/模型必须带 `texture_id`/`model_id` 且材质清单声明的纹理/模型都必须已 cook；运行时热重载层 `RuntimeHotReload` 可能已接收新 manifest 而 LSSMJ 重建失败时旧 LSSMJ `AssetLibrary` 保持不变（`reload_now`/下次变化可重试）；不改 trit-window/demo 与 LSSMJ 源码 |
+
+### 收尾、数据面、LSSMJ 资产桥与质量生产化（v1.0）
+
+| 方向 | 位置 | 已实现 | 入口与边界 |
+| --- | --- | --- | --- |
+| 场景网络数据面与独立服务端 | `trit-netsvc`（`scene_udp`/`scene_aoi`/`scene_bandwidth`/`scene_validator`/`scene_command`、`src/bin/trit-netserver.rs`） | 可靠 UDP 数据面：`SceneServerConfig::udp` / `SceneClientConfig::udp`（直连与 NAT 中继两种 `SceneUdp*Config`），TLS `UdpOffer`/`UdpAccept` 后双方 `ReliableConnection` 发送 24 字节 `TRITUDP1` 握手，`Input`/`Ack`/`Snapshot`/`CommandAck`/`Reject` 走可靠 UDP（分片/ACK/RTO/拥塞控制），`UdpDisable`/`RequestFull`/`Leave` 留 TLS；`fallback_to_tls` 与 `suspend_udp`/`resume_udp` 回退/恢复，NAT 中继非阻塞 `UdpChannel::try_recv`；`SceneClientService::{udp_stats,udp_active,udp_offered,suspend_udp,resume_udp}`；AOI：`SceneAoiConfig`（半径/滞回/最近实体上限、`set_client_focus`，清焦点强制全量快照）；带宽预算：`SceneBandwidthBudget` token bucket（超出则跳过本 tick、保留 ack 基线，统计 throttled/bytes）；输入校验：`SceneInputValidator`/`VelocityLimitValidator`/`InputRateValidator`/`ValidatorChain`（拒绝 `PolicyRejected`、不调 handler、不推进 seq）；录制：`recording` / `start_recording` / `take_recording` 导出 `SceneNetReplay`（可 `to_bytes`/`play`）；通用组件命令预测：`SceneComponentPredictionConfig` + `predict_command`（`Set/Remove/Upsert`，`SceneComponentState` 回滚重放、mispredicted 报告）；`trit-netserver` 无头二进制：`--config` key=value + CLI 覆盖、`--bind`/`--udp-bind`、`--cert/--key`、`--psk user:64hex`、`--password user:pass`、租约/tick/连接上限/`--without` 过滤、`--log-file`、`--metrics-file`（JSON，周期/退出时）、`--shutdown-file`/`--max-ticks`/`--run-ms` 优雅退出、`--instance` 多实例 | `SceneServerConfig::{aoi,bandwidth,recording,udp}`、`SceneClientService::{predict_command,command_predictor,...}`、`SceneUdpClientConfig`/`SceneUdpServerConfig`、`trit-netserver`；UDP 可靠层不加密（NAT 通道明文，敏感流量继续走 TLS）；租约过期不自动 despawn 实体；旧 `ServerService`/`ClientService` 与 v0.9 行为保留 |
+| LSSMJ 资产桥闭环 | `50-app/trit-cook-lssmj`（`cooked_runtime.rs`/`cooked_image.rs`/`refs.rs`/`external_importer.rs`） | `CookedAssetRuntime`：`RuntimeAssetLibrary` → 原子切换 `apply_to_backend`/`poll_and_apply` 到 `SceneWgpuBackend`，GUID 引用计数 acquire/release/evict、按 GUID 变更报告与泄漏检查；`LssmjRuntimeAssets` GUID 索引（`asset_info`/`texture_id_guid`/`model_id_guid`/`material_guid`/依赖闭包）；场景引用校验 `validate_scene_asset_refs`、`resolve_scene_asset_value`、`scene_refs_for_guid`（`render.asset`/`asset` 等组件数字或 GUID 文本 ↔ 材质/模型/纹理，优先级 material→texture→model）；`TRITIMG1` cooked 图编解码；`trit-cook-lssmj-importer`（`TRITIMP1` 外部 importer 协议）并把 PNG/GLB importer 接入 `trit-assets` 的外部 importer CLI/`watch` | `CookedAssetRuntime::{load,switch_to,poll_and_apply,apply_to_backend,acquire,release,...}`、`validate_scene_asset_refs`、`scene_refs_for_guid`、`encode/decode_cooked_image`、`register_lssmj_external_importers`、`trit-cook --external-importer image.png=...`；仍仅在 50-app 适配层依赖 LSSMJ；不触碰物理求解器/真实音频设备 |
+| 场景/动画/编辑器深化 | `trit-scene`、`trit-anim`、`trit-editor` | `trit-scene`：运行时嵌套预制体引用与 override 传播、场景事件订阅/索引扩展（`prefab_runtime`/`events`/`index`）；`trit-anim`：`Blend2D`、根运动（`extract/sample/apply_root_motion`、累加器）、IK 元数据（`IkChain`/`IkMetadata`、场景/层级校验、`trit-anim-ik 1`）、状态机文本快照（`trit-anim-sm 1`，含完整 player/crossfade 状态）、统一动画图（`AnimationGraph`/`RunningAnimationGraph`、树/状态机层、参数传播、`trit-anim-graph 1`）；`trit-editor`：schema 强制（`SceneDocument`+`SchemaPolicy`+`SceneWorkspace`）、预制体库命令 `apply_library_prefab`/`load_prefabs`/`save_prefabs`、命令脚本（`trit-editor-script 1` 解析/执行/事务/失败整体回滚）、cooked 资产引用跳转、统一 `SceneDiff`/`apply_scene_patch`/`merge_scenes_via_patch` 与 CLI 批量/脚本入口 | `PrefabInstance` 运行时嵌套引用、`AnimationGraph::{to_text,from_text,instantiate}`、`RunningAnimationGraph::{advance,sample,apply}`、`IkMetadata::{validate_scene_hierarchy,to_text,from_text}`、`AnimationStateMachine::{to_text,from_text}`、`SceneDocument::{set_registry,open_with_registry,...}`、`parse_script`/`apply_script`；不实现 IK 求解器、不替换旧格式；嵌套预制体保存仍展平，运行时引用为增量能力 |
+| 内容/运行时其它缺口 | `trit-config`、`trit-l10n`、`trit-input`、`trit-audio`、`trit-mod`、`trit-wasm`、`trit-stream`、`trit-save`/`trit-replay` | 新增 `trit-config`（CVar 注册表、类型/范围校验、控制台命令/变量、文本持久化）；新增 `trit-l10n`（Locale 解析/规范化、消息表与 plural/参数插值、回退链、目录、严格文本）；`trit-input` 新增 `ActionMap` 键位绑定持久化（`trit-input-bindings 1`、CRLF/记录顺序规范化、冲突报告、原子 save/load）；`trit-audio` 新增 `SceneAudio`/`spatialize`/`AudioListener`/`SpatialParams`/`AudioEvent`（毫米空间距离衰减+声像、事件队列上限 256、每事件/全局配音限额与优先级抢占、监听者/声源移动更新、一次性 voice 自动清理，仍纯逻辑无设备）；`trit-mod`/`trit-wasm` 增加通用场景宿主/桥（scene host、沙箱内查询/命令）；`trit-stream` 增加 `GenericSceneStreamer` 与 `GenericAsyncSceneLoader`（通用 Scene 读写/合成/容量/预算/取消，旧 Runtime 路径保留）；`trit-save`/`trit-replay` 支持 checkpoint v2（`system_states`）与网络回放 `SceneNetReplay`/`NetInput`/录制器/二进制编解码 | `trit_config::{ConfigRegistry,Console,...}`、`trit_l10n::{Locale,MessageTable,Catalog,...}`、`ActionMap::{to_text,from_text,save,load}`、`SceneAudio::{post_event,flush_events,render,update_listener,move_voice}`、`GenericAsyncSceneLoader`、`SceneNetReplay`；旧 World 路径/格式/测试全部保留；物理求解器、真实音频设备、GUI 编辑器仍未做 |
+| 质量与生产化 | `trit-qa`、`crates/trit-netsvc/tests/*`、`fuzz/`、`scripts/quality.ps1`、`docs/QUALITY.md`、`.github/workflows/ci.yml` | golden/migration 对齐 v2（历史 v1 checkpoint/save 仍加载并可升级，新增 `runtime_checkpoint_v2`/`runtime_save_v2` fixtures，共 14 个）；确定性 fuzz/属性扩展；新增 `trit-qa/tests/soak.rs`（10k 实体场景/索引、4096 实体最大快照 delta、31% 丢包 200 消息可靠 UDP soak）与 `bench` 两个新工作负载（`netcode_delta`、`reliable_udp_loss`，共 8 项）；trit-netsvc 新增 `fuzz_wire`（4k 变异）、`scene_advanced`（AOI/带宽/校验器/录制/命令预测/`JoinResume` 增量基线恢复/UDP 回退恢复）、`scene_udp_nat`（真实 RelayServer 中继）、`headless_server`（双实例进程 + 配置文件/日志/JSON 指标/优雅退出）、`soak`（2 客户端 80 tick + 租约重连）；50-app `trit-cook-lssmj/tests/fuzz_bridge.rs`（cooked 图/PNG/GLB/TRITIMP1 变异）；`fuzz/` 真实 cargo-fuzz/libFuzzer 目标 5 个（`scene_text`/`anim_text`/`wire_frames`/`data_containers`/`assets_cook`）及种子语料；`scripts/quality.ps1` 增加 netsvc soak；CI `quality` job 增加 nightly+cargo-fuzz 真实 fuzz smoke | `trit-qa` tests/fixtures、`tests/soak.rs`、`fuzz/fuzz_targets/*`、`cargo fuzz run <target> -- -runs=N`、`scripts/quality.ps1`、`docs/QUALITY.md`；真实 libFuzzer 在 Linux/WSL2/CI 运行（Windows GNU 工具链缺 libFuzzer C++ 运行时所需 clang/MSVC）；benchmark 预算宽松只拦灾难性回归；macOS CI 仍为配置级（未本地执行） |
+
+示例命令（Windows 务必把 target/TMP 显式指到 E:/D:，不要 C 盘编译）：
+
+```text
+CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=E:/cargo-target/trit-engine TMP=D:/tmp TEMP=D:/tmp cargo test --workspace --offline -j 1
+CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=E:/cargo-target/trit-engine TMP=D:/tmp TEMP=D:/tmp cargo test -p trit-netsvc -p trit-qa -p trit-audio --offline -j 1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/quality.ps1
+```
+
+真实 fuzz（WSL2/Linux）：`cargo fuzz run scene_text -- -runs=1000` 等 5 个目标；50-app：`CARGO_TARGET_DIR=E:/cargo-target/trit-window cargo test --workspace --offline`。本轮仍不涉及物理求解器、真实音频设备、GUI 编辑器或新 demo 细节。
+
+### 全引擎补全：3D 刚体物理、真实音频设备、IK 求解器与 AI 桥（v1.1）
+
+本轮把此前明确留空的引擎核心能力一次性补齐：真实 3D 刚体物理求解器、真实音频输出设备、IK 求解器和编辑器 AI 桥。新增 crate 均为零第三方依赖（`trit-audio-device` 直接用原始 COM FFI 调 WASAPI）。
+
+| 方向 | 位置 | 已实现 | 入口与边界 |
+| --- | --- | --- | --- |
+| 3D 刚体物理 | `crates/trit-physics`（新，零依赖） | 形状 `Shape::Sphere / Box{half_extents}（有向 OBB） / Capsule{radius, half_height}`；`PhysicsWorld`（重力、`SolverConfig`、`step`、`contacts`、`kinetic_energy`、`step_index`）与 `BodyDesc`/`RigidBody`（Fixed/Dynamic、质量、主轴惯量张量、恢复系数、摩擦、线/角阻尼、重力倍率、力/力矩/冲量累积、`velocity_at`）；窄相位六种配对全覆盖（球-球、球-盒 OBB、球-胶囊、胶囊-胶囊、盒-胶囊、盒-盒 SAT 15 轴 + 参考面裁剪 ≤4 接触点 / 边-边最近点）；半隐式欧拉 + 顺序冲量（累积法向冲量、双切线库仑摩擦、阈值恢复、预计算恢复偏置）+ 精确四元数积分 + 分裂冲量位置修正（不向速度注入能量）；接触按 body 索引升序生成、逐迭代固定顺序，逐位确定性 | `PhysicsWorld::{new,earth,add_body,add_dynamic,add_fixed,step,contacts,kinetic_energy}`、`BodyDesc::{dynamic,fixed,at,with_rotation,with_linear_velocity,with_angular_velocity,with_mass,with_restitution,with_friction,with_damping,with_gravity_scale}`、`Quat::{from_axis_angle,from_euler_xyz,rotate}`、`meters_to_mm`/`mm_to_meters`；示例 `cargo run -p trit-physics --example physics_demo --offline`；边界：无关节/约束、无 CCD(TOI)、无软体/布料/流体/破碎、无休眠岛、无多线程求解；单位米/千克/秒，`step` 将 dt 夹到 0.1s（大间隔由调用方子步）；不替换旧 `trit-world` 整数毫米求解器，两者并存 |
+| 真实音频输出设备 | `crates/trit-audio-device`（新，零第三方依赖） | Windows 原始 COM FFI 实现 WASAPI 共享模式事件驱动渲染流：`CoCreateInstance(MMDeviceEnumerator)` → 默认渲染端点 → `IAudioClient::Initialize(EVENTCALLBACK|NOPERSIST, 200ms)` → `SetEventHandle` → `GetService(IAudioRenderClient)`，独立 MTA 线程按设备 buffer 拉取 `fill(&mut [f32], sample_rate, channels)` 回调并写回；解析 `WAVEFORMATEX`/`WAVEFORMATEXTENSIBLE` 混音格式（f32 32-bit、PCM 16/32-bit、任意声道数，超 2 声道补零/单声道折叠）；`encode_device_samples` 钳制并编码；`WavSink` 把同一回调离线写成 32-bit float WAV；`StreamResampler` 流式线性重采样/声道映射；`DeviceStream` Drop/`stop` 发停止标志并 join（等待事件 50ms 超时）；非 Windows 返回 `DeviceError::Unsupported` | `DeviceStream::{open_default,info,stop}`、`DeviceInfo`/`SampleFormat`/`DeviceError`、`WavSink::{new,render,to_wav,pcm_bytes,frames}`、`StreamResampler::new/process`、`backend_available`；`#[ignore]` 的 `opens_default_output_when_available` 在带端点机器上手动运行通过（实测 48000 Hz / 2ch / F32 / 32-bit / buffer=9600 frames）；不伪造无声设备，无端点时显式报错，50-app 游戏窗口遇错静默回退并记录日志 |
+| IK 求解器 | `crates/trit-anim/src/ik.rs`（扩展） | 在既有 `IkMetadata`/`IkChain` 校验之上新增纯 FABRIK 求解器：`solve_ik_chain(chain, positions_mm, target_mm, pole_mm)` 精确保持各段骨长，不可达目标沿根→目标方向拉直（iterations=0），极向量把中间关节绕根→效应器轴旋转到极方向所在的弯曲平面（保持长度与端点），`weight` 在解与输入姿态间线性混合，`tolerance_mm` 判定 `reached`，非有限值/数量不匹配/非法链路返回 `AnimError::InvalidIk`；`solve_ik_chain_scene(scene, chain, target_mm)` 从 `Scene` 读取关节/极实体世界坐标（层级局部变换自动累加） | `IkSolution{joint_positions_mm,iterations,error_mm,reached}`、`solve_ik_chain`、`solve_ik_chain_scene`；`tests/ik_solver.rs` 6 项测试（可达性/骨长、不可达拉伸、极向量翻转弯曲平面、权重混合与 0 权重、坏输入、Scene 包装）；仅求解关节位置，不写回场景旋转（调用方据位置差求旋转），不做角度限制/碰撞规避/多链同时求解 |
+| AI 桥（MCP） | `50-app/trit-window/src/bin/trit-gui.rs`（新 bin） | `trit-gui mcp [--root <dir>]`：JSON-RPC 2.0 over stdio 的 Model Context Protocol 服务（`initialize`/`notifications/initialized`/`ping`/`tools/list`/`tools/call`/`resources/list`/`prompts/list`，未知方法 -32601、解析错误 -32700）；`trit-gui call <tool> [json-args]` 单次 CLI；`tools` 输出工具清单。19 个工具直接复用 `AnimationSequence`：`timeline.state/sample/load/save/reset_default/set_playhead/select_clip/add_transform_key/add_camera_key/set_key_interp/set_fade_curve/move_clip/trim_clip/ripple_trim/roll_cut/slip_clip/split_at_playhead/duplicate_clip/delete_clip`（严格参数校验、`isError` 错误内容、原子保存到 `assets/animations/studio_sequence.motion.json`） | `trit-gui`、`tests::mcp_initialize_list_and_timeline_tools_roundtrip`；只操作时间线文档（不驱动 GUI 窗口/截图）；与编辑器和 `trit-window` 共享同一份 `AnimationSequence` 语义与 `trit-animation 1` 契约 |
+
+**游戏窗口真实音频接入（50-app）**：`DeviceAudio`（`src/device_audio.rs`）在 `App::new` 打开默认输出端点，独立线程内维护 `trit_audio::Mixer`（`DeviceState`）：场景/联机模式循环播放 `sentinel_hum`，`collect/pulse/win/lose` 事件映射为一次性提示音；随游戏 `playing` 状态静音/恢复（暂停即停 loop），World 模式关闭 loop，Scene 模式开启；`DeviceClip` 来自 `slice_audio::device_clips()`。无音频端点时记录 `audio output device unavailable` 并保持原有纯 PCM `SliceAudio` 统计逻辑。实测日志：`audio output device opened: 48000 Hz 2 ch F32 32-bit buffer=9600 frames`，游戏窗口 101 帧正常退出。
+
+**验证与层约束**：`cargo test --workspace --offline -j 1` 全工作区通过（EXIT=0，289 个测试套件共 **2372** 项通过，含真实 WASAPI 端点 `--ignored` 不计入默认运行）；`trit-physics` 13 项测试 + 1 项 doctest 通过（`physics_demo` 输出 6 bodies 稳定）；`trit-audio-device` 3 项测试 + 1 项 doctest 通过 + 1 项真实端点测试 `--ignored` 通过；`trit-anim` 新增 `ik_solver` 6 项 + 原 `ik` 4 项通过；`trit-runtime --test layers` 2 项通过（`ALLOWED` 补入 `trit-physics`、`trit-audio-device`、`trit-media`，并同步 `docs/LAYERS.md`）；50-app `scripts/check.ps1` 全门禁通过（fmt + clippy + **181** 项测试 + 120 帧窗口验收 `final_hash=97c8cb34067bb358`，新增 `device_audio` 2 项与 `trit-gui` 1 项），宿主 120 帧验收 `final_hash=2466dbeb28092987 viewport_embedded=true`。Windows 上 `cargo fmt --all` 在路径依赖较多时会超出 rustfmt 命令行长度限制，`50-app/scripts/check.ps1` 已改为 `cargo fmt -p trit-window -p trit-cook-lssmj -- --check`；引擎侧请用 `cargo fmt -p <crate>` 或 `cargo fmt --all`（Windows 下若报 os error 206 同样按 crate 运行）。
+
+### 视频解码：`trit-video`（v1.2，2026-12-20）
+
+本轮补齐无头视频导入与解码能力（`crates/trit-video`，不依赖引擎其它 crate，渲染无关）：
+
+| 能力 | 实现 |
+| --- | --- |
+| 容器/编码嗅探 | `DecodedVideo::decode(&[u8])` / `decode_file(&Path)` 按魔数识别：`GIF87a/89a`、`APNG`（PNG 签名 + `acTL`）、`RIFF AVI `、`YUV4MPEG2`；静态 PNG 明确返回 `Unsupported` |
+| GIF | `gif 0.14`（关闭默认 feature）+ `weezl`，RGBA 输出、逐帧合成透明像素、Disposal `Any/Keep/Background/Previous`、帧延迟 10ms 单位、`NETSCAPE2.0/ANIMEXTS1.0` 判定循环 |
+| APNG | `png 0.18` `next_frame`/`next_frame_info`：解析 `acTL`/`fcTL` 子帧矩形与偏移，自行完成 `DisposeOp::None/Background/Previous` 与 `BlendOp::Source/Over` Alpha 合成，`num_plays` 判定循环；支持 IDAT 非动画默认帧跳过 |
+| MJPEG AVI | 自研 RIFF 解析：`hdrl/avih`、`strl/strh+strf`、`movi` 视频块 `##dc/##db`（含 `LIST rec` 递归），按流索引筛选；`MJPG/JPEG/dmb1/AVDJ` 帧由 `jpeg-decoder 0.3.2`（`default-features=false`，零依赖）解码为 RGB24/L8/L16→RGBA |
+| 未压缩 AVI | `BI_RGB` 24/32-bit，`strf` 正高度 bottom-up / 负高度 top-down，24-bit 行 4 字节对齐 |
+| Y4M | 头解析 `W/H/F/C`，支持 `C420/C420jpeg/C420mpeg2/C420paldv/C422/C444/Cmono`，BT.601 limited-range 转 RGBA |
+| 时间与随机访问 | 每帧 `duration_s` + 累计起点 `frame_starts()`；`frame_index_at(time)` 二分并夹取首尾；`frame_at/sample_rgba`；`thumbnail_fit(max_w,max_h)` 保比例缩略图与 `thumbnail_fill(w,h)` 居中裁剪缩略图 |
+| 资源上限 | `MAX_VIDEO_INPUT_BYTES=64MiB`、`MAX_VIDEO_DIMENSION=1920`、`MAX_VIDEO_FRAMES=480`、`MAX_VIDEO_FRAME_BYTES=16MiB`、`MAX_VIDEO_DECODED_BYTES=192MiB`；超限返回 `VideoError::TooLarge`，空/未知/截断返回 `Empty/Unsupported/Invalid` |
+
+- **验证**：`trit-video` 3 项单测（空/未知输入、维度/帧数上限、时间采样与缩略图确定性）+ 6 项集成测试（真实 GIF/APNG/MJPEG AVI/Y4M 固定样本解码、静态 PNG 与截断/坏 JPEG 拒绝、手工构造 raw RGB24 AVI bottom-up/top-down 像素校验）；clippy `-D warnings` 通过；`trit-runtime --test layers` `ALLOWED` 补入 `("trit-video", &[])` 并通过；全工作区 `cargo test --workspace --offline -j 1` 通过（**292** 个测试套件共 **2381** 项通过，较 v1.1 +9 项）。
+- **50-app 接入**：`trit-window` 新增 `video_lib`（扫描 `<assets>/videos`、导入/解码/缩略图缓存、内置程序化 Y4M 演示片段兜底），时间线新增 `video` 轨道/剪辑（`TrackKind::Video`/`ClipKind::Video`，与 skeleton/audio 相同的 `source_in_s` 裁剪/波纹/滚动/滑移/滑动/分割/源偏移/严格 JSON 语义，胶片缩略图随源偏移滚动）、`+视频` 按钮、拖放视频文件导入、展馆 `视频馆`（预览舞台 + 可点击胶片条 + 播放/暂停/逐帧/循环 + 进度/编解码元数据 + 一键加入时间线）；`trit-gui` 新增 `timeline.add_video_clip`（24 个工具）；随仓附带 `assets/videos/{orbit.gif,pulse_grid.apng,sentinel_scan.avi,tech_demo.y4m}` 真实素材。仍不做：H.264/HEVC/AV1/VP9 等授权/复杂编码器、MP4/MKV/WebM 容器、音视频同步解码与硬件加速；AVI 仅 MJPEG/未压缩 RGB，不解析音轨。
+
 ## 分支、标签与换行
 
 - 主线只有 `main`：一个里程碑一次提交，直接落主干（125 次提交、零长期分支）。要并行实验就开

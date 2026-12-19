@@ -1,0 +1,12 @@
+[package]
+name = "trit-anim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Deterministic keyframe animation clips, sampling, playback, markers and crossfades for generic scenes"
+
+[dependencies]
+trit-scene = { path = "../trit-scene" }

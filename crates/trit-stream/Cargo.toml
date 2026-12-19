@@ -1,0 +1,16 @@
+[package]
+name = "trit-stream"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Layer L3: budgeted, hysteretic scene streaming on top of runtime scene handles"
+
+[dependencies]
+trit-jobs = { path = "../trit-jobs" }
+trit-kernel = { workspace = true }
+trit-runtime = { path = "../trit-runtime" }
+trit-scene = { path = "../trit-scene" }
+trit-world = { path = "../trit-world" }

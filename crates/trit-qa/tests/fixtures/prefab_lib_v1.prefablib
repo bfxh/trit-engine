@@ -1,0 +1,29 @@
+trit-prefab-lib 1
+prefab
+name "crate_small"
+entity 0
+parent none
+component loot.table list[text:"coin",int:7]
+component name text:"补给箱 crate"
+component physics.mass_kg float:12.5
+component transform map{"rotation_q30":list[int:0,int:0,int:0,int:1073741824],"scale_q16":list[int:65536,int:65536,int:65536],"translation_mm":vec3i(-400,0,125)}
+component visible true
+end
+end
+prefab
+name "player rig 玩家"
+entity 0
+parent none
+component camera.follow true
+component game.stats map{"alive":true,"anchor":vec3i(1,-2,3),"health":int:100,"inventory":list[text:"sword 剑",null,int:-3,float:0.25],"speed":float:2.5}
+component name text:"player ✨ \"hero\"\nline2\ttab"
+component transform map{"rotation_q30":list[int:0,int:0,int:0,int:1073741824],"scale_q16":list[int:131072,int:65536,int:65536],"translation_mm":vec3i(-12,34,56)}
+component visible false
+end
+entity 1
+parent 0
+component item.affix null
+component item.damage int:42
+component name text:"剑/weapon"
+end
+end

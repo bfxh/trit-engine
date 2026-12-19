@@ -1,0 +1,835 @@
+//! Recorder and playback: deterministic replay of a real world, mod command
+//! conversion, rollback on failed batches, empty replays and divergence detection.
+
+mod common;
+
+use common::{script_manifest, write_mod, TempDir};
+use trit_kernel::Tick;
+use trit_mod::{ApiVersion, Command, HostConfig, ModHost, ModId};
+use trit_replay::{
+    apply_command, digest_world, Replay, ReplayCommand, ReplayDivergence, ReplayEffect,
+    ReplayEffectCounts, ReplayError, ReplayRecorder, WorldDigest, MAX_DT_NS, MAX_SIGNAL_BYTES,
+};
+use trit_world::World;
+
+type FailureCase = (ReplayCommand, fn(&ReplayError) -> bool);
+
+/// 120 Hz fixed step, truncated to whole nanoseconds.
+const DT: u64 = 1_000_000_000 / 120;
+
+fn build_world() -> World {
+    let mut world = World::new(2_000);
+    world.zone_mut(1);
+    world.zone_mut(2);
+    world
+}
+
+/// Record a real world through zone creation, body spawn/move/velocity/asset,
+/// statics, signals (Unicode, newline, empty) and despawns, plus a tick-only frame.
+///
+/// Returns the replay, the digest returned by each `step`, and the live world text
+/// after each step.
+fn demo() -> (Replay, Vec<WorldDigest>, Vec<String>) {
+    let mut world = build_world();
+    let mut recorder = ReplayRecorder::new(&world, DT).unwrap();
+    let mut digests = Vec::new();
+    let mut texts = Vec::new();
+
+    let d0 = recorder
+        .step(
+            &mut world,
+            &[
+                ReplayCommand::AddStatic {
+                    zone: 1,
+                    min_mm: [-1_000, 0, -1_000],
+                    max_mm: [1_000, 50, 1_000],
+                    asset: 11,
+                },
+                ReplayCommand::SpawnBox {
+                    zone: 1,
+                    center_mm: [0, 100, 0],
+                    half_mm: [50, 50, 50],
+                    velocity_mm_s: [600, 0, 0],
+                    mass: 1,
+                    asset: 3,
+                },
+                ReplayCommand::Signal("开始\n🎉".to_owned()),
+            ],
+        )
+        .unwrap();
+    digests.push(d0);
+    texts.push(world.to_scene_text());
+
+    let d1 = recorder
+        .step(
+            &mut world,
+            &[
+                ReplayCommand::SetVelocity {
+                    zone: 1,
+                    body: 1,
+                    velocity_mm_s: [0, 500, 0],
+                },
+                ReplayCommand::SetBodyAsset {
+                    zone: 1,
+                    body: 1,
+                    asset: 7,
+                },
+                ReplayCommand::SpawnBox {
+                    zone: 2,
+                    center_mm: [-200, 150, 30],
+                    half_mm: [20, 30, 40],
+                    velocity_mm_s: [0, 0, -100],
+                    mass: 2,
+                    asset: 0,
+                },
+                ReplayCommand::Signal(String::new()),
+            ],
+        )
+        .unwrap();
+    digests.push(d1);
+    texts.push(world.to_scene_text());
+
+    let d2 = recorder
+        .step(
+            &mut world,
+            &[
+                ReplayCommand::Teleport {
+                    zone: 1,
+                    body: 1,
+                    center_mm: [1_234, 300, -56],
+                },
+                ReplayCommand::RemoveStatic { zone: 1, id: 1 },
+                ReplayCommand::Signal("line1\nline2\t✓".to_owned()),
+            ],
+        )
+        .unwrap();
+    digests.push(d2);
+    texts.push(world.to_scene_text());
+
+    let d3 = recorder
+        .step(
+            &mut world,
+            &[
+                ReplayCommand::Despawn { zone: 2, body: 2 },
+                ReplayCommand::Despawn { zone: 1, body: 1 },
+            ],
+        )
+        .unwrap();
+    digests.push(d3);
+    texts.push(world.to_scene_text());
+
+    let d4 = recorder.step(&mut world, &[]).unwrap();
+    digests.push(d4);
+    texts.push(world.to_scene_text());
+
+    let replay = recorder.finish();
+    (replay, digests, texts)
+}
+
+#[test]
+fn recorded_world_replays_clean_and_reproduces_scene_text_every_frame() {
+    let (replay, digests, texts) = demo();
+    let initial = build_world();
+
+    // Recording surface.
+    assert_eq!(replay.dt_ns(), DT);
+    assert_eq!(replay.len(), 5);
+    assert!(!replay.is_empty());
+    assert_eq!(replay.frames().len(), 5);
+    assert_eq!(replay.initial_text(), initial.to_scene_text());
+    assert_eq!(replay.initial_digest(), digest_world(&initial));
+    for (index, frame) in replay.frames().iter().enumerate() {
+        assert_eq!(frame.frame(), index as u64);
+        assert_eq!(frame.digest(), digests[index]);
+    }
+    assert_eq!(replay.frames()[0].commands().len(), 3);
+    assert_eq!(
+        replay.frames()[0].commands()[2],
+        ReplayCommand::Signal("开始\n🎉".to_owned())
+    );
+    assert!(
+        replay.frames()[4].commands().is_empty(),
+        "tick-only frame recorded"
+    );
+    assert_eq!(
+        replay.frames()[1].commands()[3],
+        ReplayCommand::Signal(String::new())
+    );
+
+    // Playback with a hook that captures the world text after each tick.
+    let mut played = replay.clone();
+    let mut seen_texts = Vec::new();
+    let mut seen_indices = Vec::new();
+    let report = played
+        .play_with(|index, world| {
+            seen_indices.push(index);
+            seen_texts.push(world.to_scene_text());
+        })
+        .unwrap();
+    assert!(report.is_clean());
+    assert_eq!(report.divergence, None);
+    assert_eq!(seen_indices, vec![0, 1, 2, 3, 4]);
+    assert_eq!(
+        seen_texts, texts,
+        "the replayed world text matches the live world text after every frame"
+    );
+
+    // Report contents on a clean run.
+    assert_eq!(report.frames_played, replay.len());
+    assert_eq!(report.initial_digest, replay.initial_digest());
+    assert_eq!(report.final_digest, *digests.last().unwrap());
+    assert_eq!(report.final_digest, replay.frames()[4].digest());
+    assert_eq!(
+        report.effects,
+        ReplayEffectCounts {
+            bodies_spawned: 2,
+            statics_added: 1,
+            changed: 6,
+            signals: 3,
+        }
+    );
+
+    // `play` (no hook) agrees, can run again, and `into_result` passes clean reports.
+    let again = replay.play().unwrap();
+    assert_eq!(again, report);
+    let clean = report.into_result().expect("clean report converts to Ok");
+    assert_eq!(clean.final_digest, replay.frames()[4].digest());
+}
+
+const DEMO_SCRIPT: &str = r#"
+fn on_load {
+    emit spawn_box(zone = 7, center = [0, 500, 0], half = [50, 50, 50], velocity = [0, 0, 0], mass = 1)
+    emit signal(text = "spawned")
+}
+fn on_tick {
+    if tick == 1 {
+        emit teleport(zone = 7, body = 1, center = [1000, 500, 0])
+        emit set_velocity(zone = 7, body = 1, velocity = [600, 0, 0])
+    }
+    if tick == 2 {
+        emit set_velocity(zone = 7, body = 1, velocity = [0, 0, 0])
+    }
+    if tick == 3 {
+        emit despawn(zone = 7, body = 1)
+    }
+}
+"#;
+
+fn step_host(
+    host: &mut ModHost,
+    world: &mut World,
+    recorder: &mut ReplayRecorder,
+    texts: &mut Vec<String>,
+) -> usize {
+    let commands: Vec<ReplayCommand> = host
+        .drain_commands()
+        .into_iter()
+        .map(|queued| ReplayCommand::from(queued.command))
+        .collect();
+    let count = commands.len();
+    recorder
+        .step(world, &commands)
+        .expect("recorded step succeeds");
+    texts.push(world.to_scene_text());
+    count
+}
+
+#[test]
+fn mod_commands_convert_and_drive_a_recorded_replay() {
+    // Direct conversion of every mod command; SpawnBox gains asset = 0.
+    assert_eq!(
+        ReplayCommand::from(Command::SpawnBox {
+            zone: 7,
+            center_mm: [0, 500, 0],
+            half_mm: [50, 50, 50],
+            velocity_mm_s: [1, 2, 3],
+            mass: 4,
+        }),
+        ReplayCommand::SpawnBox {
+            zone: 7,
+            center_mm: [0, 500, 0],
+            half_mm: [50, 50, 50],
+            velocity_mm_s: [1, 2, 3],
+            mass: 4,
+            asset: 0,
+        }
+    );
+    assert_eq!(
+        ReplayCommand::from(Command::Despawn { zone: 7, body: 1 }),
+        ReplayCommand::Despawn { zone: 7, body: 1 }
+    );
+    assert_eq!(
+        ReplayCommand::from(Command::Teleport {
+            zone: 7,
+            body: 1,
+            center_mm: [10, 20, 30],
+        }),
+        ReplayCommand::Teleport {
+            zone: 7,
+            body: 1,
+            center_mm: [10, 20, 30],
+        }
+    );
+    assert_eq!(
+        ReplayCommand::from(Command::SetVelocity {
+            zone: 7,
+            body: 1,
+            velocity_mm_s: [4, 5, 6],
+        }),
+        ReplayCommand::SetVelocity {
+            zone: 7,
+            body: 1,
+            velocity_mm_s: [4, 5, 6],
+        }
+    );
+    assert_eq!(
+        ReplayCommand::from(Command::EmitSignal("信号\n".to_owned())),
+        ReplayCommand::Signal("信号\n".to_owned())
+    );
+
+    // Real mod package -> ModHost queue -> conversion -> recorder -> replay.
+    let temp = TempDir::new("mod-flow");
+    let manifest = script_manifest(
+        "demo:spawner",
+        "1.0.0",
+        "runtime",
+        "[capabilities]\nread = [\"world.zone\"]\nwrite = [\"world.entity.command\"]\n",
+    );
+    write_mod(&temp, "spawner", &manifest, DEMO_SCRIPT);
+    let config = HostConfig::new(ApiVersion::new(1, 0, 0))
+        .allow("world.zone")
+        .allow("world.entity.command");
+    let mut host = ModHost::load(temp.path(), &config).expect("load mod host");
+    let spawner = ModId::parse("demo:spawner").unwrap();
+    assert!(host.get(&spawner).unwrap().active);
+
+    let mut world = World::new(2_000);
+    // Zones exist before replay commands target them; the mod script spawns in zone 7.
+    world.zone_mut(7);
+    let mut recorder = ReplayRecorder::new(&world, DT).unwrap();
+    let mut texts = Vec::new();
+
+    // on_load: spawn + signal, then the world ticks once for that frame.
+    assert_eq!(
+        step_host(&mut host, &mut world, &mut recorder, &mut texts),
+        2
+    );
+    {
+        let body = world
+            .zone(7)
+            .and_then(|zone| zone.body(1))
+            .expect("spawned body");
+        assert_eq!(body.center_mm, [0, 500, 0]);
+        assert_eq!(body.half_mm, [50, 50, 50]);
+        assert_eq!(body.mass, 1);
+        assert_eq!(body.asset, 0);
+    }
+
+    host.tick(Tick(0));
+    assert_eq!(
+        step_host(&mut host, &mut world, &mut recorder, &mut texts),
+        0
+    );
+
+    // Tick 1: teleport to x = 1000 and velocity 600 mm/s; one 120 Hz step moves 5 mm.
+    host.tick(Tick(1));
+    assert_eq!(
+        step_host(&mut host, &mut world, &mut recorder, &mut texts),
+        2
+    );
+    {
+        let body = world.zone(7).and_then(|zone| zone.body(1)).expect("body 1");
+        assert_eq!(body.center_mm, [1_005, 500, 0]);
+        assert_eq!(body.velocity_mm_s, [600, 0, 0]);
+    }
+
+    host.tick(Tick(2));
+    assert_eq!(
+        step_host(&mut host, &mut world, &mut recorder, &mut texts),
+        1
+    );
+    {
+        let body = world.zone(7).and_then(|zone| zone.body(1)).expect("body 1");
+        assert_eq!(body.center_mm, [1_005, 500, 0]);
+        assert_eq!(body.velocity_mm_s, [0, 0, 0]);
+    }
+
+    host.tick(Tick(3));
+    assert_eq!(
+        step_host(&mut host, &mut world, &mut recorder, &mut texts),
+        1
+    );
+    assert!(world.zone(7).and_then(|zone| zone.body(1)).is_none());
+
+    host.tick(Tick(4));
+    assert_eq!(
+        step_host(&mut host, &mut world, &mut recorder, &mut texts),
+        0
+    );
+
+    assert!(host.diagnostics().is_empty());
+    assert!(host.get(&spawner).unwrap().active);
+    let final_text = world.to_scene_text();
+
+    let replay = recorder.finish();
+    assert_eq!(replay.len(), 6);
+    assert_eq!(replay.frames()[0].frame(), 0);
+    assert_eq!(
+        replay.frames()[0].commands(),
+        &[
+            ReplayCommand::SpawnBox {
+                zone: 7,
+                center_mm: [0, 500, 0],
+                half_mm: [50, 50, 50],
+                velocity_mm_s: [0, 0, 0],
+                mass: 1,
+                asset: 0,
+            },
+            ReplayCommand::Signal("spawned".to_owned()),
+        ]
+    );
+
+    let mut played = replay.clone();
+    let mut seen = Vec::new();
+    let report = played
+        .play_with(|_, world| seen.push(world.to_scene_text()))
+        .unwrap();
+    assert!(report.is_clean(), "{:?}", report.divergence);
+    assert_eq!(report.frames_played, 6);
+    assert_eq!(seen, texts);
+    assert_eq!(seen.last().unwrap(), &final_text);
+    assert_eq!(report.final_digest, replay.frames()[5].digest());
+    assert_eq!(
+        report.effects,
+        ReplayEffectCounts {
+            bodies_spawned: 1,
+            statics_added: 0,
+            changed: 4, // teleport, set_velocity, set_velocity, despawn
+            signals: 1,
+        }
+    );
+
+    // A converted signal also applies directly and leaves the world untouched.
+    let signal = ReplayCommand::from(Command::EmitSignal("direct".to_owned()));
+    let before = digest_world(&world);
+    assert_eq!(
+        apply_command(&mut world, &signal).unwrap(),
+        ReplayEffect::Signal("direct".to_owned())
+    );
+    assert_eq!(digest_world(&world), before);
+}
+
+#[test]
+fn empty_replay_is_clean_roundtrips_and_never_calls_the_hook() {
+    let world = build_world();
+    let recorder = ReplayRecorder::new(&world, DT).unwrap();
+    let replay = recorder.finish();
+    assert!(replay.is_empty());
+    assert_eq!(replay.len(), 0);
+    assert_eq!(replay.initial_digest(), digest_world(&world));
+    assert_eq!(replay.initial_text(), world.to_scene_text());
+
+    let mut calls = 0;
+    let mut replay_for_hook = replay.clone();
+    let report = replay_for_hook.play_with(|_, _| calls += 1).unwrap();
+    assert_eq!(calls, 0);
+    assert!(report.is_clean());
+    assert_eq!(report.divergence, None);
+    assert_eq!(report.frames_played, 0);
+    assert_eq!(report.final_digest, replay.initial_digest());
+    assert_eq!(report.initial_digest, replay.initial_digest());
+    assert_eq!(report.effects, ReplayEffectCounts::default());
+    assert!(report.into_result().is_ok());
+
+    let bytes = replay.to_bytes();
+    let decoded = Replay::from_bytes(&bytes).unwrap();
+    assert_eq!(decoded, replay);
+    assert_eq!(decoded.to_bytes(), bytes);
+    let report = decoded.play().unwrap();
+    assert!(report.is_clean());
+    assert_eq!(report.final_digest, decoded.initial_digest());
+}
+
+#[test]
+fn failed_batch_restores_world_and_leaves_recorder_unchanged() {
+    let mut world = build_world();
+    let mut recorder = ReplayRecorder::new(&world, DT).unwrap();
+    let frame0_digest = recorder
+        .step(
+            &mut world,
+            &[
+                ReplayCommand::SpawnBox {
+                    zone: 1,
+                    center_mm: [0, 100, 0],
+                    half_mm: [50, 50, 50],
+                    velocity_mm_s: [1, 2, 3],
+                    mass: 1,
+                    asset: 0,
+                },
+                ReplayCommand::AddStatic {
+                    zone: 1,
+                    min_mm: [-1_000, -200, -1_000],
+                    max_mm: [1_000, -100, 1_000],
+                    asset: 0,
+                },
+                ReplayCommand::Signal("ok".to_owned()),
+            ],
+        )
+        .unwrap();
+    let before_text = world.to_scene_text();
+    let before_digest = digest_world(&world);
+    let before_ticks = world.ticks();
+    assert_eq!(frame0_digest, before_digest);
+    assert_eq!(before_ticks, 1);
+
+    // A batch that starts with valid mutations (a new body would get id 2, a
+    // velocity change and a signal) and ends with an invalid spawn: everything in
+    // the batch must roll back, including the id counter and the tick count.
+    let error = recorder
+        .step(
+            &mut world,
+            &[
+                ReplayCommand::SpawnBox {
+                    zone: 1,
+                    center_mm: [500, 100, 0],
+                    half_mm: [10, 10, 10],
+                    velocity_mm_s: [0, 0, 0],
+                    mass: 1,
+                    asset: 0,
+                },
+                ReplayCommand::SetVelocity {
+                    zone: 1,
+                    body: 1,
+                    velocity_mm_s: [9, 9, 9],
+                },
+                ReplayCommand::Signal("never recorded".to_owned()),
+                ReplayCommand::SpawnBox {
+                    zone: 1,
+                    center_mm: [0, 0, 0],
+                    half_mm: [10, 0, 10],
+                    velocity_mm_s: [0, 0, 0],
+                    mass: 1,
+                    asset: 0,
+                },
+            ],
+        )
+        .expect_err("invalid spawn rejects the whole batch");
+    assert!(
+        matches!(error, ReplayError::NonPositiveHalf([10, 0, 10])),
+        "{error}"
+    );
+    assert_eq!(world.to_scene_text(), before_text);
+    assert_eq!(digest_world(&world), before_digest);
+    assert_eq!(world.ticks(), before_ticks);
+    assert_eq!(world.body_count(), 1);
+    assert!(
+        world.zone(1).unwrap().body(2).is_none(),
+        "partial spawn leaked"
+    );
+    assert_eq!(
+        world.zone(1).unwrap().body(1).unwrap().velocity_mm_s,
+        [1, 2, 3]
+    );
+    assert_eq!(world.zone(1).unwrap().statics().len(), 1);
+
+    // Other failure kinds also restore the world and consume no frame.
+    let failures: Vec<FailureCase> = vec![
+        (ReplayCommand::Despawn { zone: 9, body: 1 }, |error| {
+            matches!(error, ReplayError::ZoneNotFound(9))
+        }),
+        (
+            ReplayCommand::SpawnBox {
+                zone: 0,
+                center_mm: [0, 0, 0],
+                half_mm: [10, 10, 10],
+                velocity_mm_s: [0, 0, 0],
+                mass: 1,
+                asset: 0,
+            },
+            |error| matches!(error, ReplayError::ZoneNotFound(0)),
+        ),
+        (
+            ReplayCommand::Teleport {
+                zone: 1,
+                body: 99,
+                center_mm: [0, 0, 0],
+            },
+            |error| matches!(error, ReplayError::BodyNotFound { zone: 1, body: 99 }),
+        ),
+        (ReplayCommand::RemoveStatic { zone: 1, id: 99 }, |error| {
+            matches!(error, ReplayError::StaticNotFound { zone: 1, id: 99 })
+        }),
+        (
+            ReplayCommand::SpawnBox {
+                zone: 1,
+                center_mm: [0, 0, 0],
+                half_mm: [101_000, 101_000, 101_000],
+                velocity_mm_s: [0, 0, 0],
+                mass: 1,
+                asset: 0,
+            },
+            |error| matches!(error, ReplayError::BoundsTooLarge { .. }),
+        ),
+        (
+            ReplayCommand::Signal("x".repeat(MAX_SIGNAL_BYTES + 1)),
+            |error| {
+                matches!(
+                    error,
+                    ReplayError::LimitExceeded {
+                        what: "signal bytes",
+                        ..
+                    }
+                )
+            },
+        ),
+    ];
+    for (command, check) in failures {
+        let batch = [
+            ReplayCommand::SetVelocity {
+                zone: 1,
+                body: 1,
+                velocity_mm_s: [7, 7, 7],
+            },
+            command,
+        ];
+        let error = recorder
+            .step(&mut world, &batch)
+            .expect_err("batch must fail");
+        assert!(check(&error), "unexpected error: {error}");
+        assert_eq!(world.to_scene_text(), before_text);
+        assert_eq!(digest_world(&world), before_digest);
+        assert_eq!(world.ticks(), before_ticks);
+    }
+
+    // The recorder did not advance: the next successful frame is frame 1 and the
+    // next spawned body still gets id 2.
+    let digest1 = recorder
+        .step(
+            &mut world,
+            &[ReplayCommand::SpawnBox {
+                zone: 1,
+                center_mm: [500, 100, 0],
+                half_mm: [10, 10, 10],
+                velocity_mm_s: [0, 0, 0],
+                mass: 1,
+                asset: 0,
+            }],
+        )
+        .unwrap();
+    assert!(
+        world.zone(1).unwrap().body(2).is_some(),
+        "id 2 was not consumed by failed batches"
+    );
+    assert!(world.zone(1).unwrap().body(3).is_none());
+    assert_eq!(world.ticks(), 2);
+    let final_text = world.to_scene_text();
+
+    let replay = recorder.finish();
+    assert_eq!(replay.len(), 2);
+    assert_eq!(replay.frames()[0].frame(), 0);
+    assert_eq!(replay.frames()[1].frame(), 1);
+    assert_eq!(replay.frames()[0].digest(), frame0_digest);
+    assert_eq!(replay.frames()[1].digest(), digest1);
+
+    let mut seen = Vec::new();
+    let mut played = replay.clone();
+    let report = played
+        .play_with(|_, world| seen.push(world.to_scene_text()))
+        .unwrap();
+    assert!(report.is_clean(), "{:?}", report.divergence);
+    assert_eq!(report.frames_played, 2);
+    assert_eq!(seen, vec![before_text, final_text.clone()]);
+    assert_eq!(report.final_digest, digest1);
+}
+
+#[test]
+fn failure_on_a_fresh_recorder_records_nothing() {
+    let mut world = build_world();
+    let before = world.to_scene_text();
+    let before_digest = digest_world(&world);
+    let mut recorder = ReplayRecorder::new(&world, DT).unwrap();
+    let error = recorder
+        .step(
+            &mut world,
+            &[
+                ReplayCommand::AddStatic {
+                    zone: 1,
+                    min_mm: [0, 0, 0],
+                    max_mm: [10, 10, 10],
+                    asset: 0,
+                },
+                ReplayCommand::Despawn { zone: 1, body: 1 },
+            ],
+        )
+        .expect_err("missing body fails the batch");
+    assert!(
+        matches!(error, ReplayError::BodyNotFound { zone: 1, body: 1 }),
+        "{error}"
+    );
+    assert_eq!(world.to_scene_text(), before);
+    assert_eq!(digest_world(&world), before_digest);
+    assert_eq!(world.ticks(), 0);
+    assert!(world.zone(1).unwrap().statics().is_empty());
+
+    let replay = recorder.finish();
+    assert!(replay.is_empty());
+    let report = replay.play().unwrap();
+    assert!(report.is_clean());
+    assert_eq!(report.frames_played, 0);
+    assert_eq!(report.final_digest, before_digest);
+}
+
+#[test]
+fn play_with_hook_injection_reports_divergence_and_stops() {
+    let (replay, digests, _) = demo();
+
+    // Inject a teleport after frame 1's tick: frame 1's digest must differ.
+    let mut tampered = replay.clone();
+    let mut calls = Vec::new();
+    let mut injected = None;
+    let report = tampered
+        .play_with(|index, world| {
+            calls.push(index);
+            if index == 1 {
+                assert!(world.teleport_body(1, 1, [10_000, 500, 0]));
+                injected = Some(digest_world(world));
+            }
+        })
+        .unwrap();
+    assert_eq!(calls, vec![0, 1], "playback stops after the diverged frame");
+    let injected = injected.expect("hook ran on frame 1");
+    assert!(!report.is_clean());
+    let divergence = report.divergence.expect("divergence");
+    assert_eq!(
+        divergence,
+        ReplayDivergence {
+            frame: 1,
+            expected: digests[1],
+            actual: injected,
+        }
+    );
+    assert_ne!(divergence.expected, divergence.actual);
+    assert_eq!(report.frames_played, 1);
+    assert_eq!(report.final_digest, injected);
+    assert_eq!(report.initial_digest, replay.initial_digest());
+    // Frames 0 and 1 (up to the hook) applied their commands.
+    assert_eq!(
+        report.effects,
+        ReplayEffectCounts {
+            bodies_spawned: 2,
+            statics_added: 1,
+            changed: 2,
+            signals: 2,
+        }
+    );
+    match report.clone().into_result() {
+        Err(ReplayError::Diverged(diverged)) => assert_eq!(diverged, divergence),
+        other => panic!("expected Diverged, got {other:?}"),
+    }
+    assert!(report
+        .into_result()
+        .unwrap_err()
+        .to_string()
+        .contains("frame 1"));
+
+    // The replay itself was not modified and still plays clean.
+    let clean = tampered.play().unwrap();
+    assert!(clean.is_clean());
+    assert_eq!(clean.final_digest, *digests.last().unwrap());
+
+    // Divergence on a middle frame: nothing after it runs, final digest is the
+    // digest captured right after the hook's mutation.
+    let mut middle = replay.clone();
+    let mut calls = Vec::new();
+    let mut injected = None;
+    let report = middle
+        .play_with(|index, world| {
+            calls.push(index);
+            if index == 2 {
+                assert!(world.add_static(2, trit_world::Aabb::new([0, 0, 0], [5, 5, 5])) > 0);
+                injected = Some(digest_world(world));
+            }
+        })
+        .unwrap();
+    assert_eq!(calls, vec![0, 1, 2]);
+    let injected = injected.unwrap();
+    let divergence = report.divergence.expect("divergence");
+    assert_eq!(divergence.frame, 2);
+    assert_eq!(divergence.expected, digests[2]);
+    assert_eq!(divergence.actual, injected);
+    assert_eq!(report.frames_played, 2);
+    assert_eq!(report.final_digest, injected);
+
+    // Divergence on the last frame is still reported with frames_played == len - 1.
+    let mut last = replay.clone();
+    let mut calls = Vec::new();
+    let mut injected = None;
+    let report = last
+        .play_with(|index, world| {
+            calls.push(index);
+            if index == 4 {
+                world.zone_mut(9); // a new empty zone changes the scene text
+                injected = Some(digest_world(world));
+            }
+        })
+        .unwrap();
+    assert_eq!(calls, vec![0, 1, 2, 3, 4]);
+    let injected = injected.unwrap();
+    let divergence = report.divergence.expect("divergence");
+    assert_eq!(divergence.frame, 4);
+    assert_eq!(divergence.expected, digests[4]);
+    assert_eq!(divergence.actual, injected);
+    assert_ne!(report.final_digest, digests[4]);
+    assert_eq!(report.frames_played, 4);
+    assert_eq!(report.final_digest, injected);
+}
+
+#[test]
+fn new_validates_dt_and_rejects_worlds_whose_text_cannot_be_reloaded() {
+    let world = build_world();
+    match ReplayRecorder::new(&world, 0) {
+        Err(ReplayError::ZeroDt) => {}
+        other => panic!("expected ZeroDt, got {other:?}"),
+    }
+    assert_eq!(
+        ReplayError::ZeroDt.to_string(),
+        "dt_ns must be greater than zero"
+    );
+
+    match ReplayRecorder::new(&world, MAX_DT_NS + 1) {
+        Err(ReplayError::LimitExceeded {
+            what: "dt_ns",
+            value,
+            max,
+        }) => {
+            assert_eq!(value, MAX_DT_NS + 1);
+            assert_eq!(max, MAX_DT_NS);
+        }
+        other => panic!("expected dt limit, got {other:?}"),
+    }
+
+    // The maximum accepted step is stored verbatim.
+    let recorder = ReplayRecorder::new(&world, MAX_DT_NS).unwrap();
+    let replay = recorder.finish();
+    assert_eq!(replay.dt_ns(), MAX_DT_NS);
+
+    // Zone 0 cannot be written to scene text, so recording from such a world is
+    // refused up front instead of failing a later rollback or playback.
+    let mut zero_zone = World::new(2_000);
+    zero_zone.zone_mut(0);
+    match ReplayRecorder::new(&zero_zone, DT) {
+        Err(ReplayError::Scene(_)) => {}
+        other => panic!("expected Scene error, got {other:?}"),
+    }
+    let mut spawned_in_zero = World::new(2_000);
+    spawned_in_zero.spawn(0, trit_world::Aabb::new([0, 0, 0], [10, 10, 10]), [0; 3], 1);
+    assert!(matches!(
+        ReplayRecorder::new(&spawned_in_zero, DT),
+        Err(ReplayError::Scene(_))
+    ));
+
+    // A world restored from scene text is always a valid recording start.
+    let restored = World::from_scene_text(&world.to_scene_text()).unwrap();
+    let replay = ReplayRecorder::new(&restored, DT).unwrap().finish();
+    assert_eq!(replay.initial_digest(), digest_world(&world));
+}

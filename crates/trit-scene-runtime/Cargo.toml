@@ -1,0 +1,15 @@
+[package]
+name = "trit-scene-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Deterministic fixed-step schedule, systems, queries, resources, events and timers for generic scenes"
+
+[dependencies]
+trit-scene = { path = "../trit-scene" }
+
+[dev-dependencies]
+trit-anim = { path = "../trit-anim" }

@@ -1,0 +1,13 @@
+[package]
+name = "trit-link"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Layer L3: authoritative commands, snapshots and a versioned wire protocol"
+
+[dependencies]
+trit-kernel = { workspace = true }
+trit-world = { path = "../trit-world" }

@@ -24,6 +24,10 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # trit-qa 的 golden / 迁移 / 确定性 fuzz / 超时预算冒烟先单独跑一遍：失败时一眼看出是质量基线，
+      # 而不是某个引擎 crate；下面的 workspace 全量测试还会再覆盖一遍。
+      - name: Quality (trit-qa)
+        run: cargo test -p trit-qa
       - name: Tests
         run: cargo test --workspace
       # crc-hw 默认开；这一趟保证 slicing-by-8 那条路径也真的被编译和执行到。
@@ -32,6 +36,40 @@ jobs:
       # 冷层 SQLite 是 feature-gated：上面两趟根本不编译它。
       - name: Tests (SQLite cold layer)
         run: cargo test --workspace --features trit-store/sqlite
+
+  quality:
+    name: Quality · trit-qa golden + fuzz + budget
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_DIR: target
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy (trit-qa)
+        run: cargo clippy -p trit-qa --all-targets -- -D warnings
+      - name: Tests (trit-qa golden + migration + fuzz + soak + bench smoke)
+        run: cargo test -p trit-qa
+      # 预算本身是“灾难性回归”护栏（见 docs/QUALITY.md），CI 共享 runner 抖动大，放宽 2 倍再卡。
+      # 只在 release 下跑：debug 数字不具代表性（本地可 `--budget-scale` 或直接跑 debug 冒烟）。
+      - name: Bench (trit-qa release, enforced budget)
+        run: cargo run -p trit-qa --release --example quality_bench -- --enforce-budget --budget-scale 2
+      # 真实 cargo-fuzz/libFuzzer 目标（fuzz/ 独立 workspace）：需要 nightly + rust-src + Linux clang/gcc 工具链。
+      # 5 个目标各跑 1000 次，覆盖场景/动画文本、场景 wire 帧与 TRITNCD1、容器迁移、cook/asset 文本与内置 importer。
+      - name: Install nightly toolchain (fuzz)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Fuzz smoke (libFuzzer, 5 targets x 1000 runs)
+        run: |
+          for target in scene_text anim_text wire_frames data_containers assets_cook; do
+            cargo fuzz run "$target" -- -runs=1000
+          done
 
   windows:
     name: Windows · 换行与整数算术的第二双眼睛
@@ -46,7 +84,28 @@ jobs:
           components: rustfmt
       # 两条结论只在 Windows 上成立，所以这里必须有：
       #   1. checkout 出来的换行由 .gitattributes 决定，fmt 在 Windows 上也要干净；
+      #      质量基线的 golden fixtures 同样是 LF（`* text=auto eol=lf`），trit-qa 在
+      #      `cargo test --workspace` 里逐字节比对，换行漂移会当场失败；
       #   2. 引擎的检测与响应是整数毫米算术，跨平台必须逐位相同（§5.37、§5.38）。
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Tests
+        run: cargo test --workspace
+
+  macos:
+    name: macOS · 跨平台 golden 与工作区测试
+    runs-on: macos-latest
+    env:
+      # D: 盘在 runner 上不存在；与 linux/windows 一样覆盖成常规 ./target。
+      CARGO_TARGET_DIR: target
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      # engine workspace 不依赖 lssmj（那是别的适配层）；trit-secure / trit-nat / trit-wasm 的
+      # crates.io 依赖由 runner 直接拉取。trit-qa 的 golden / 迁移 / fuzz 只用 std 与内部 crate，
+      # 临时目录走 std::env::temp_dir()，Windows 专属的 D:/E: 路径不出现在测试里。
       - name: Format
         run: cargo fmt --all -- --check
       - name: Tests

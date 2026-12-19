@@ -29,7 +29,14 @@ use std::collections::{BTreeSet, VecDeque};
 
 pub use lssmj_view::{InputEvent, InputKind, PointerSample};
 
+mod actions;
+mod bindings;
 mod record;
+pub use actions::{ActionMap, ActionState, InputState, KeyConflict};
+pub use bindings::{
+    BindingsError, BindingsIoError, BINDINGS_HEADER, MAX_ACTIONS, MAX_AXES, MAX_BINDINGS_BYTES,
+    MAX_BINDING_NAME_LEN, MAX_KEYS_PER_BINDING,
+};
 pub use record::{Record, RecordError, RecordedFrame, Replay};
 
 /// Everything one frame's worth of devices produced.
@@ -121,9 +128,10 @@ impl InputSource for NullInput {
 
 /// A timestamped script of events and pointer deltas.
 ///
-/// Deterministic by construction: whatever is pushed with `at_ns <= now_ns`
-/// comes out of the next poll, in order, and nothing else does. This is the
-/// source used by replays and by the input-layering tests.
+/// Retained reports with `at_ns <= now_ns` come out of the next poll in timestamp
+/// order, with insertion order preserved for ties within each channel. Reports
+/// may be pushed out of order; overflow drops the earliest timestamp first.
+/// This is the source used by replays and by the input-layering tests.
 #[derive(Clone, Debug)]
 pub struct QueueInput {
     events: VecDeque<(u64, InputEvent)>,
@@ -149,7 +157,7 @@ impl QueueInput {
         Self::with_capacity(1_024)
     }
 
-    /// A queue with an explicit bound, in reports per channel.
+    /// A queue with an explicit bound per channel, clamped to at least one.
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             events: VecDeque::new(),
@@ -162,35 +170,49 @@ impl QueueInput {
         }
     }
 
-    /// Queue one event at `at_ns`.
+    /// Queue an event in timestamp order, preserving insertion order for ties.
     pub fn push_event(&mut self, at_ns: u64, event: InputEvent) {
-        if self.events.len() >= self.capacity {
+        let index = self.events.partition_point(|(at, _)| *at <= at_ns);
+        self.events.insert(index, (at_ns, event));
+        if self.events.len() > self.capacity {
             self.events.pop_front();
             self.dropped += 1;
         }
-        self.events.push_back((at_ns, event));
     }
 
     /// Queue a key going down or up at `at_ns`.
     ///
-    /// The state is applied in time order at the next poll; the frame then
-    /// carries the complete set of keys held, not just the change.
+    /// Changes apply in timestamp order, with insertion order for ties; the
+    /// frame carries the complete held snapshot, not just the change.
     pub fn push_key(&mut self, at_ns: u64, key: u32, down: bool) {
-        if self.key_changes.len() >= self.capacity {
+        let index = self.key_changes.partition_point(|(at, _, _)| *at <= at_ns);
+        self.key_changes.insert(index, (at_ns, key, down));
+        if self.key_changes.len() > self.capacity {
             self.key_changes.pop_front();
             self.dropped += 1;
         }
-        self.key_changes.push_back((at_ns, key, down));
     }
 
-    /// Queue one pointer delta at `at_ns` (a 1 kHz device pushes ~8 per frame).
+    /// Queue a pointer delta in timestamp order, with insertion order for ties.
     pub fn push_pointer(&mut self, at_ns: u64, dx_px: f32, dy_px: f32) {
-        if self.pointers.len() >= self.capacity {
+        let index = self.pointers.partition_point(|(at, _)| *at <= at_ns);
+        self.pointers
+            .insert(index, (at_ns, PointerSample::new(at_ns, dx_px, dy_px)));
+        if self.pointers.len() > self.capacity {
             self.pointers.pop_front();
             self.dropped += 1;
         }
-        self.pointers
-            .push_back((at_ns, PointerSample::new(at_ns, dx_px, dy_px)));
+    }
+
+    /// Discard queued reports and held keys, for example on focus loss.
+    ///
+    /// Diagnostic counters are retained; discarded reports do not count as
+    /// overflow. The next poll has no held keys unless new presses arrive.
+    pub fn reset(&mut self) {
+        self.events.clear();
+        self.pointers.clear();
+        self.key_changes.clear();
+        self.keys.clear();
     }
 
     /// Reports still waiting for a poll.
@@ -359,5 +381,140 @@ mod tests {
         q.push_key(20, 87, false);
         let released = q.poll(20);
         assert_eq!(released.held, vec![65]);
+    }
+
+    #[test]
+    fn unordered_events_are_sorted_with_stable_ties_even_after_a_poll() {
+        let mut q = QueueInput::new();
+        for (at, id) in [(50, 5), (10, 1), (30, 3), (30, 4), (20, 2)] {
+            q.push_event(at, key(id));
+        }
+        assert_eq!(q.poll(25).events, vec![key(1), key(2)]);
+        assert_eq!(q.len(), 3);
+        q.push_event(30, key(6));
+        q.push_event(5, key(0));
+        assert_eq!(q.poll(30).events, vec![key(0), key(3), key(4), key(6)]);
+        assert_eq!(q.poll(50).events, vec![key(5)]);
+        assert!(q.poll(50).is_empty());
+    }
+
+    #[test]
+    fn unordered_key_changes_apply_in_time_order_with_stable_ties() {
+        let mut q = QueueInput::new();
+        q.push_key(30, 87, false);
+        q.push_key(10, 87, true);
+        q.push_key(20, 87, false);
+        q.push_key(20, 87, true);
+        q.push_key(20, 65, true);
+        q.push_key(20, 65, false);
+        assert!(q.poll(9).held.is_empty());
+        assert_eq!(q.poll(10).held, vec![87]);
+        assert_eq!(q.poll(20).held, vec![87], "last same-time change wins");
+        assert_eq!(q.len(), 1);
+        assert!(q.poll(30).held.is_empty());
+    }
+
+    #[test]
+    fn unordered_pointer_reports_fold_only_due_motion() {
+        let mut q = QueueInput::new();
+        q.push_pointer(30, 3.0, -3.0);
+        q.push_pointer(10, 1.0, -1.0);
+        q.push_pointer(20, 2.0, -2.0);
+        assert!(q.poll(9).pointer.is_none());
+        assert_eq!(q.poll(15).pointer, Some(PointerSample::new(10, 1.0, -1.0)));
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.poll(30).pointer, Some(PointerSample::new(30, 5.0, -5.0)));
+        assert_eq!(q.folded(), 3);
+        assert!(q.poll(30).pointer.is_none());
+    }
+
+    #[test]
+    fn pointer_folding_preserves_time_order_and_same_time_insertion_order() {
+        let mut q = QueueInput::new();
+        q.push_pointer(20, -1.0e20, 0.0);
+        q.push_pointer(10, 1.0e20, 0.0);
+        q.push_pointer(20, 1.0, 0.0);
+        assert_eq!(q.poll(20).pointer, Some(PointerSample::new(20, 1.0, 0.0)));
+    }
+
+    #[test]
+    fn capacity_drops_earliest_timestamp_in_every_channel_including_new_reports() {
+        let mut q = QueueInput::with_capacity(2);
+        for at in [30, 10, 20, 5] {
+            q.push_event(at, key(at));
+            q.push_pointer(at, at as f32, 0.0);
+            q.push_key(at, at as u32, true);
+        }
+        assert_eq!(q.len(), 6, "capacity is per channel");
+        assert_eq!(q.dropped(), 6);
+        let first = q.poll(25);
+        assert_eq!(first.events, vec![key(20)]);
+        assert_eq!(first.pointer, Some(PointerSample::new(20, 20.0, 0.0)));
+        assert_eq!(first.held, vec![20]);
+        assert_eq!(first.dropped, 6);
+        assert_eq!(q.len(), 3);
+        let last = q.poll(30);
+        assert_eq!(last.events, vec![key(30)]);
+        assert_eq!(last.pointer, Some(PointerSample::new(30, 30.0, 0.0)));
+        assert_eq!(last.held, vec![20, 30]);
+        assert_eq!(last.dropped, 6, "diagnostics stay cumulative");
+        assert_eq!(q.folded(), 2);
+    }
+
+    #[test]
+    fn capacity_drops_oldest_insertion_when_timestamps_tie() {
+        let mut q = QueueInput::with_capacity(2);
+        for id in [1, 2, 3] {
+            q.push_event(0, key(id));
+            q.push_pointer(0, id as f32, 0.0);
+            q.push_key(0, id as u32, true);
+        }
+        let frame = q.poll(0);
+        assert_eq!(frame.events, vec![key(2), key(3)]);
+        assert_eq!(frame.pointer, Some(PointerSample::new(0, 5.0, 0.0)));
+        assert_eq!(frame.held, vec![2, 3]);
+        assert_eq!(frame.dropped, 3);
+    }
+
+    #[test]
+    fn reset_discards_all_channels_and_held_keys_but_keeps_diagnostics() {
+        let mut q = QueueInput::with_capacity(1);
+        q.push_event(1, key(1));
+        q.push_event(2, key(2));
+        q.push_key(0, 87, true);
+        q.push_pointer(0, 1.0, 0.0);
+        assert_eq!(q.poll(0).held, vec![87]);
+        q.push_key(100, 38, true);
+        q.push_pointer(100, 2.0, 0.0);
+        assert_eq!(q.len(), 3);
+        q.reset();
+        assert!(q.is_empty());
+        assert_eq!(q.folded(), 1);
+        assert_eq!(q.dropped(), 1);
+        assert_eq!(
+            q.poll(1_000),
+            InputFrame {
+                dropped: 1,
+                ..InputFrame::none()
+            }
+        );
+        q.reset();
+        q.push_key(1_001, 87, true);
+        assert_eq!(q.poll(1_001).held, vec![87], "new input works after reset");
+    }
+
+    #[test]
+    fn timestamps_at_u64_max_do_not_wrap_or_block_earlier_reports() {
+        let mut q = QueueInput::with_capacity(0);
+        q.push_event(u64::MAX, key(2));
+        q.push_event(0, key(1));
+        q.push_pointer(u64::MAX, 1.0, 0.0);
+        q.push_key(u64::MAX, 87, true);
+        assert_eq!(q.dropped(), 1, "zero capacity is clamped to one");
+        assert!(q.poll(u64::MAX - 1).is_empty());
+        let frame = q.poll(u64::MAX);
+        assert_eq!(frame.events, vec![key(2)]);
+        assert_eq!(frame.pointer, Some(PointerSample::new(u64::MAX, 1.0, 0.0)));
+        assert_eq!(frame.held, vec![87]);
     }
 }

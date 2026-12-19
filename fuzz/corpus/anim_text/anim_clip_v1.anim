@@ -1,0 +1,40 @@
+trit-anim-clip 1
+name "hero_attack \"v1\""
+duration_ns 2000000000
+track 2 translation
+key 0 smoothstep vec3i(0,0,0)
+key 1000000000 easeinout vec3i(1500,0,0)
+key 2000000000 linear vec3i(1500,800,-250)
+end
+track 2 rotation
+key 0 linear quat(0,0,0,1073741824)
+key 2000000000 linear quat(0,0,759250125,759250125)
+end
+track 2 scale
+key 0 easeout scale(65536,65536,65536)
+key 2000000000 linear scale(131072,131072,131072)
+end
+track 2 component:game.health
+key 0 step int:100
+key 1500000000 linear int:40
+key 2000000000 linear int:100
+end
+track 4 translation
+key 0 linear vec3i(10,20,30)
+key 2000000000 easein vec3i(-10,60,30)
+end
+track 4 component:item.damage
+key 0 linear int:42
+key 2000000000 linear int:99
+end
+track 4 component:item.enabled
+key 0 step bool:false
+key 1000000000 linear bool:true
+end
+track 4 component:label.title
+key 0 step text:"剑 \"alpha\""
+key 2000000000 linear text:"剑 \"omega\""
+end
+marker 0 "start \"起\""
+marker 1000000000 "mid"
+marker 2000000000 "end"
