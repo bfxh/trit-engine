@@ -10,11 +10,11 @@ description = "D-03 view adapter: engine -> LSSMJ lssmj-view contract and golden
 
 [dependencies]
 trit-kernel = { workspace = true }
-# Pinned to LSSMJ main merge 7a48c4d (includes lssmj-view-v2.0.0 at 35fc345 plus the
+# Pinned to LSSMJ main merge 598da41 (includes lssmj-view-v2.0.0 at 35fc345 plus the
 # studio runtime crates). view-api/2 adds optional
 # `InstanceView::rotation` / `prev_rotation` unit quaternions on top of the v1
 # exact-shape slot; `flags` hints remain as a legacy fallback. Tag is mutable;
 # rev is the immutable pin. Do not replace with a machine-local path.
 # LSSMJ 是公开仓库，所以走 https：CI 与任何新机器都能匿名拉取，不需要 SSH 私钥、host key 或 deploy key。
 # 本机若全局配了 url."git@github.com:".insteadOf = https://github.com/，git 会把它改回 ssh，同样可用。
-lssmj-view = { git = "https://github.com/bfxh/LSSMJ.git", rev = "7a48c4d5fefd1c28f98a0001e2280a7a2d82f188" }
+lssmj-view = { git = "https://github.com/bfxh/LSSMJ.git", rev = "598da419e7c5649e8a74206b5b697f9f9108221a" }

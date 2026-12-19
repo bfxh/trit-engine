@@ -11,4 +11,4 @@ description = "Layer L1: the device side of input — samples in, one frame out,
 [dependencies]
 # Same pinned contract crate the view adapter uses: `InputEvent` and
 # `PointerSample` are the wire types, shared rather than redefined.
-lssmj-view = { git = "https://github.com/bfxh/LSSMJ.git", rev = "7a48c4d5fefd1c28f98a0001e2280a7a2d82f188" }
+lssmj-view = { git = "https://github.com/bfxh/LSSMJ.git", rev = "598da419e7c5649e8a74206b5b697f9f9108221a" }
