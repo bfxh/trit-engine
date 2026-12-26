@@ -28,6 +28,7 @@ use std::collections::HashMap;
 
 mod body_math;
 mod events;
+mod fields;
 mod level_pack;
 mod platform;
 mod scene_file;
@@ -54,6 +55,7 @@ use self::events::*;
 pub use self::events::{
     ContactEvent, ContactPhase, StaticSweep, Trigger, TriggerEvent, TriggerPhase, WorldStats,
 };
+pub use self::fields::{FieldKind, FieldSpec, WorldField};
 use self::platform::*;
 pub use self::platform::{Platform, StuckBody, RIDE_SKIN_MM};
 pub use self::set::{SetStats, WorldSet};

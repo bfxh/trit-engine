@@ -20,6 +20,13 @@
   - `per_level_rounding_drifts`：逐级舍入会漂移（两个半毫米分别舍入成 2 mm，合并舍入是 1 mm）——单次舍入的直接理由；
   - `i64_min_is_in_range` / `i64_max_is_in_range` / `two_pow_63_is_out_of_range`：`round_to_i64` 的半开区间 `[-2^63, 2^63)`，`2^63`（即 `i64::MAX as f64` 的值）被拒绝而不是饱和。
 
+- 力场内核（第 108 轮，`TritEngine/FieldKernel.lean`，对应 `crates/trit-physics/src/field.rs`）：
+  - `drag_step_blend`：半隐式风阻一步 `v' = v + dt·k(u−v)/(1+k·dt)` 等于凸组合 `(1−s)·v + s·u`，其中 `s = dt·k/(1+dt·k)`；
+  - `drag_weight_bounds` / `drag_step_bounds`：`s ∈ [0,1]`，一步后的速度仍落在 `[v, u]` 区间内（不会冲过风速）；
+  - `drag_gap_factor` / `drag_gap_factor_bounds` / `drag_closes_gap`：速度差按 `1/(1+k·dt) ∈ [0,1]` 收缩；
+  - `drag_zero_coeff` / `drag_no_change_at_wind`：阻力为 0 是恒等；已经在风速上的物体不再被推动；
+  - 软化重力、浮力、风场的公式与界见 `Gravity.lean` / `NsWind.lean`（`softGrav_norm_bound`、`clamp_vec_bounds`、`buoyancy_restoring_direction`、`wind_at_component_bounds` 等），Rust 采样器的单测按这些界逐条断言。
+
 以上定理都在各自文件末尾 `#print axioms` 自检，只依赖 `propext` / `Classical.choice` / `Quot.sound`（或零公理），没有 `sorry`。
 
 ## 未验证

@@ -9,6 +9,9 @@ impl World {
         // integrates it, or every lift starts with the body one delta inside the
         // floor and the step spends itself depenetrating.
         let support_before = self.advance_platforms(dt_ns);
+        // Force fields adjust velocities once per tick before the solver moves
+        // anything; with no active field this is a no-op.
+        self.apply_fields(dt_ns);
         // The edits made since the previous tick become this tick's record, the
         // same one-tick shape contacts use: a tick that saw no edits reports none.
         self.static_sweeps = std::mem::take(&mut self.pending_sweeps);

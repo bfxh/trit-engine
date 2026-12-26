@@ -110,6 +110,10 @@ pub struct World {
     /// Only platforms get an entry. A hand-moved door is a teleport and must not
     /// be smeared across the frame; a platform's motion is animation.
     pub(super) static_prev: HashMap<u64, Aabb>,
+    /// Deterministic integer force fields (runtime state, see ields.rs).
+    pub(super) fields: Vec<crate::fields::WorldField>,
+    /// Next field id handed out by World::add_field.
+    pub(super) next_field: u64,
 }
 
 /// One scene: statics, bodies, broad phase.

@@ -16,6 +16,10 @@
 //! - **Solver**: semi-implicit Euler integration with sequential impulses,
 //!   accumulated normal impulses, Coulomb friction on two tangents, restitution
 //!   above a threshold and Baumgarte position correction with penetration slop.
+//! - **Force fields**: optional [`ForceField`]s (softened point gravity,
+//!   stratified buoyancy, a boundary-layer/tornado wind field with implicit
+//!   drag, and box-shaped intervention volumes) are sampled once per dynamic
+//!   body per step; with no fields the step is unchanged.
 //! - **Determinism**: contacts are generated in ascending body-index order and
 //!   every iteration runs in a fixed order, so identical inputs produce
 //!   bit-identical state on every platform.
@@ -47,11 +51,13 @@
 
 mod body;
 mod collide;
+mod field;
 mod math;
 mod shape;
 mod world;
 
 pub use body::{BodyDesc, BodyKind, RigidBody};
+pub use field::{FieldId, FieldKind, ForceField, WindParams};
 pub use math::{Quat, Vec3};
 pub use shape::Shape;
 pub use world::{

@@ -3,6 +3,7 @@
 
 use crate::body::{BodyDesc, RigidBody};
 use crate::collide::{collide_pair, ContactCandidate};
+use crate::field::{FieldId, ForceField};
 use crate::math::{add, cross, dot, is_finite3, normalize_or, scale, sub, Vec3};
 use crate::shape::Shape;
 
@@ -116,6 +117,7 @@ struct SolverManifold {
 pub struct PhysicsWorld {
     bodies: Vec<RigidBody>,
     gravity: Vec3,
+    fields: Vec<ForceField>,
     config: SolverConfig,
     contacts: Vec<ContactManifold>,
     step_index: u64,
@@ -131,6 +133,7 @@ impl PhysicsWorld {
             } else {
                 [0.0, -9.81, 0.0]
             },
+            fields: Vec::new(),
             config: SolverConfig::default(),
             contacts: Vec::new(),
             step_index: 0,
@@ -162,6 +165,44 @@ impl PhysicsWorld {
     /// Mutable solver tuning parameters.
     pub fn config_mut(&mut self) -> &mut SolverConfig {
         &mut self.config
+    }
+
+    /// Adds a force field and returns its stable handle.
+    ///
+    /// Fields are sampled in ascending id order once per dynamic body per
+    /// step, before velocity integration; a disabled field is skipped.
+    pub fn add_field(&mut self, field: ForceField) -> FieldId {
+        let id = FieldId(self.fields.len());
+        self.fields.push(field);
+        id
+    }
+
+    /// Replaces an existing field's parameters (including its enabled flag).
+    ///
+    /// Returns `false` for an out-of-range handle.
+    pub fn set_field(&mut self, id: FieldId, field: ForceField) -> bool {
+        match self.fields.get_mut(id.0) {
+            Some(slot) => {
+                *slot = field;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Removes every field; ids restart at zero after this call.
+    pub fn clear_fields(&mut self) {
+        self.fields.clear();
+    }
+
+    /// All fields in id order.
+    pub fn fields(&self) -> &[ForceField] {
+        &self.fields
+    }
+
+    /// Immutable field access.
+    pub fn field(&self, id: FieldId) -> Option<&ForceField> {
+        self.fields.get(id.0)
     }
 
     /// Adds a body and returns its stable handle.
@@ -256,15 +297,35 @@ impl PhysicsWorld {
             };
         }
 
-        // 1. External forces, gravity and damping update velocities.
+        // 1. Force fields: sampled in ascending body index, then field id
+        //    order, and added as central forces for this step's integration.
+        if !self.fields.is_empty() {
+            for body in &mut self.bodies {
+                if !body.is_dynamic() {
+                    continue;
+                }
+                let position = body.position();
+                let velocity = body.linear_velocity();
+                let mut accel = [0.0; 3];
+                for field in &self.fields {
+                    let sampled = field.sample(position, velocity, dt);
+                    accel = add(accel, sampled);
+                }
+                if accel != [0.0; 3] && is_finite3(accel) {
+                    body.apply_central_force(scale(accel, body.mass()));
+                }
+            }
+        }
+
+        // 2. External forces, gravity and damping update velocities.
         for body in &mut self.bodies {
             body.integrate_velocities(self.gravity, dt);
         }
 
-        // 2. Broad phase (AABB overlap, ascending index pairs) + narrow phase.
+        // 3. Broad phase (AABB overlap, ascending index pairs) + narrow phase.
         let mut manifolds = self.detect_contacts();
 
-        // 3. Sequential impulse solver.
+        // 4. Sequential impulse solver.
         let iterations = self.config.velocity_iterations.max(1);
         for _ in 0..iterations {
             for manifold in &mut manifolds {
@@ -272,7 +333,7 @@ impl PhysicsWorld {
             }
         }
 
-        // 4. Publish solved contacts.
+        // 5. Publish solved contacts.
         self.contacts = manifolds
             .iter()
             .map(|manifold| ContactManifold {
@@ -296,12 +357,12 @@ impl PhysicsWorld {
             })
             .collect();
 
-        // 5. Integrate positions and orientations with solved velocities.
+        // 6. Integrate positions and orientations with solved velocities.
         for body in &mut self.bodies {
             body.integrate_position(dt);
         }
 
-        // 6. Split-impulse position correction: push remaining overlap out
+        // 7. Split-impulse position correction: push remaining overlap out
         //    without injecting energy into linear/angular velocities.
         let position_iterations = self.config.position_iterations;
         let correction = self.config.position_correction.clamp(0.0, 1.0);

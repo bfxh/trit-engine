@@ -104,6 +104,8 @@ impl World {
             static_assets: HashMap::new(),
             static_rolling_grips: HashMap::new(),
             static_prev: HashMap::new(),
+            fields: Vec::new(),
+            next_field: 1,
         }
     }
 
