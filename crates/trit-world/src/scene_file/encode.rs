@@ -1,0 +1,147 @@
+//! World text encoding (`write_world_lines`).
+//!
+//! Split out of `scene_file.rs` in round 107; same code, own module.
+
+use super::*;
+
+pub(super) fn write_world_lines(world: &World, out: &mut String) {
+    let _ = writeln!(out, "cell_mm {}", world.cell_mm);
+    let _ = writeln!(out, "ticks {}", world.ticks);
+    let _ = writeln!(
+        out,
+        "next {} {} {}",
+        world.next_body, world.next_static, world.next_trigger
+    );
+
+    let mut zone_ids: Vec<u64> = world.zones().iter().map(|zone| zone.id()).collect();
+    zone_ids.sort_unstable();
+    for zone in zone_ids {
+        let _ = writeln!(out, "zone {zone}");
+    }
+
+    let mut bodies: Vec<(u64, &Body)> = world
+        .zones()
+        .iter()
+        .flat_map(|zone| zone.bodies().iter().map(|body| (zone.id(), body)))
+        .collect();
+    bodies.sort_unstable_by_key(|(zone, body)| (*zone, body.id));
+    for (zone, body) in bodies {
+        let shape = match body.shape {
+            Shape::Box => "box".to_string(),
+            Shape::Capsule(capsule) if capsule.half_height_mm == 0 => {
+                format!("sphere:{}", capsule.radius_mm)
+            }
+            Shape::Capsule(capsule) => {
+                format!("capsule:{}:{}", capsule.radius_mm, capsule.half_height_mm)
+            }
+        };
+        let spin = format!(
+            "spin:{}:{}:{}",
+            body.angular_velocity_mrad_s[0],
+            body.angular_velocity_mrad_s[1],
+            body.angular_velocity_mrad_s[2]
+        );
+        let quat = format!(
+            "quat:{}:{}:{}:{}",
+            body.orientation_q30[0],
+            body.orientation_q30[1],
+            body.orientation_q30[2],
+            body.orientation_q30[3]
+        );
+        let _ = writeln!(
+            out,
+            "body {zone} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {shape} {spin} {quat}",
+            body.id,
+            body.half_mm[0],
+            body.half_mm[1],
+            body.half_mm[2],
+            body.center_mm[0],
+            body.center_mm[1],
+            body.center_mm[2],
+            body.prev_center_mm[0],
+            body.prev_center_mm[1],
+            body.prev_center_mm[2],
+            body.velocity_mm_s[0],
+            body.velocity_mm_s[1],
+            body.velocity_mm_s[2],
+            body.mass,
+            body.layer,
+            body.mask,
+            body.stuck_ticks,
+            body.asset
+        );
+    }
+
+    let mut statics: Vec<(u64, &StaticBox)> = world
+        .zones()
+        .iter()
+        .flat_map(|zone| zone.statics().iter().map(|wall| (zone.id(), wall)))
+        .collect();
+    statics.sort_unstable_by_key(|(zone, wall)| (*zone, wall.id()));
+    for (zone, wall) in statics {
+        let aabb = wall.aabb();
+        let shape = match wall.shape() {
+            Shape::Box => "box".to_string(),
+            Shape::Capsule(capsule) => {
+                format!("capsule:{}:{}", capsule.radius_mm, capsule.half_height_mm)
+            }
+        };
+        let _ = writeln!(
+            out,
+            "static {zone} {} {} {} {} {} {} {} {} {} {} {shape} grip:{}",
+            wall.id(),
+            aabb.min[0],
+            aabb.min[1],
+            aabb.min[2],
+            aabb.max[0],
+            aabb.max[1],
+            aabb.max[2],
+            wall.layer(),
+            wall.mask(),
+            world.static_asset(wall.id()).unwrap_or(0),
+            world.static_rolling_grip_value(wall.id())
+        );
+    }
+
+    let mut platforms: Vec<&Platform> = world.platforms.values().collect();
+    platforms.sort_unstable_by_key(|platform| platform.id);
+    for platform in platforms {
+        let _ = writeln!(
+            out,
+            "platform {} {} {} {} {} friction:{} grip:{}",
+            platform.zone,
+            platform.id,
+            platform.velocity_mm_s[0],
+            platform.velocity_mm_s[1],
+            platform.velocity_mm_s[2],
+            platform.friction_permille,
+            platform.rolling_grip_permille
+        );
+    }
+
+    let mut triggers: Vec<&Trigger> = world.triggers().iter().collect();
+    triggers.sort_unstable_by_key(|trigger| trigger.id);
+    for trigger in triggers {
+        let _ = writeln!(
+            out,
+            "trigger {} {} {} {} {} {} {} {}",
+            trigger.zone,
+            trigger.id,
+            trigger.aabb.min[0],
+            trigger.aabb.min[1],
+            trigger.aabb.min[2],
+            trigger.aabb.max[0],
+            trigger.aabb.max[1],
+            trigger.aabb.max[2]
+        );
+    }
+
+    for (zone, aabb) in world.bounds_all() {
+        let _ = writeln!(
+            out,
+            "bounds {zone} {} {} {} {} {} {}",
+            aabb.min[0], aabb.min[1], aabb.min[2], aabb.max[0], aabb.max[1], aabb.max[2]
+        );
+    }
+    let _ = writeln!(out, "end");
+}
