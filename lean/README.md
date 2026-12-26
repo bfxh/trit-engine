@@ -39,6 +39,10 @@
   - 弹簧（`F = k·extension − c·vrel`）：`spring_zero_at_rest`（静止在 rest 长度时无冲量）、`spring_stretched_pulls_together`（拉伸时张力为正，a 被拉向 b）、`spring_compressed_pushes_apart`（压缩时张力为负，两体被推开）、`spring_damping_opposes_approach`（rest 长度下靠近时阻尼给负张力）、`spring_momentum_preserved`（等大反向冲量按质量除后总动量不变）。
   - 未建模：`isqrt` 精确性、`i128` 截断与饱和（由 Rust 单测断言整数界）。
 
+- 接触求解器内核（第 113 轮，`TritEngine/ContactKernel.lean`，对应 `crates/trit-physics/src/world/solver.rs`）：
+  - Split-impulse 位置修正（精确有理数模型）：`split_push_lands_at_slop`（`0 ≤ c ≤ 1` 时推力后的穿透落在 `[slop, pen]`，不过冲不加深）、`split_push_zero_at_slop`（`pen = slop` 时推力为零）、`split_push_com`（按逆质量 `ia/ib` 分配冲量，质量加权中心 `xa/ia + xb/ib` 不变）、`split_push_fixed_a` / `split_push_fixed_b`（一端逆质量为零时该端不动，另一端恰好移动 `excess·correction`）；
+  - 速度求解：`normal_impulse_nonneg`（`max(0, old+lambda)` 非负）、`normal_impulse_positive`（已非负时夹取不改变值）、`warm_tangent_within_cone`（warm start 重放的摩擦冲量夹在 `[-μ·jn, μ·jn]` 内）、`restitution_bias_nonneg`（撞击速度超过阈值时恢复偏置 `-e·vn0 ≥ 0`）。
+  - 未建模：四元数角项、`f64` 舍入与 `effective_mass` 的 `1e-12` 下限（由 Rust 单测断言）。
 以上定理都在各自文件末尾 `#print axioms` 自检，只依赖 `propext` / `Classical.choice` / `Quot.sound`（或零公理），没有 `sorry`。
 
 ## 未验证

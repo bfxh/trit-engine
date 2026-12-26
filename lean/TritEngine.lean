@@ -11,3 +11,4 @@ import TritEngine.Rounding
 import TritEngine.FieldKernel
 import TritEngine.IntegerFields
 import TritEngine.JointKernel
+import TritEngine.ContactKernel

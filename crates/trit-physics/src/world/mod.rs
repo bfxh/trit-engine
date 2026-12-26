@@ -1,17 +1,31 @@
 //! Physics world: broad phase, sequential-impulse contact solver and
 //! integration.
+//!
+//! The implementation is split by responsibility into child modules:
+//! [`broad_phase`] (sweep-and-prune candidate pairs), [`detect`] (narrow phase
+//! and solver-manifold construction), [`solver`] (warm starting, velocity
+//! iterations and the nonlinear split-impulse position pass), [`islands`]
+//! (union-find islands for sleeping) and [`ccd`] (adaptive sub-step count).
+
+mod broad_phase;
+mod ccd;
+mod detect;
+mod islands;
+mod solver;
 
 use crate::body::{BodyDesc, RigidBody};
-use crate::collide::{collide_pair, ContactCandidate};
 use crate::field::{FieldId, ForceField};
 use crate::joint::{
     hinge_angle_of, solve_hinge_actuators, solve_joint_positions, solve_joint_velocities,
     solve_springs, Joint, JointId, JointKind, JointSettings, JointSolveState,
 };
-use crate::math::{
-    add, cross, dot, is_finite3, length, length_sq, normalize_or, scale, sub, Quat, Vec3,
-};
+use crate::math::{add, dot, is_finite3, length_sq, scale, Vec3};
 use crate::shape::Shape;
+
+use self::ccd::ccd_substeps_for;
+use self::detect::detect_contacts;
+use self::islands::island_roots;
+use self::solver::{solve_contact_positions, solve_manifold, warm_start_manifolds};
 
 /// Handle to a body inside a [`PhysicsWorld`]. Indices are stable; bodies are
 /// not removed automatically.
@@ -153,6 +167,7 @@ pub struct StepStats {
     pub sleeping_bodies: usize,
 }
 
+/// One contact point as the solver sees it.
 struct SolverPoint {
     position: Vec3,
     penetration: f64,
@@ -609,7 +624,7 @@ impl PhysicsWorld {
                 ..StepStats::default()
             };
         }
-        let substeps = self.ccd_substeps(dt);
+        let substeps = ccd_substeps_for(self, dt);
         if substeps <= 1 {
             let mut stats = self.step_once(dt);
             stats.substeps = 1;
@@ -628,44 +643,6 @@ impl PhysicsWorld {
             total.broken_joints += stats.broken_joints;
         }
         total
-    }
-
-    /// How many equal sub-steps [`PhysicsWorld::step`] should run for `dt`.
-    ///
-    /// One when CCD is off or no dynamic body is fast enough to move more
-    /// than `ccd_fraction` of its smallest feature in `dt`; otherwise the
-    /// largest ratio needed by any body, capped at `ccd_max_substeps`. Linear
-    /// travel is `|v| * dt`; rotation counts as `|omega| * bounding_radius *
-    /// dt`, so a spinning long box is split too.
-    fn ccd_substeps(&self, dt: f64) -> usize {
-        if !self.config.ccd {
-            return 1;
-        }
-        let max_substeps = self.config.ccd_max_substeps.max(1);
-        let fraction = if self.config.ccd_fraction.is_finite() {
-            self.config.ccd_fraction.clamp(0.05, 1.0)
-        } else {
-            0.5
-        };
-        let mut substeps = 1usize;
-        for body in &self.bodies {
-            if !body.is_dynamic() {
-                continue;
-            }
-            let linear = length(body.linear_velocity);
-            let radius = shape_bounding_radius(&body.shape);
-            let angular = length(body.angular_velocity) * radius;
-            let travel = (linear + angular) * dt;
-            if !travel.is_finite() || travel <= 0.0 {
-                continue;
-            }
-            let feature = (shape_smallest_feature(&body.shape) * fraction).max(1.0e-6);
-            let needed = (travel / feature).ceil();
-            if needed.is_finite() && needed > substeps as f64 {
-                substeps = needed.min(max_substeps as f64) as usize;
-            }
-        }
-        substeps.clamp(1, max_substeps)
     }
 
     /// One solver pass over `dt` (no CCD split). [`PhysicsWorld::step`] calls
@@ -705,8 +682,9 @@ impl PhysicsWorld {
             body.integrate_velocities(self.gravity, dt);
         }
 
-        // 3. Broad phase (AABB overlap, ascending index pairs) + narrow phase.
-        let mut manifolds = self.detect_contacts();
+        // 3. Broad phase (sweep-and-prune on X, ascending index pairs) +
+        //    narrow phase.
+        let mut manifolds = detect_contacts(self);
         // 3b. A sleeping island touched by an awake dynamic body wakes up
         //     before the solver runs, so the contact moves both sides.
         if self.config.sleep {
@@ -844,413 +822,6 @@ impl PhysicsWorld {
         self.step_index = self.step_index.wrapping_add(1);
         stats
     }
-
-    fn detect_contacts(&self) -> Vec<SolverManifold> {
-        let mut manifolds = Vec::new();
-        let count = self.bodies.len();
-        let mut aabbs: Vec<(Vec3, Vec3)> = Vec::with_capacity(count);
-        for body in &self.bodies {
-            aabbs.push(body.shape.aabb(body.position, body.rotation));
-        }
-        let filtered: Vec<(usize, usize)> = self
-            .joints
-            .iter()
-            .filter(|joint| !joint.settings.collide_connected)
-            .map(|joint| {
-                let a = joint.a.index();
-                let b = joint.b.index();
-                if a < b {
-                    (a, b)
-                } else {
-                    (b, a)
-                }
-            })
-            .collect();
-        for i in 0..count {
-            for j in (i + 1)..count {
-                if !filtered.is_empty() && filtered.contains(&(i, j)) {
-                    continue;
-                }
-                let a = &self.bodies[i];
-                let b = &self.bodies[j];
-                if !a.is_dynamic() && !b.is_dynamic() {
-                    continue;
-                }
-                let (min_a, max_a) = aabbs[i];
-                let (min_b, max_b) = aabbs[j];
-                if max_a[0] < min_b[0]
-                    || max_b[0] < min_a[0]
-                    || max_a[1] < min_b[1]
-                    || max_b[1] < min_a[1]
-                    || max_a[2] < min_b[2]
-                    || max_b[2] < min_a[2]
-                {
-                    continue;
-                }
-                let candidates: Vec<ContactCandidate> = collide_pair(
-                    a.shape, a.position, a.rotation, b.shape, b.position, b.rotation,
-                );
-                if candidates.is_empty() {
-                    continue;
-                }
-                let friction = (a.friction * b.friction).sqrt();
-                let restitution = a.restitution.max(b.restitution);
-                let threshold = self.config.restitution_threshold;
-                let inv_a = a.rotation.conjugate();
-                let inv_b = b.rotation.conjugate();
-                let points: Vec<SolverPoint> = candidates
-                    .into_iter()
-                    .map(|candidate| {
-                        let normal = normalize_or(candidate.normal, [0.0, 1.0, 0.0]);
-                        let r_a = sub(candidate.point, a.position);
-                        let r_b = sub(candidate.point, b.position);
-                        let penetration = candidate.penetration.max(0.0);
-                        // Position-solver anchors: A's anchor is the contact point
-                        // itself, B's anchor sits `penetration` along -normal from
-                        // it, so the anchor separation at detection is exactly
-                        // -penetration (a single shared point would make it zero
-                        // and the position pass would have nothing to push out).
-                        let b_anchor = sub(candidate.point, scale(normal, penetration));
-                        let r_b_anchor = sub(b_anchor, b.position);
-                        let tangent = tangent_basis(normal);
-                        let vn0 = dot(relative_velocity(a, b, r_a, r_b), normal);
-                        let restitution_bias = if vn0 < -threshold {
-                            -restitution * vn0
-                        } else {
-                            0.0
-                        };
-                        SolverPoint {
-                            position: candidate.point,
-                            penetration,
-                            normal,
-                            tangent,
-                            r_a,
-                            r_b,
-                            local_a: inv_a.rotate(r_a),
-                            local_b: inv_b.rotate(r_b_anchor),
-                            normal_impulse: 0.0,
-                            tangent_impulse: [0.0; 2],
-                            restitution_bias,
-                        }
-                    })
-                    .collect();
-                manifolds.push(SolverManifold {
-                    a: i,
-                    b: j,
-                    friction,
-                    points,
-                });
-            }
-        }
-        manifolds
-    }
-}
-
-/// Root of `index` in the union-find forest `parent`.
-fn island_root(parent: &mut [usize], mut index: usize) -> usize {
-    while parent[index] != index {
-        parent[index] = parent[parent[index]];
-        index = parent[index];
-    }
-    index
-}
-
-fn island_union(parent: &mut [usize], a: usize, b: usize) {
-    let root_a = island_root(parent, a);
-    let root_b = island_root(parent, b);
-    if root_a != root_b {
-        parent[root_b] = root_a;
-    }
-}
-
-/// Groups bodies into islands connected by `pairs` (dynamic-dynamic contacts)
-/// and joints. Returns the root index of each body; fixed bodies are nodes
-/// but never bridge two dynamic bodies because only dynamic-dynamic pairs
-/// are unioned.
-fn island_roots(count: usize, joints: &[Joint], pairs: &[(usize, usize)]) -> Vec<usize> {
-    let mut parent: Vec<usize> = (0..count).collect();
-    for &(a, b) in pairs {
-        island_union(&mut parent, a, b);
-    }
-    for joint in joints {
-        island_union(&mut parent, joint.a.index(), joint.b.index());
-    }
-    (0..count)
-        .map(|index| island_root(&mut parent, index))
-        .collect()
-}
-
-/// Largest distance from a shape's centre to any of its points: the radius of
-/// its bounding sphere. Used to turn angular speed into surface travel.
-fn shape_bounding_radius(shape: &Shape) -> f64 {
-    match *shape {
-        Shape::Sphere { radius } => radius,
-        Shape::Box { half_extents } => length(half_extents),
-        Shape::Capsule {
-            radius,
-            half_height,
-        } => radius + half_height,
-    }
-}
-
-/// Smallest thickness of a shape: the linear distance a body can travel in
-/// one CCD sub-step before it could skip over this feature.
-fn shape_smallest_feature(shape: &Shape) -> f64 {
-    match *shape {
-        Shape::Sphere { radius } => radius,
-        Shape::Box { half_extents } => half_extents[0].min(half_extents[1]).min(half_extents[2]),
-        Shape::Capsule {
-            radius,
-            half_height,
-        } => {
-            if half_height > 0.0 {
-                radius.min(half_height)
-            } else {
-                radius
-            }
-        }
-    }
-}
-
-fn tangent_basis(normal: Vec3) -> [Vec3; 2] {
-    let helper = if normal[0].abs() > 0.577 {
-        [0.0, 1.0, 0.0]
-    } else {
-        [1.0, 0.0, 0.0]
-    };
-    let t1 = normalize_or(cross(normal, helper), [1.0, 0.0, 0.0]);
-    let t2 = normalize_or(cross(normal, t1), [0.0, 0.0, 1.0]);
-    [t1, t2]
-}
-
-fn effective_mass(a: &RigidBody, b: &RigidBody, r_a: Vec3, r_b: Vec3, direction: Vec3) -> f64 {
-    let mut k = a.inv_mass + b.inv_mass;
-    if a.is_dynamic() {
-        let angular = cross(a.inv_inertia_world(cross(r_a, direction)), r_a);
-        k += dot(angular, direction);
-    }
-    if b.is_dynamic() {
-        let angular = cross(b.inv_inertia_world(cross(r_b, direction)), r_b);
-        k += dot(angular, direction);
-    }
-    k.max(1.0e-12)
-}
-
-fn relative_velocity(a: &RigidBody, b: &RigidBody, r_a: Vec3, r_b: Vec3) -> Vec3 {
-    let va = add(a.linear_velocity, cross(a.angular_velocity, r_a));
-    let vb = add(b.linear_velocity, cross(b.angular_velocity, r_b));
-    sub(vb, va)
-}
-
-fn apply_impulse_pair(a: &mut RigidBody, b: &mut RigidBody, r_a: Vec3, r_b: Vec3, impulse: Vec3) {
-    if a.is_dynamic() {
-        a.linear_velocity = sub(a.linear_velocity, scale(impulse, a.inv_mass));
-        let torque = cross(r_a, impulse);
-        a.angular_velocity = sub(a.angular_velocity, a.inv_inertia_world(torque));
-    }
-    if b.is_dynamic() {
-        b.linear_velocity = add(b.linear_velocity, scale(impulse, b.inv_mass));
-        let torque = cross(r_b, impulse);
-        b.angular_velocity = add(b.angular_velocity, b.inv_inertia_world(torque));
-    }
-}
-
-/// Local-anchor distance (metres) within which a regenerated contact point
-/// counts as the same contact as a cached point from the previous step.
-/// Face manifolds regenerate at the same local corners (so the match is exact
-/// to rounding); 2 cm tolerates small clipping changes without letting
-/// distinct corners of a small box borrow each other's impulse.
-const CONTACT_MATCH_DISTANCE: f64 = 0.02;
-
-/// Warm-start every manifold whose body pair also touched on the previous
-/// step: match each new point to the cached point with the nearest
-/// body-local anchors on both bodies, seed its accumulated impulses from the
-/// cache and apply them to the bodies. The iteration loop then adds its
-/// corrections on top, so the solver starts from last step's answer. Points
-/// without a match start at zero as before.
-fn warm_start_manifolds(
-    bodies: &mut [RigidBody],
-    manifolds: &mut [SolverManifold],
-    cache: &[CachedManifold],
-) {
-    if cache.is_empty() {
-        return;
-    }
-    let limit_sq = CONTACT_MATCH_DISTANCE * CONTACT_MATCH_DISTANCE;
-    for manifold in manifolds.iter_mut() {
-        let Some(cached) = cache
-            .iter()
-            .find(|entry| entry.a == manifold.a && entry.b == manifold.b)
-        else {
-            continue;
-        };
-        // Each new point already carries its body-local anchors; match it to
-        // the cached point nearest in local space (first minimum wins, so the
-        // result does not depend on iteration order).
-        let matches: Vec<Option<(f64, [f64; 2])>> = manifold
-            .points
-            .iter()
-            .map(|point| {
-                let local_a = point.local_a;
-                let local_b = point.local_b;
-                let mut best: Option<(f64, &CachedContactPoint)> = None;
-                for old in &cached.points {
-                    let da = sub(local_a, old.local_a);
-                    let db = sub(local_b, old.local_b);
-                    if dot(da, da) >= limit_sq || dot(db, db) >= limit_sq {
-                        continue;
-                    }
-                    let d2 = dot(da, da) + dot(db, db);
-                    if best.is_none_or(|(best_d2, _)| d2 < best_d2) {
-                        best = Some((d2, old));
-                    }
-                }
-                best.map(|(_, old)| (old.normal_impulse.max(0.0), old.tangent_impulse))
-            })
-            .collect();
-        for (point, matched) in manifold.points.iter_mut().zip(matches) {
-            let Some((normal_impulse, tangent_impulse)) = matched else {
-                continue;
-            };
-            if !normal_impulse.is_finite() {
-                continue;
-            }
-            let max_friction = manifold.friction * normal_impulse;
-            let mut clamped = [0.0; 2];
-            for (index, value) in tangent_impulse.into_iter().enumerate() {
-                if value.is_finite() {
-                    clamped[index] = value.clamp(-max_friction, max_friction);
-                }
-            }
-            point.normal_impulse = normal_impulse;
-            point.tangent_impulse = clamped;
-            let mut impulse = scale(point.normal, normal_impulse);
-            for (index, tangent) in point.tangent.into_iter().enumerate() {
-                impulse = add(impulse, scale(tangent, clamped[index]));
-            }
-            // `a < b` for every manifold (ascending pair order), so the two
-            // bodies come from disjoint halves of the slice.
-            let (left, right) = bodies.split_at_mut(manifold.b);
-            apply_impulse_pair(
-                &mut left[manifold.a],
-                &mut right[0],
-                point.r_a,
-                point.r_b,
-                impulse,
-            );
-        }
-    }
-}
-
-/// Position-only impulse at a contact arm: shifts the centre and rotates the
-/// body to close penetration, never touching velocities (split impulse).
-fn apply_position_impulse(body: &mut RigidBody, r: Vec3, impulse: Vec3, sign: f64) {
-    if !body.is_dynamic() {
-        return;
-    }
-    let scaled = scale(impulse, sign);
-    body.position = add(body.position, scale(scaled, body.inv_mass));
-    let delta_angle = body.inv_inertia_world(cross(r, scaled));
-    let angle = length(delta_angle);
-    if angle.is_finite() && angle >= 1.0e-12 {
-        let axis = scale(delta_angle, 1.0 / angle);
-        body.rotation = Quat::from_axis_angle(axis, angle)
-            .compose(body.rotation)
-            .normalized();
-    }
-}
-
-/// Nonlinear Gauss-Seidel position pass over the contact manifolds.
-///
-/// Each point's penetration is re-derived from the bodies' current poses
-/// (local anchors rotated by the current orientations), so rotations produced
-/// by earlier pushes are accounted for instead of re-using the detection-time
-/// depth. The push uses the full point effective mass along the normal (linear
-/// plus angular response) scaled by `correction`, leaving `slop` untouched.
-/// Velocities are not modified.
-fn solve_contact_positions(
-    bodies: &mut [RigidBody],
-    manifolds: &[SolverManifold],
-    correction: f64,
-    slop: f64,
-) {
-    for manifold in manifolds {
-        // `a < b` for every manifold (ascending pair order).
-        let (left, right) = bodies.split_at_mut(manifold.b);
-        let a = &mut left[manifold.a];
-        let b = &mut right[0];
-        if !a.is_dynamic() && !b.is_dynamic() {
-            continue;
-        }
-        for point in &manifold.points {
-            let r_a = a.rotation.rotate(point.local_a);
-            let r_b = b.rotation.rotate(point.local_b);
-            let separation = dot(
-                sub(add(b.position, r_b), add(a.position, r_a)),
-                point.normal,
-            );
-            let excess = -separation - slop;
-            if excess <= 0.0 {
-                continue;
-            }
-            let k = effective_mass(a, b, r_a, r_b, point.normal);
-            if !k.is_finite() || k <= 0.0 {
-                continue;
-            }
-            let lambda = excess * correction / k;
-            if !lambda.is_finite() {
-                continue;
-            }
-            let impulse = scale(point.normal, lambda);
-            apply_position_impulse(a, r_a, impulse, -1.0);
-            apply_position_impulse(b, r_b, impulse, 1.0);
-        }
-    }
-}
-
-fn solve_manifold(bodies: &mut [RigidBody], manifold: &mut SolverManifold) {
-    let mut a = bodies[manifold.a];
-    let mut b = bodies[manifold.b];
-    if !a.is_dynamic() && !b.is_dynamic() {
-        return;
-    }
-    for point in &mut manifold.points {
-        let normal = point.normal;
-        let r_a = point.r_a;
-        let r_b = point.r_b;
-
-        // Normal impulse: target separating speed is the pre-computed
-        // restitution bias (zero for resting/inelastic contacts).
-        let rel = relative_velocity(&a, &b, r_a, r_b);
-        let vn = dot(rel, normal);
-        let k_n = effective_mass(&a, &b, r_a, r_b, normal);
-        let lambda = (point.restitution_bias - vn) / k_n;
-        let old = point.normal_impulse;
-        let new = (old + lambda).max(0.0);
-        let delta = new - old;
-        point.normal_impulse = new;
-        if delta != 0.0 {
-            apply_impulse_pair(&mut a, &mut b, r_a, r_b, scale(normal, delta));
-        }
-
-        // Coulomb friction along two tangents.
-        let max_friction = manifold.friction * point.normal_impulse;
-        for (index, tangent) in point.tangent.into_iter().enumerate() {
-            let rel = relative_velocity(&a, &b, r_a, r_b);
-            let vt = dot(rel, tangent);
-            let k_t = effective_mass(&a, &b, r_a, r_b, tangent);
-            let lambda_t = -vt / k_t;
-            let old = point.tangent_impulse[index];
-            let new = (old + lambda_t).clamp(-max_friction, max_friction);
-            let delta = new - old;
-            point.tangent_impulse[index] = new;
-            if delta != 0.0 {
-                apply_impulse_pair(&mut a, &mut b, r_a, r_b, scale(tangent, delta));
-            }
-        }
-    }
-    bodies[manifold.a] = a;
-    bodies[manifold.b] = b;
 }
 
 /// Converts metres to engine millimetres (rounding to nearest).
