@@ -146,10 +146,17 @@ impl World {
         Some((next_velocity, next_omega))
     }
 
-    /// Unit normal from a static surface to a sphere, if it is within the
-    /// contact skin. Any static face is valid now: floor tops, side walls and
-    /// ceilings all use the same tangential impulse. A sphere whose centre is
-    /// inside the static envelope returns `None`; the solver owns depenetration.
+    /// Unit contact normal, in millionths, pointing from the static surface to
+    /// the body centre, if the body's support reaches within `skin_mm`.
+    ///
+    /// Works for every body shape: a sphere reduces to the classic
+    /// centre-versus-radius test, a box uses its support distance
+    /// `hx|nx| + hy|ny| + hz|nz|`, and a vertical capsule uses
+    /// `radius + half_height·|ny|`. For a box static the normal points from the
+    /// closest point of the static envelope to the centre; for a capsule
+    /// static it points from the nearest point of the axis segment. A centre
+    /// inside the static envelope returns `None`; the solver owns
+    /// depenetration.
     pub(super) fn static_contact_normal_millionths(
         body: &Body,
         wall: &StaticBody,
@@ -157,8 +164,7 @@ impl World {
         center: [i64; 3],
     ) -> Option<[i128; 3]> {
         const SCALE: i128 = 1_000_000;
-        let radius = body.sphere_radius_mm()?;
-        let (delta, limit) = match wall.shape() {
+        let (delta, gap_limit) = match wall.shape() {
             Shape::Box => {
                 let aabb = wall.aabb();
                 let closest = [
@@ -172,7 +178,7 @@ impl World {
                         center[1] as i128 - closest[1] as i128,
                         center[2] as i128 - closest[2] as i128,
                     ],
-                    radius as i128 + skin_mm as i128,
+                    None,
                 )
             }
             Shape::Capsule(capsule) => {
@@ -187,7 +193,7 @@ impl World {
                         center[1] as i128 - nearest_y,
                         center[2] as i128 - axis[2] as i128,
                     ],
-                    radius as i128 + capsule.radius_mm as i128 + skin_mm as i128,
+                    Some(capsule.radius_mm.max(0) as i128 * SCALE + skin_mm as i128 * SCALE),
                 )
             }
         };
@@ -196,22 +202,32 @@ impl World {
             return None;
         }
         let norm = norm_sq.isqrt();
-        if norm > limit {
+        if norm == 0 {
             return None;
         }
-        Some([
+        let normal = [
             delta[0] * SCALE / norm,
             delta[1] * SCALE / norm,
             delta[2] * SCALE / norm,
-        ])
+        ];
+        let limit = support_millionths(body, normal) + gap_limit.unwrap_or(skin_mm as i128 * SCALE);
+        if norm * SCALE > limit {
+            return None;
+        }
+        Some(normal)
     }
 
-    /// Give every sphere touching a static surface the M1.123 tangential
-    /// impulse. Static surfaces have zero velocity, so this turns sliding into
-    /// rolling and lets an existing spin push the sphere.
+    /// Give every body touching a static surface its contact grip impulse.
+    ///
+    /// Spheres keep the M1.123 closed-form `2m/7` tangential impulse that turns
+    /// sliding into rolling. A box or a capsule gets the single-contact-point
+    /// impulse built on its inertia tensor and orientation: tangential slip at
+    /// the support point is cancelled by `grip_permille`, changing both linear
+    /// and angular velocity (a sliding box picks up roll spin, a tumbling one
+    /// is slowed by the surface).
     ///
     /// All static contacts are applied in static-table order, not only the
-    /// upward one; a ball in a floor-wall corner therefore gets both tangential
+    /// upward one; a body in a floor-wall corner therefore gets both tangential
     /// constraints in one Gauss-Seidel pass. Platforms are skipped: they have
     /// their own support path and must not receive the impulse twice. The query
     /// is expanded by [`RIDE_SKIN_MM`] because the solver leaves a small gap at
@@ -220,28 +236,24 @@ impl World {
         let mut driven: Vec<(u64, u64, [i64; 3], [i64; 3])> = Vec::new();
         for zone in &self.zones {
             for body in &zone.bodies {
-                if !body.is_sphere() || body.mass == 0 {
+                if body.mass == 0 {
                     continue;
                 }
-                let radius = body.sphere_radius_mm().unwrap_or(0);
-                if radius <= 0 {
-                    continue;
-                }
-                // Use the pre-solver centre: the sphere may have rolled a long
-                // way off a curved cap during this tick, but the contact that
-                // applied the impulse is the one at the start of the step.
+                // Use the pre-solver centre: a body may have rolled or slid a
+                // long way off a curved cap during this tick, but the contact
+                // that applied the impulse is the one at the start of the step.
                 let center = body.prev_center_mm;
                 let skin = RIDE_SKIN_MM;
                 let query = Aabb::new(
                     [
-                        center[0] - radius - skin,
-                        center[1] - radius - skin,
-                        center[2] - radius - skin,
+                        center[0] - body.half_mm[0] - skin,
+                        center[1] - body.half_mm[1] - skin,
+                        center[2] - body.half_mm[2] - skin,
                     ],
                     [
-                        center[0] + radius + skin,
-                        center[1] + radius + skin,
-                        center[2] + radius + skin,
+                        center[0] + body.half_mm[0] + skin,
+                        center[1] + body.half_mm[1] + skin,
+                        center[2] + body.half_mm[2] + skin,
                     ],
                 );
                 let mut local = *body;
@@ -267,8 +279,19 @@ impl World {
                     if grip == 0 {
                         continue;
                     }
-                    if let Some((velocity, omega)) =
-                        Self::tangent_contact_impulse(&local, normal, [0; 3], grip)
+                    if body.is_sphere() {
+                        let radius = body.sphere_radius_mm().unwrap_or(0);
+                        if radius <= 0 {
+                            continue;
+                        }
+                        if let Some((velocity, omega)) =
+                            Self::tangent_contact_impulse(&local, normal, [0; 3], grip)
+                        {
+                            local.velocity_mm_s = velocity;
+                            local.angular_velocity_mrad_s = omega;
+                        }
+                    } else if let Some((velocity, omega)) =
+                        solid_contact_impulse(&local, normal, [0; 3], grip)
                     {
                         local.velocity_mm_s = velocity;
                         local.angular_velocity_mrad_s = omega;

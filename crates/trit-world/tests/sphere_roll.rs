@@ -44,15 +44,11 @@ fn a_free_sphere_integrates_its_spin_into_orientation() {
 }
 
 #[test]
-fn a_box_and_a_segmented_capsule_reject_spin() {
+fn a_box_and_a_segmented_capsule_accept_spin_and_tumble() {
     let mut world = World::new(2_000);
     let box_id = world.spawn(1, Aabb::cube([0, 100, 0], 100), [0; 3], 1);
-    assert!(!world.set_body_spin(1, box_id, [0, 0, 1_000]));
-    assert_eq!(
-        world.zone(1).unwrap().body(box_id).unwrap().orientation_q30,
-        IDENTITY_ORIENTATION_Q30
-    );
-
+    assert!(world.set_body_spin(1, box_id, [0, 0, 1_000]));
+    assert_eq!(world.body_spin(1, box_id), Some([0, 0, 1_000]));
     let capsule_id = world.spawn_capsule_filtered(
         1,
         [500, 500, 0],
@@ -62,15 +58,22 @@ fn a_box_and_a_segmented_capsule_reject_spin() {
         0x0001,
         u16::MAX,
     );
-    assert!(!world.set_body_spin(1, capsule_id, [0, 0, 1_000]));
-    assert_eq!(
-        world
-            .zone(1)
-            .unwrap()
-            .body(capsule_id)
-            .unwrap()
-            .angular_velocity_mrad_s,
-        [0; 3]
+    assert!(world.set_body_spin(1, capsule_id, [0, 0, 1_000]));
+    assert_eq!(world.body_spin(1, capsule_id), Some([0, 0, 1_000]));
+
+    world.tick(100_000_000);
+    let cube = world.zone(1).unwrap().body(box_id).unwrap();
+    assert_eq!(cube.angular_velocity_mrad_s, [0, 0, 1_000]);
+    assert!(
+        cube.orientation_q30[2] > 40_000_000,
+        "a spinning box integrates its orientation: {:?}",
+        cube.orientation_q30
+    );
+    let pill = world.zone(1).unwrap().body(capsule_id).unwrap();
+    assert!(
+        pill.orientation_q30[2] > 40_000_000,
+        "a spinning capsule integrates its orientation: {:?}",
+        pill.orientation_q30
     );
 }
 
@@ -130,14 +133,14 @@ fn a_frictionless_platform_leaves_the_sphere_still_and_unrotated() {
 
 #[test]
 fn scene_version_twelve_keeps_a_rolling_sphere() {
-    assert_eq!(SCENE_VERSION, 12);
+    assert_eq!(SCENE_VERSION, 14);
     let mut world = World::new(2_000);
     let (zone, body) = free_sphere(&mut world, [0, 1_000, 0], 100);
     assert!(world.set_body_spin(zone, body, [0, 0, 5_000]));
     world.tick(100_000_000);
 
     let text = world.to_scene_text();
-    assert!(text.starts_with("trit-world 12\n"), "{text}");
+    assert!(text.starts_with("trit-world 14\n"), "{text}");
     assert!(text.contains("sphere:100 spin:0:0:5000 quat:"), "{text}");
 
     let loaded = World::from_scene_text(&text).expect("v8 loads");
@@ -151,14 +154,14 @@ fn scene_version_twelve_keeps_a_rolling_sphere() {
 }
 
 #[test]
-fn a_scene_line_cannot_put_spin_on_a_box() {
-    let text = "trit-world 10\ncell_mm 2000\nticks 0\nnext 2 1 1\n\
+fn a_scene_line_keeps_spin_and_orientation_on_a_box() {
+    let text = "trit-world 14\ncell_mm 2000\nticks 0\nnext 2 1 1\n\
 body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0 0 box spin:0:0:1000 quat:0:0:0:1073741824\nend\n";
-    let error = World::from_scene_text(text).expect_err("box with spin");
-    assert!(
-        format!("{error}").contains("only a sphere"),
-        "unexpected error: {error}"
-    );
+    let world = World::from_scene_text(text).expect("v14 allows box spin");
+    let body = world.zone(1).unwrap().body(1).unwrap();
+    assert_eq!(body.angular_velocity_mrad_s, [0, 0, 1_000]);
+    assert_eq!(body.shape, trit_world::Shape::Box);
+    assert_eq!(world.to_scene_text().lines().next(), Some("trit-world 14"));
 }
 
 #[test]

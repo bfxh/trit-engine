@@ -1,6 +1,8 @@
 //! Joints: distance rod, hinge, spring, API and determinism.
 
-use trit_physics::{BodyDesc, BodyId, JointKind, PhysicsWorld, Quat, Shape};
+use trit_physics::{
+    BodyDesc, BodyId, JointKind, JointMotor, JointSettings, PhysicsWorld, Quat, Shape,
+};
 
 fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
@@ -281,4 +283,388 @@ fn joint_solver_is_bit_deterministic() {
     let start = [(3.0_f64).to_bits(), (3.0_f64).to_bits(), 0_u64];
     assert_ne!(first[0], start);
     let _ = Quat::IDENTITY;
+}
+
+#[test]
+fn hinge_limits_stop_rotation_at_the_stops() {
+    let mut world = PhysicsWorld::new([0.0; 3]);
+    let post = world.add_fixed(Shape::cube(0.05), [0.0; 3]);
+    let arm = world.add_body(
+        BodyDesc::dynamic(Shape::cuboid([0.5, 0.1, 0.1]))
+            .at([0.5, 0.0, 0.0])
+            .with_mass(1.0),
+    );
+    let settings = JointSettings {
+        limits: Some([-0.5, 0.5]),
+        ..JointSettings::default()
+    };
+    let joint = world
+        .add_joint_with(
+            post,
+            arm,
+            JointKind::hinge([0.0; 3], [-0.5, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]),
+            settings,
+        )
+        .expect("hinge");
+    assert!(world.hinge_angle(joint).unwrap().abs() < 1.0e-9);
+
+    // Spin toward the upper stop.
+    world.body_mut(arm).set_angular_velocity([0.0, 6.0, 0.0]);
+    let mut max_angle = f64::MIN;
+    for _ in 0..240 {
+        world.step(1.0 / 60.0);
+        max_angle = max_angle.max(world.hinge_angle(joint).unwrap());
+    }
+    assert!(
+        (max_angle - 0.5).abs() < 0.06,
+        "upper stop should hold near 0.5 rad, reached {max_angle}"
+    );
+
+    // Spin the other way: the lower stop catches it.
+    world.body_mut(arm).set_angular_velocity([0.0, -6.0, 0.0]);
+    let mut min_angle = f64::MAX;
+    for _ in 0..240 {
+        world.step(1.0 / 60.0);
+        min_angle = min_angle.min(world.hinge_angle(joint).unwrap());
+    }
+    assert!(
+        (min_angle + 0.5).abs() < 0.06,
+        "lower stop should hold near -0.5 rad, reached {min_angle}"
+    );
+
+    // The hinge anchor never drifted while resting on the stops.
+    let body = world.body(arm);
+    let anchor = body.rotation().rotate([-0.5, 0.0, 0.0]);
+    let world_anchor = [
+        body.position()[0] + anchor[0],
+        body.position()[1] + anchor[1],
+        body.position()[2] + anchor[2],
+    ];
+    assert!(distance(world_anchor, [0.0; 3]) < 0.03, "{world_anchor:?}");
+
+    // Removing the limits lets the arm spin freely past 0.5 rad again.
+    assert!(world.set_joint_settings(joint, JointSettings::default()));
+    world.body_mut(arm).set_angular_velocity([0.0, 5.0, 0.0]);
+    let mut after = f64::MIN;
+    for _ in 0..120 {
+        world.step(1.0 / 60.0);
+        after = after.max(world.hinge_angle(joint).unwrap());
+    }
+    assert!(after > 0.9, "unlimited hinge should pass 0.5 rad: {after}");
+}
+
+#[test]
+fn hinge_motor_drives_relative_spin_toward_target_with_torque_cap() {
+    let mut world = PhysicsWorld::new([0.0; 3]);
+    let post = world.add_fixed(Shape::cube(0.05), [0.0; 3]);
+    let arm = world.add_body(
+        BodyDesc::dynamic(Shape::cuboid([0.5, 0.1, 0.1]))
+            .at([0.5, 0.0, 0.0])
+            .with_mass(1.0),
+    );
+    let settings = JointSettings {
+        motor: Some(JointMotor::new(2.0, 100.0)),
+        ..JointSettings::default()
+    };
+    let joint = world
+        .add_joint_with(
+            post,
+            arm,
+            JointKind::hinge([0.0; 3], [-0.5, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]),
+            settings,
+        )
+        .expect("hinge");
+    for _ in 0..30 {
+        world.step(1.0 / 60.0);
+    }
+    let spin = world.body(arm).angular_velocity();
+    assert!(
+        (spin[1] - 2.0).abs() < 0.08,
+        "motor should hold the target spin: {spin:?}"
+    );
+    assert!(spin[0].abs() < 0.05 && spin[2].abs() < 0.05, "{spin:?}");
+    let angle = world.hinge_angle(joint).unwrap();
+    assert!(
+        (angle - 1.0).abs() < 0.25,
+        "the driven arm should have turned about 1 rad in half a second: {angle}"
+    );
+
+    // A weak motor with a small torque cap only injects max_torque · dt per
+    // step: angular impulse 0.01 N·m · 0.25 s = 0.0025 N·m·s. With the thin
+    // arm's I_yy ≈ 0.00167 kg·m² that is about 1.5 rad/s, far below the
+    // 5 rad/s target the uncapped motor would reach within a step.
+    world.body_mut(arm).set_angular_velocity([0.0, 0.0, 0.0]);
+    let weak = JointSettings {
+        motor: Some(JointMotor::new(5.0, 0.01)),
+        ..JointSettings::default()
+    };
+    assert!(world.set_joint_settings(joint, weak));
+    for _ in 0..15 {
+        world.step(1.0 / 60.0);
+    }
+    let spin = world.body(arm).angular_velocity()[1];
+    assert!(
+        spin > 1.0 && spin < 1.9,
+        "torque cap must limit the motor impulse: spin {spin}"
+    );
+    assert!(
+        spin < 3.0,
+        "capped spin must stay well below the 5 rad/s target: {spin}"
+    );
+
+    // Non-hinge joints ignore limits and motors and report no angle.
+    let ball = world.add_dynamic(Shape::sphere(0.2), [0.0, 2.0, 0.0]);
+    let rod = world
+        .add_joint_with(
+            post,
+            ball,
+            JointKind::distance([0.0; 3], [0.0; 3], 2.0),
+            JointSettings {
+                limits: Some([0.0, 1.0]),
+                motor: Some(JointMotor::new(1.0, 1.0)),
+                ..JointSettings::default()
+            },
+        )
+        .expect("rod");
+    assert!(world.hinge_angle(rod).is_none());
+    world.step(1.0 / 60.0);
+    assert!(world.body(ball).angular_velocity()[1].abs() < 1.0e-9);
+}
+
+#[test]
+fn joint_breaks_when_constraint_impulse_exceeds_threshold() {
+    // A 2 kg bob at the end of a 1 m rod yanked straight outward at 20 m/s
+    // needs about 2·20 = 40 N·s of impulse to stay on the rod; a 0.5 N·s
+    // threshold must snap.
+    let mut world = PhysicsWorld::new([0.0; 3]);
+    let anchor = world.add_fixed(Shape::cube(0.05), [0.0; 3]);
+    let bob = world.add_body(
+        BodyDesc::dynamic(Shape::sphere(0.2))
+            .at([1.0, 0.0, 0.0])
+            .with_mass(2.0),
+    );
+    let settings = JointSettings {
+        break_impulse: Some(0.5),
+        ..JointSettings::default()
+    };
+    world
+        .add_joint_with(
+            anchor,
+            bob,
+            JointKind::distance([0.0; 3], [0.0; 3], 1.0),
+            settings,
+        )
+        .expect("rod");
+    world.body_mut(bob).set_linear_velocity([20.0, 0.0, 0.0]);
+    let stats = world.step(1.0 / 60.0);
+    assert_eq!(stats.broken_joints, 1);
+    assert_eq!(world.joint_count(), 0);
+    assert_eq!(world.broken_joints().len(), 1);
+    assert_eq!(world.broken_joints()[0].b, bob);
+    // The bob is free now: it keeps flying and the next step breaks nothing.
+    let vx_after = world.body(bob).linear_velocity()[0];
+    assert!(vx_after > 15.0, "bob should keep its yank: {vx_after}");
+    let next = world.step(1.0 / 60.0);
+    assert_eq!(next.broken_joints, 0);
+    assert!(world.broken_joints().is_empty());
+
+    // No threshold (or a huge one) keeps the same rod intact.
+    for threshold in [None, Some(1_000.0)] {
+        let mut world = PhysicsWorld::new([0.0; 3]);
+        let anchor = world.add_fixed(Shape::cube(0.05), [0.0; 3]);
+        let bob = world.add_dynamic(Shape::sphere(0.2), [1.0, 0.0, 0.0]);
+        world
+            .add_joint_with(
+                anchor,
+                bob,
+                JointKind::distance([0.0; 3], [0.0; 3], 1.0),
+                JointSettings {
+                    break_impulse: threshold,
+                    ..JointSettings::default()
+                },
+            )
+            .expect("rod");
+        world.body_mut(bob).set_linear_velocity([20.0, 0.0, 0.0]);
+        for _ in 0..30 {
+            let stats = world.step(1.0 / 60.0);
+            assert_eq!(stats.broken_joints, 0, "threshold {threshold:?}");
+        }
+        assert_eq!(world.joint_count(), 1);
+        let p = world.body(bob).position();
+        assert!((distance(p, [0.0; 3]) - 1.0).abs() < 0.05, "{p:?}");
+    }
+}
+
+#[test]
+fn spring_break_threshold_uses_force_times_dt() {
+    // Spring stretched from rest 0.5 m to 3 m with k = 1000 N/m: |F| = 2500 N,
+    // so the step impulse is 2500/60 ≈ 41.7 N·s.
+    let mut world = PhysicsWorld::new([0.0; 3]);
+    let anchor = world.add_fixed(Shape::cube(0.05), [0.0; 3]);
+    let ball = world.add_body(
+        BodyDesc::dynamic(Shape::sphere(0.2))
+            .at([3.0, 0.0, 0.0])
+            .with_mass(1.0),
+    );
+    world
+        .add_joint_with(
+            anchor,
+            ball,
+            JointKind::spring([0.0; 3], [0.0; 3], 0.5, 1000.0, 0.0),
+            JointSettings {
+                break_impulse: Some(1.0),
+                ..JointSettings::default()
+            },
+        )
+        .expect("spring");
+    let stats = world.step(1.0 / 60.0);
+    assert_eq!(stats.broken_joints, 1);
+    assert_eq!(world.joint_count(), 0);
+
+    // A threshold well above the step impulse keeps the spring.
+    let mut world = PhysicsWorld::new([0.0; 3]);
+    let anchor = world.add_fixed(Shape::cube(0.05), [0.0; 3]);
+    let ball = world.add_body(
+        BodyDesc::dynamic(Shape::sphere(0.2))
+            .at([3.0, 0.0, 0.0])
+            .with_mass(1.0),
+    );
+    world
+        .add_joint_with(
+            anchor,
+            ball,
+            JointKind::spring([0.0; 3], [0.0; 3], 0.5, 1000.0, 0.0),
+            JointSettings {
+                break_impulse: Some(100.0),
+                ..JointSettings::default()
+            },
+        )
+        .expect("spring");
+    let stats = world.step(1.0 / 60.0);
+    assert_eq!(stats.broken_joints, 0);
+    assert_eq!(world.joint_count(), 1);
+    // The spring pulled the ball toward the anchor.
+    assert!(world.body(ball).linear_velocity()[0] < -10.0);
+}
+
+#[test]
+fn jointed_bodies_skip_contacts_unless_collide_connected() {
+    fn manifold_count(collide_connected: bool) -> usize {
+        let mut world = PhysicsWorld::new([0.0; 3]);
+        let a = world.add_dynamic(Shape::sphere(0.5), [-0.2, 0.0, 0.0]);
+        let b = world.add_dynamic(Shape::sphere(0.5), [0.2, 0.0, 0.0]);
+        world
+            .add_joint_with(
+                a,
+                b,
+                JointKind::distance([0.0; 3], [0.0; 3], 0.4),
+                JointSettings {
+                    collide_connected,
+                    ..JointSettings::default()
+                },
+            )
+            .expect("rod");
+        world.step(1.0 / 60.0).manifolds
+    }
+    assert_eq!(
+        manifold_count(false),
+        0,
+        "jointed overlapping bodies must not collide by default"
+    );
+    assert!(
+        manifold_count(true) >= 1,
+        "collide_connected opts back into contacts"
+    );
+
+    // A third body still collides with a jointed body.
+    let mut world = PhysicsWorld::new([0.0; 3]);
+    let a = world.add_dynamic(Shape::sphere(0.5), [-0.2, 0.0, 0.0]);
+    let b = world.add_dynamic(Shape::sphere(0.5), [0.2, 0.0, 0.0]);
+    let c = world.add_dynamic(Shape::sphere(0.5), [0.2, 0.6, 0.0]);
+    world
+        .add_joint(a, b, JointKind::distance([0.0; 3], [0.0; 3], 0.4))
+        .expect("rod");
+    let stats = world.step(1.0 / 60.0);
+    assert!(stats.manifolds >= 1, "the third sphere still collides");
+    let _ = c;
+}
+
+#[test]
+fn hanging_chain_stays_hung_without_gaining_energy() {
+    // Regression: the distance-joint Baumgarte term used to have the wrong
+    // sign, so every link's bias pushed the rod apart; a 4-link chain blew up
+    // to hundreds of joules within seconds. A 12-link chain must hang calmly.
+    let mut world = PhysicsWorld::earth();
+    let links = 12usize;
+    let spacing = 0.35_f64;
+    let anchor_y = 2.0 + spacing * links as f64;
+    let anchor = world.add_fixed(Shape::sphere(0.08), [0.0, anchor_y, 0.0]);
+    let mut ids = vec![anchor];
+    let mut prev = anchor;
+    for i in 0..links {
+        let y = anchor_y - spacing * (i + 1) as f64;
+        let link = world.add_dynamic(Shape::sphere(0.15), [0.0, y, 0.0]);
+        world
+            .add_joint(prev, link, JointKind::distance([0.0; 3], [0.0; 3], spacing))
+            .expect("rod");
+        ids.push(link);
+        prev = link;
+    }
+    for _ in 0..360 {
+        world.step(1.0 / 60.0);
+    }
+    let mut worst = 0.0_f64;
+    for pair in ids.windows(2) {
+        let a = world.body(pair[0]).position();
+        let b = world.body(pair[1]).position();
+        let len = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+        worst = worst.max((len - spacing).abs());
+    }
+    assert!(
+        worst < 0.05,
+        "12-link chain stretched by {worst} m (rest {spacing} m)"
+    );
+    assert!(
+        world.kinetic_energy() < 0.5,
+        "hanging chain gained energy: {} J",
+        world.kinetic_energy()
+    );
+    let bottom = world.body(*ids.last().unwrap()).position();
+    assert!(
+        bottom[1] < anchor_y - 4.0,
+        "chain dropped/folded: {bottom:?}"
+    );
+}
+
+#[test]
+fn a_two_cube_stack_rests_without_sliding_apart() {
+    // Regression: position correction moved the pair once per contact point
+    // of a face manifold, separating resting boxes so the contact dropped and
+    // the stack jittered.
+    let mut world = PhysicsWorld::earth();
+    world.add_fixed(Shape::cube(20.0), [0.0, -20.0, 0.0]);
+    let mut ids = Vec::new();
+    for i in 0..2 {
+        let half = 0.25;
+        let y = half + 2.0 * half * i as f64;
+        ids.push(
+            world.add_body(
+                BodyDesc::dynamic(Shape::cuboid([half, half, half]))
+                    .at([0.0, y, 0.0])
+                    .with_friction(0.8)
+                    .with_restitution(0.0),
+            ),
+        );
+    }
+    for _ in 0..240 {
+        world.step(1.0 / 60.0);
+    }
+    let top = world.body(*ids.last().unwrap()).position();
+    let side = (top[0] * top[0] + top[2] * top[2]).sqrt();
+    assert!(side < 0.05, "two-cube stack slid by {side} m: {top:?}");
+    assert!(
+        (top[1] - 0.75).abs() < 0.05,
+        "top cube height drifted: {top:?}"
+    );
+    assert!(world.kinetic_energy() < 1.0e-3, "stack still jitters");
 }

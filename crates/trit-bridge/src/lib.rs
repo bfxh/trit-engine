@@ -16,11 +16,23 @@
 //! - **Mass**: `mass == 0` in the world means immovable, which is
 //!   [`BodyKind::Fixed`]; any other mass becomes a dynamic body of that many
 //!   kilograms.
-//! - **Orientation**: only a sphere may carry a non-identity orientation in
-//!   `trit-world`, so only a sphere's orientation and spin are imported and
-//!   written back. A box or a capsule with a segment keeps the world's
-//!   axis-aligned orientation; its physics rotation is reported as identity
-//!   and never exported back.
+//! - **Orientation**: every shape in `trit-world` carries a Q30 orientation
+//!   and a spin, so a body's orientation and angular velocity cross the
+//!   bridge in both directions for boxes, capsules and spheres alike. (The
+//!   integer collider stays an axis-aligned envelope while the physics layer
+//!   is truly oriented; the bridge moves the state, not the geometry.)
+//! - **Joints**: distance, hinge and spring joints cross in both directions
+//!   (`joint_kind_to_physics` / `joint_kind_from_physics`). Anchor offsets are
+//!   millimetres ↔ metres; spring stiffness (N/m) and damping (N·s/m) keep
+//!   their units; hinge axes convert micro-units (1e6 = unit) ↔ unit f64 and
+//!   are normalised by the physics constructor. World anchor offsets are
+//!   world-axis offsets from the body centre while physics anchors are in the
+//!   body-local frame, so the two agree for the axis-aligned world bodies
+//!   (boxes, capsules) and for an identity orientation; a rotated sphere's
+//!   anchors are passed through as local offsets. [`import_zone`] imports
+//!   every joint whose zone matches and records the handles in
+//!   [`ZoneImport::joints`]; physics joints hold no solved state, so the
+//!   export direction is the kind conversion.
 //!
 //! Typical use: import a zone's bodies and statics into a fresh
 //! [`PhysicsWorld`], step it, then export the solved transforms back with
@@ -32,8 +44,14 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-use trit_physics::{BodyDesc, BodyId, PhysicsWorld, Quat, RigidBody, Shape as PhysicsShape};
-use trit_world::{Body, Shape as WorldShape, StaticBox, World};
+use trit_physics::{
+    BodyDesc, BodyId, JointId, JointKind as PhysicsJointKind, PhysicsWorld, Quat, RigidBody,
+    Shape as PhysicsShape,
+};
+use trit_world::{
+    Body, JointKind as WorldJointKind, Shape as WorldShape, StaticBox, World, WorldJoint,
+    MAX_AXIS_MICRO, MAX_SPRING_DAMPING_NS_M, MAX_SPRING_STIFFNESS_N_M,
+};
 
 /// Q30 one (`2^30`), the `trit-world` orientation scale.
 const QUAT_ONE: f64 = 1_073_741_824.0;
@@ -169,10 +187,8 @@ pub fn static_center_mm(wall: &StaticBox) -> [i64; 3] {
 /// [`BodyDesc`] for a world body.
 ///
 /// `mass == 0` yields a fixed body; otherwise a dynamic body of `mass` kg.
-/// A sphere imports its orientation and spin; a box or a capsule with a
-/// segment imports identity rotation (its physics rotation is not driven by
-/// the axis-aligned world state). Material and damping knobs stay at the
-/// `BodyDesc` defaults because the world body does not carry them.
+/// Every shape imports its orientation and spin. Material and damping knobs
+/// stay at the `BodyDesc` defaults because the world body does not carry them.
 pub fn desc_from_body(body: &Body) -> BodyDesc {
     let shape = body_shape(body);
     let dynamic = body.mass != 0;
@@ -191,17 +207,12 @@ pub fn desc_from_body(body: &Body) -> BodyDesc {
         mm_s_to_m_s(body.velocity_mm_s[1]),
         mm_s_to_m_s(body.velocity_mm_s[2]),
     ];
-    if body.is_sphere() {
-        desc.rotation = quat_from_q30(body.orientation_q30);
-        desc.angular_velocity = [
-            mrad_s_to_rad_s(body.angular_velocity_mrad_s[0]),
-            mrad_s_to_rad_s(body.angular_velocity_mrad_s[1]),
-            mrad_s_to_rad_s(body.angular_velocity_mrad_s[2]),
-        ];
-    } else {
-        desc.rotation = Quat::IDENTITY;
-        desc.angular_velocity = [0.0; 3];
-    }
+    desc.rotation = quat_from_q30(body.orientation_q30);
+    desc.angular_velocity = [
+        mrad_s_to_rad_s(body.angular_velocity_mrad_s[0]),
+        mrad_s_to_rad_s(body.angular_velocity_mrad_s[1]),
+        mrad_s_to_rad_s(body.angular_velocity_mrad_s[2]),
+    ];
     desc
 }
 
@@ -220,6 +231,167 @@ pub fn import_static(physics: &mut PhysicsWorld, wall: &StaticBox) -> BodyId {
     ]))
 }
 
+/// Micro-unit hinge axis (`1_000_000` = one) as a physics unit vector.
+///
+/// The value is passed through as `micro / 1e6`; the physics joint
+/// constructor normalises it and falls back to +Y for a zero axis.
+pub fn axis_from_micro(axis_micro: [i64; 3]) -> [f64; 3] {
+    [
+        axis_micro[0] as f64 / 1_000_000.0,
+        axis_micro[1] as f64 / 1_000_000.0,
+        axis_micro[2] as f64 / 1_000_000.0,
+    ]
+}
+
+/// Physics hinge axis as world micro-units, rounded and clamped to
+/// `±MAX_AXIS_MICRO` so the result is always a valid world axis.
+pub fn axis_to_micro(axis: [f64; 3]) -> [i64; 3] {
+    let max = MAX_AXIS_MICRO as f64;
+    let convert = |value: f64| -> i64 {
+        if value.is_finite() {
+            (value * 1_000_000.0).round().clamp(-max, max) as i64
+        } else {
+            0
+        }
+    };
+    [convert(axis[0]), convert(axis[1]), convert(axis[2])]
+}
+
+fn point_from_mm(offset_mm: [i64; 3]) -> [f64; 3] {
+    [
+        mm_to_m(offset_mm[0]),
+        mm_to_m(offset_mm[1]),
+        mm_to_m(offset_mm[2]),
+    ]
+}
+
+fn point_to_mm(offset_m: [f64; 3]) -> [i64; 3] {
+    [
+        m_to_mm(offset_m[0]),
+        m_to_mm(offset_m[1]),
+        m_to_mm(offset_m[2]),
+    ]
+}
+
+fn non_negative_to_i64(value: f64, max: i64) -> i64 {
+    if value.is_finite() {
+        (value.round() as i64).clamp(0, max)
+    } else {
+        0
+    }
+}
+
+/// Physics joint kind for a world joint kind.
+///
+/// Anchors convert millimetres → metres as raw offsets, the rest length
+/// converts millimetres → metres, hinge axes convert micro-units → unit f64
+/// (the constructor normalises them), and spring stiffness (N/m) and damping
+/// (N·s/m) keep their units as f64.
+pub fn joint_kind_to_physics(kind: &WorldJointKind) -> PhysicsJointKind {
+    match *kind {
+        WorldJointKind::Distance {
+            anchor_a_mm,
+            anchor_b_mm,
+            rest_mm,
+        } => PhysicsJointKind::distance(
+            point_from_mm(anchor_a_mm),
+            point_from_mm(anchor_b_mm),
+            mm_to_m(rest_mm),
+        ),
+        WorldJointKind::Hinge {
+            anchor_a_mm,
+            anchor_b_mm,
+            axis_a_micro,
+            axis_b_micro,
+        } => PhysicsJointKind::hinge(
+            point_from_mm(anchor_a_mm),
+            point_from_mm(anchor_b_mm),
+            axis_from_micro(axis_a_micro),
+            axis_from_micro(axis_b_micro),
+        ),
+        WorldJointKind::Spring {
+            anchor_a_mm,
+            anchor_b_mm,
+            rest_mm,
+            stiffness_n_m,
+            damping_ns_m,
+        } => PhysicsJointKind::spring(
+            point_from_mm(anchor_a_mm),
+            point_from_mm(anchor_b_mm),
+            mm_to_m(rest_mm),
+            stiffness_n_m as f64,
+            damping_ns_m as f64,
+        ),
+    }
+}
+
+/// World joint kind for a physics joint kind, suitable for
+/// [`World::add_joint`] / [`World::set_joint`].
+///
+/// Anchors and rest lengths round to whole millimetres (rest clamped `>= 0`),
+/// hinge axes become micro-units clamped to `±MAX_AXIS_MICRO`, and spring
+/// stiffness / damping round to whole units and clamp to their world maxima,
+/// so the returned kind always satisfies `JointKind::is_valid`.
+pub fn joint_kind_from_physics(kind: &PhysicsJointKind) -> WorldJointKind {
+    match *kind {
+        PhysicsJointKind::Distance {
+            local_anchor_a,
+            local_anchor_b,
+            rest_length,
+        } => WorldJointKind::Distance {
+            anchor_a_mm: point_to_mm(local_anchor_a),
+            anchor_b_mm: point_to_mm(local_anchor_b),
+            rest_mm: non_negative_to_i64(rest_length * 1000.0, i64::MAX / 2),
+        },
+        PhysicsJointKind::Hinge {
+            local_anchor_a,
+            local_anchor_b,
+            local_axis_a,
+            local_axis_b,
+        } => WorldJointKind::Hinge {
+            anchor_a_mm: point_to_mm(local_anchor_a),
+            anchor_b_mm: point_to_mm(local_anchor_b),
+            axis_a_micro: axis_to_micro(local_axis_a),
+            axis_b_micro: axis_to_micro(local_axis_b),
+        },
+        PhysicsJointKind::Spring {
+            local_anchor_a,
+            local_anchor_b,
+            rest_length,
+            stiffness,
+            damping,
+        } => WorldJointKind::Spring {
+            anchor_a_mm: point_to_mm(local_anchor_a),
+            anchor_b_mm: point_to_mm(local_anchor_b),
+            rest_mm: non_negative_to_i64(rest_length * 1000.0, i64::MAX / 2),
+            stiffness_n_m: non_negative_to_i64(stiffness, MAX_SPRING_STIFFNESS_N_M),
+            damping_ns_m: non_negative_to_i64(damping, MAX_SPRING_DAMPING_NS_M),
+        },
+    }
+}
+
+/// Adds `joint` to `physics`, resolving its world body ids through the
+/// `(world body id, physics handle)` table returned by [`import_zone`] or
+/// [`import_body`].
+///
+/// Returns `None` when either body is not in the table or the physics solver
+/// refuses the pair (same handle or out-of-range).
+pub fn import_joint(
+    physics: &mut PhysicsWorld,
+    bodies: &[(u64, BodyId)],
+    joint: &WorldJoint,
+) -> Option<JointId> {
+    let lookup = |world_id: u64| -> Option<BodyId> {
+        bodies
+            .iter()
+            .find(|(id, _)| *id == world_id)
+            .map(|(_, handle)| *handle)
+    };
+    let a = lookup(joint.a)?;
+    let b = lookup(joint.b)?;
+    physics.add_joint(a, b, joint_kind_to_physics(&joint.kind))
+}
+
 /// Handles of everything [`import_zone`] added: world body id → physics id,
 /// and world static id → physics id, both in source order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -228,6 +400,9 @@ pub struct ZoneImport {
     pub bodies: Vec<(u64, BodyId)>,
     /// Static boxes and capsules from the zone.
     pub statics: Vec<(u64, BodyId)>,
+    /// Joints of the zone whose two bodies were imported, world joint id →
+    /// physics handle.
+    pub joints: Vec<(u64, JointId)>,
 }
 
 /// Imports every body and static of one zone of `world` into `physics`.
@@ -245,15 +420,22 @@ pub fn import_zone(physics: &mut PhysicsWorld, world: &World, zone: u64) -> Zone
     for wall in source.statics() {
         out.statics.push((wall.id(), import_static(physics, wall)));
     }
+    for joint in world.joints() {
+        if joint.zone != zone {
+            continue;
+        }
+        if let Some(handle) = import_joint(physics, &out.bodies, joint) {
+            out.joints.push((joint.id, handle));
+        }
+    }
     out
 }
 
 /// Writes a solved physics body back into a plain world [`Body`] value.
 ///
-/// Always updates `center_mm` and `velocity_mm_s`. For a sphere it also
-/// writes `orientation_q30` and `angular_velocity_mrad_s`; a box or a capsule
-/// with a segment keeps its world orientation and spin untouched, because
-/// the integer solver has no oriented collider for them. `prev_center_mm`,
+/// Always updates `center_mm`, `velocity_mm_s`, `orientation_q30` and
+/// `angular_velocity_mrad_s` for every shape: the integer world carries a Q30
+/// orientation and spin for boxes and capsules too. `prev_center_mm`,
 /// `prev_orientation_q30` and `support_velocity_mm_s` are left alone: they
 /// belong to the world's own interpolation and tick state.
 pub fn export_body(rigid: &RigidBody, body: &mut Body) {
@@ -269,23 +451,21 @@ pub fn export_body(rigid: &RigidBody, body: &mut Body) {
         m_s_to_mm_s(velocity[1]),
         m_s_to_mm_s(velocity[2]),
     ];
-    if body.is_sphere() {
-        body.orientation_q30 = quat_to_q30(rigid.rotation());
-        let spin = rigid.angular_velocity();
-        body.angular_velocity_mrad_s = [
-            rad_s_to_mrad_s(spin[0]),
-            rad_s_to_mrad_s(spin[1]),
-            rad_s_to_mrad_s(spin[2]),
-        ];
-    }
+    body.orientation_q30 = quat_to_q30(rigid.rotation());
+    let spin = rigid.angular_velocity();
+    body.angular_velocity_mrad_s = [
+        rad_s_to_mrad_s(spin[0]),
+        rad_s_to_mrad_s(spin[1]),
+        rad_s_to_mrad_s(spin[2]),
+    ];
 }
 
 /// Writes a solved physics body back into `world`'s zone body `body_id`.
 ///
-/// Goes through the world's public setters (teleport, velocity, spin and —
-/// for a sphere — orientation), so the integer solver's copy of the body is
-/// moved too and the next tick starts from the solved state. Returns `false`
-/// when the zone or body does not exist.
+/// Goes through the world's public setters (teleport, velocity, spin and
+/// orientation), so the integer solver's copy of the body is moved too and
+/// the next tick starts from the solved state. Returns `false` when the zone
+/// or body does not exist.
 pub fn export_body_to_world(world: &mut World, zone: u64, body_id: u64, rigid: &RigidBody) -> bool {
     let Some(body) = world
         .zone(zone)
@@ -304,10 +484,8 @@ pub fn export_body_to_world(world: &mut World, zone: u64, body_id: u64, rigid: &
     export_body(rigid, &mut exported);
     let mut ok = world.teleport_body(zone, body_id, exported.center_mm);
     ok &= world.set_velocity(zone, body_id, exported.velocity_mm_s);
-    if body.is_sphere() {
-        ok &= world.set_body_orientation_q30(zone, body_id, exported.orientation_q30);
-        ok &= world.set_body_spin(zone, body_id, exported.angular_velocity_mrad_s);
-    }
+    ok &= world.set_body_orientation_q30(zone, body_id, exported.orientation_q30);
+    ok &= world.set_body_spin(zone, body_id, exported.angular_velocity_mrad_s);
     ok
 }
 

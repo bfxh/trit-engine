@@ -5,9 +5,10 @@ use crate::body::{BodyDesc, RigidBody};
 use crate::collide::{collide_pair, ContactCandidate};
 use crate::field::{FieldId, ForceField};
 use crate::joint::{
-    solve_joint_positions, solve_joint_velocities, solve_springs, Joint, JointId, JointKind,
+    hinge_angle_of, solve_hinge_actuators, solve_joint_positions, solve_joint_velocities,
+    solve_springs, Joint, JointId, JointKind, JointSettings, JointSolveState,
 };
-use crate::math::{add, cross, dot, is_finite3, normalize_or, scale, sub, Vec3};
+use crate::math::{add, cross, dot, is_finite3, length, length_sq, normalize_or, scale, sub, Vec3};
 use crate::shape::Shape;
 
 /// Handle to a body inside a [`PhysicsWorld`]. Indices are stable; bodies are
@@ -37,6 +38,39 @@ pub struct SolverConfig {
     pub penetration_slop: f64,
     /// Approach speed (m/s) below which restitution is ignored.
     pub restitution_threshold: f64,
+    /// Continuous collision detection (CCD) by adaptive temporal
+    /// sub-stepping (off by default, so ordinary scenes keep the exact
+    /// single-pass semi-implicit Euler step). When enabled, a step in which
+    /// a dynamic body would
+    /// travel farther than `ccd_fraction` of its smallest feature (linear
+    /// speed, or angular speed times its bounding radius) is split into
+    /// equal sub-steps so the narrow phase samples the motion before it can
+    /// tunnel through a thin obstacle. A step where no body is that fast is
+    /// not split, so ordinary scenes are bit-identical to CCD off.
+    pub ccd: bool,
+    /// Upper bound on sub-steps per [`PhysicsWorld::step`] (`>= 1`). Motion
+    /// beyond `ccd_max_substeps * ccd_fraction * smallest_feature` per step
+    /// is still under-sampled; the cap keeps the cost bounded.
+    pub ccd_max_substeps: usize,
+    /// Largest per-sub-step travel as a fraction of a body's smallest
+    /// feature (clamped to `0.05..=1.0`; `0.5` halves the feature per
+    /// sub-step).
+    pub ccd_fraction: f64,
+    /// Sleeping islands (off by default). When enabled, a dynamic body whose
+    /// linear and angular speeds stay under `sleep_linear_threshold` /
+    /// `sleep_angular_threshold` for `sleep_time` seconds, while every
+    /// dynamic body it touches or is jointed to does too, falls asleep:
+    /// velocities and forces are zeroed and the solver holds it as immovable
+    /// (so a resting stack costs no solver work) until woken by an impulse,
+    /// force, teleport or velocity setter, a contact with an awake body,
+    /// [`PhysicsWorld::wake_body`], or a joint partner waking.
+    pub sleep: bool,
+    /// Linear speed (m/s) at or below which a body counts as at rest.
+    pub sleep_linear_threshold: f64,
+    /// Angular speed (rad/s) at or below which a body counts as at rest.
+    pub sleep_angular_threshold: f64,
+    /// Seconds an island must stay at rest before it falls asleep.
+    pub sleep_time: f64,
 }
 
 impl Default for SolverConfig {
@@ -47,6 +81,13 @@ impl Default for SolverConfig {
             position_correction: 0.4,
             penetration_slop: 0.005,
             restitution_threshold: 1.0,
+            ccd: false,
+            ccd_max_substeps: 8,
+            ccd_fraction: 0.5,
+            sleep: false,
+            sleep_linear_threshold: 0.05,
+            sleep_angular_threshold: 0.05,
+            sleep_time: 0.5,
         }
     }
 }
@@ -86,6 +127,14 @@ pub struct StepStats {
     pub contacts: usize,
     /// Dynamic bodies integrated this step.
     pub dynamic_bodies: usize,
+    /// Joints removed this step because their constraint impulse exceeded
+    /// their `break_impulse` threshold.
+    pub broken_joints: usize,
+    /// Sub-steps the step was split into by CCD (`1` when not split).
+    pub substeps: usize,
+    /// Dynamic bodies asleep at the end of the step (0 unless
+    /// [`SolverConfig::sleep`] is enabled).
+    pub sleeping_bodies: usize,
 }
 
 struct SolverPoint {
@@ -122,6 +171,8 @@ pub struct PhysicsWorld {
     gravity: Vec3,
     fields: Vec<ForceField>,
     joints: Vec<Joint>,
+    /// Joints that broke during the most recent [`PhysicsWorld::step`].
+    broken: Vec<Joint>,
     config: SolverConfig,
     contacts: Vec<ContactManifold>,
     step_index: u64,
@@ -139,6 +190,7 @@ impl PhysicsWorld {
             },
             fields: Vec::new(),
             joints: Vec::new(),
+            broken: Vec::new(),
             config: SolverConfig::default(),
             contacts: Vec::new(),
             step_index: 0,
@@ -210,19 +262,63 @@ impl PhysicsWorld {
         self.fields.get(id.0)
     }
 
-    /// Adds a joint between two existing bodies and returns its handle.
+    /// Adds a joint with [`JointSettings::default`] (no limits, no motor,
+    /// unbreakable, connected bodies do not collide).
+    pub fn add_joint(&mut self, a: BodyId, b: BodyId, kind: JointKind) -> Option<JointId> {
+        self.add_joint_with(a, b, kind, JointSettings::default())
+    }
+
+    /// Adds a joint with explicit limits, motor, break threshold and contact
+    /// filtering.
     ///
     /// Returns `None` when either handle is out of range or both name the same
     /// body. Joints are solved in insertion order after the contact solver on
-    /// every velocity iteration and corrected in the split-impulse position
-    /// pass, so identical inputs stay bit-identical.
-    pub fn add_joint(&mut self, a: BodyId, b: BodyId, kind: JointKind) -> Option<JointId> {
+    /// every velocity iteration, corrected in the split-impulse position pass,
+    /// and their loads are checked against `break_impulse` after the step.
+    pub fn add_joint_with(
+        &mut self,
+        a: BodyId,
+        b: BodyId,
+        kind: JointKind,
+        settings: JointSettings,
+    ) -> Option<JointId> {
         if a == b || a.index() >= self.bodies.len() || b.index() >= self.bodies.len() {
             return None;
         }
         let id = JointId(self.joints.len());
-        self.joints.push(Joint { a, b, kind });
+        self.joints.push(Joint {
+            a,
+            b,
+            kind,
+            settings,
+        });
         Some(id)
+    }
+
+    /// Replaces an existing joint's settings, keeping bodies and kind.
+    ///
+    /// Returns `false` for an out-of-range handle.
+    pub fn set_joint_settings(&mut self, id: JointId, settings: JointSettings) -> bool {
+        let Some(joint) = self.joints.get_mut(id.0) else {
+            return false;
+        };
+        joint.settings = settings;
+        true
+    }
+
+    /// Joints that broke (were removed) during the most recent step, in
+    /// ascending joint order.
+    pub fn broken_joints(&self) -> &[Joint] {
+        &self.broken
+    }
+
+    /// Current hinge angle of joint `id` in radians (body B relative to body A
+    /// about A's hinge axis), or `None` for a non-hinge or unknown joint.
+    pub fn hinge_angle(&self, id: JointId) -> Option<f64> {
+        let joint = self.joints.get(id.0)?;
+        let a = self.bodies.get(joint.a.index())?;
+        let b = self.bodies.get(joint.b.index())?;
+        hinge_angle_of(a, b, &joint.kind).map(|(angle, _)| angle)
     }
 
     /// Replaces an existing joint's kind, keeping its body pair.
@@ -317,11 +413,112 @@ impl PhysicsWorld {
         self.step_index
     }
 
+    /// Whether body `id` is asleep (`false` for fixed, awake or unknown ids).
+    pub fn is_sleeping(&self, id: BodyId) -> bool {
+        self.bodies
+            .get(id.index())
+            .is_some_and(|body| body.is_sleeping())
+    }
+
+    /// Wakes body `id` (a no-op for an awake or fixed body). Returns `false`
+    /// for an out-of-range handle.
+    pub fn wake_body(&mut self, id: BodyId) -> bool {
+        match self.bodies.get_mut(id.index()) {
+            Some(body) => {
+                body.wake();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// How many dynamic bodies are asleep right now.
+    pub fn sleeping_count(&self) -> usize {
+        self.bodies.iter().filter(|b| b.is_sleeping()).count()
+    }
+
+    /// Wakes every sleeping body in an island that also holds an awake
+    /// dynamic body (contacts and joints connect bodies into islands).
+    fn wake_contact_islands(&mut self, manifolds: &[SolverManifold]) {
+        let count = self.bodies.len();
+        let pairs: Vec<(usize, usize)> = manifolds
+            .iter()
+            .filter(|m| self.bodies[m.a].is_dynamic() && self.bodies[m.b].is_dynamic())
+            .map(|m| (m.a, m.b))
+            .collect();
+        let roots = island_roots(count, &self.joints, &pairs);
+        let mut awake = vec![false; count];
+        for (index, body) in self.bodies.iter().enumerate() {
+            if body.is_active() {
+                awake[roots[index]] = true;
+            }
+        }
+        for (index, body) in self.bodies.iter_mut().enumerate() {
+            if body.is_sleeping() && awake[roots[index]] {
+                body.wake();
+            }
+        }
+    }
+
+    /// Advances the per-body sleep timers and puts whole resting islands to
+    /// sleep once every active member has been at rest for `sleep_time`.
+    fn update_sleeping(&mut self, dt: f64) {
+        let count = self.bodies.len();
+        let pairs: Vec<(usize, usize)> = self
+            .contacts
+            .iter()
+            .filter(|m| {
+                self.bodies[m.body_a.index()].is_dynamic()
+                    && self.bodies[m.body_b.index()].is_dynamic()
+            })
+            .map(|m| (m.body_a.index(), m.body_b.index()))
+            .collect();
+        let roots = island_roots(count, &self.joints, &pairs);
+        let linear = self.config.sleep_linear_threshold.max(0.0);
+        let angular = self.config.sleep_angular_threshold.max(0.0);
+        let hold = self.config.sleep_time.max(0.0);
+        let mut resting = vec![true; count];
+        let mut active_count = vec![0usize; count];
+        let mut ready = vec![0usize; count];
+        for (index, body) in self.bodies.iter().enumerate() {
+            if !body.is_active() {
+                continue;
+            }
+            let root = roots[index];
+            active_count[root] += 1;
+            let slow = length_sq(body.linear_velocity) <= linear * linear
+                && length_sq(body.angular_velocity) <= angular * angular;
+            if !slow {
+                resting[root] = false;
+            }
+        }
+        for (index, body) in self.bodies.iter_mut().enumerate() {
+            if !body.is_active() {
+                continue;
+            }
+            let root = roots[index];
+            if resting[root] {
+                body.sleep_timer += dt;
+                if body.sleep_timer >= hold {
+                    ready[root] += 1;
+                }
+            } else {
+                body.sleep_timer = 0.0;
+            }
+        }
+        for (index, body) in self.bodies.iter_mut().enumerate() {
+            let root = roots[index];
+            if body.is_active() && active_count[root] > 0 && ready[root] == active_count[root] {
+                body.fall_asleep();
+            }
+        }
+    }
+
     /// Total kinetic energy (translational + rotational) in joules.
     pub fn kinetic_energy(&self) -> f64 {
         self.bodies
             .iter()
-            .filter(|body| body.is_dynamic())
+            .filter(|body| body.is_active())
             .map(|body| {
                 let v = body.linear_velocity;
                 let w_world = body.angular_velocity;
@@ -340,28 +537,103 @@ impl PhysicsWorld {
     /// Non-finite or non-positive `dt` is ignored (empty stats, no state
     /// change); `dt` is clamped to `0.1` s to keep the semi-implicit integrator
     /// stable. For large gaps callers should sub-step.
+    ///
+    /// With [`SolverConfig::ccd`] on (the default), a step in which a dynamic
+    /// body would move farther than [`SolverConfig::ccd_fraction`] of its
+    /// smallest feature is split into equal sub-steps (at most
+    /// [`SolverConfig::ccd_max_substeps`]), each a full solver pass, so fast
+    /// bodies cannot jump through thin obstacles between narrow-phase samples.
+    /// A step that needs no split runs the single pass unchanged. The
+    /// statistics sum contact counts over the sub-steps and report the split
+    /// in [`StepStats::substeps`]; [`PhysicsWorld::contacts`] and
+    /// [`PhysicsWorld::broken_joints`] hold the step's results (joints broken
+    /// in any sub-step are all reported).
     pub fn step(&mut self, dt: f64) -> StepStats {
         if !dt.is_finite() || dt <= 0.0 {
             return StepStats::default();
         }
         let dt = dt.min(0.1);
-        let dynamic_bodies = self.bodies.iter().filter(|b| b.is_dynamic()).count();
-        if dynamic_bodies == 0 {
+        self.broken.clear();
+        if !self.bodies.iter().any(RigidBody::is_dynamic) {
             self.contacts.clear();
             self.step_index = self.step_index.wrapping_add(1);
             self.bodies.iter_mut().for_each(RigidBody::clear_forces);
             return StepStats {
-                manifolds: 0,
-                contacts: 0,
-                dynamic_bodies: 0,
+                substeps: 1,
+                ..StepStats::default()
             };
         }
+        let substeps = self.ccd_substeps(dt);
+        if substeps <= 1 {
+            let mut stats = self.step_once(dt);
+            stats.substeps = 1;
+            return stats;
+        }
+        let sub_dt = dt / substeps as f64;
+        let mut total = StepStats {
+            substeps,
+            ..StepStats::default()
+        };
+        for _ in 0..substeps {
+            let stats = self.step_once(sub_dt);
+            total.manifolds += stats.manifolds;
+            total.contacts += stats.contacts;
+            total.dynamic_bodies = stats.dynamic_bodies;
+            total.broken_joints += stats.broken_joints;
+        }
+        total
+    }
+
+    /// How many equal sub-steps [`PhysicsWorld::step`] should run for `dt`.
+    ///
+    /// One when CCD is off or no dynamic body is fast enough to move more
+    /// than `ccd_fraction` of its smallest feature in `dt`; otherwise the
+    /// largest ratio needed by any body, capped at `ccd_max_substeps`. Linear
+    /// travel is `|v| * dt`; rotation counts as `|omega| * bounding_radius *
+    /// dt`, so a spinning long box is split too.
+    fn ccd_substeps(&self, dt: f64) -> usize {
+        if !self.config.ccd {
+            return 1;
+        }
+        let max_substeps = self.config.ccd_max_substeps.max(1);
+        let fraction = if self.config.ccd_fraction.is_finite() {
+            self.config.ccd_fraction.clamp(0.05, 1.0)
+        } else {
+            0.5
+        };
+        let mut substeps = 1usize;
+        for body in &self.bodies {
+            if !body.is_dynamic() {
+                continue;
+            }
+            let linear = length(body.linear_velocity);
+            let radius = shape_bounding_radius(&body.shape);
+            let angular = length(body.angular_velocity) * radius;
+            let travel = (linear + angular) * dt;
+            if !travel.is_finite() || travel <= 0.0 {
+                continue;
+            }
+            let feature = (shape_smallest_feature(&body.shape) * fraction).max(1.0e-6);
+            let needed = (travel / feature).ceil();
+            if needed.is_finite() && needed > substeps as f64 {
+                substeps = needed.min(max_substeps as f64) as usize;
+            }
+        }
+        substeps.clamp(1, max_substeps)
+    }
+
+    /// One solver pass over `dt` (no CCD split). [`PhysicsWorld::step`] calls
+    /// this once, or once per CCD sub-step.
+    fn step_once(&mut self, dt: f64) -> StepStats {
+        let dynamic_bodies = self.bodies.iter().filter(|b| b.is_active()).count();
+        let broken_before = self.broken.len();
+        let mut joint_states = vec![JointSolveState::default(); self.joints.len()];
 
         // 1. Force fields: sampled in ascending body index, then field id
         //    order, and added as central forces for this step's integration.
         if !self.fields.is_empty() {
             for body in &mut self.bodies {
-                if !body.is_dynamic() {
+                if !body.is_active() {
                     continue;
                 }
                 let position = body.position();
@@ -379,7 +651,7 @@ impl PhysicsWorld {
 
         // 1b. Soft springs accumulate forces at their anchors for this step.
         if !self.joints.is_empty() {
-            solve_springs(&mut self.bodies, &self.joints);
+            solve_springs(&mut self.bodies, &self.joints, dt, &mut joint_states);
         }
 
         // 2. External forces, gravity and damping update velocities.
@@ -389,6 +661,11 @@ impl PhysicsWorld {
 
         // 3. Broad phase (AABB overlap, ascending index pairs) + narrow phase.
         let mut manifolds = self.detect_contacts();
+        // 3b. A sleeping island touched by an awake dynamic body wakes up
+        //     before the solver runs, so the contact moves both sides.
+        if self.config.sleep {
+            self.wake_contact_islands(&manifolds);
+        }
 
         // 4. Sequential impulse solver: contacts first, then joints in
         //    insertion order, repeated for every velocity iteration.
@@ -398,7 +675,8 @@ impl PhysicsWorld {
                 solve_manifold(&mut self.bodies, manifold);
             }
             if !self.joints.is_empty() {
-                solve_joint_velocities(&mut self.bodies, &self.joints, dt);
+                solve_joint_velocities(&mut self.bodies, &self.joints, dt, &mut joint_states);
+                solve_hinge_actuators(&mut self.bodies, &self.joints, dt, &mut joint_states);
             }
         }
 
@@ -445,32 +723,81 @@ impl PhysicsWorld {
                     if inv_sum <= 0.0 {
                         continue;
                     }
+                    // One push per manifold per iteration: moving the pair
+                    // for every contact point in turn overshoots a face
+                    // contact by its point count and shakes resting stacks
+                    // apart. Use the deepest point and relax all penetrations
+                    // by the same amount.
+                    let deepest = manifold
+                        .points
+                        .iter()
+                        .map(|point| (point.penetration, point.normal))
+                        .max_by(|left, right| left.0.total_cmp(&right.0));
+                    let Some((penetration, normal)) = deepest else {
+                        continue;
+                    };
+                    let excess = penetration - slop;
+                    if excess <= 0.0 {
+                        continue;
+                    }
+                    let push = excess * correction / inv_sum;
+                    if a.is_dynamic() {
+                        a.position = sub(a.position, scale(normal, push * a.inv_mass));
+                    }
+                    if b.is_dynamic() {
+                        b.position = add(b.position, scale(normal, push * b.inv_mass));
+                    }
+                    let applied = excess * correction;
                     for point in &mut manifold.points {
-                        let excess = point.penetration - slop;
-                        if excess <= 0.0 {
-                            continue;
-                        }
-                        let push = excess * correction / inv_sum;
-                        if a.is_dynamic() {
-                            a.position = sub(a.position, scale(point.normal, push * a.inv_mass));
-                        }
-                        if b.is_dynamic() {
-                            b.position = add(b.position, scale(point.normal, push * b.inv_mass));
-                        }
-                        point.penetration = (point.penetration - excess * correction).max(0.0);
+                        point.penetration = (point.penetration - applied).max(0.0);
                     }
                     self.bodies[manifold.a] = a;
                     self.bodies[manifold.b] = b;
                 }
                 if !self.joints.is_empty() {
-                    solve_joint_positions(&mut self.bodies, &self.joints, correction, slop);
+                    solve_joint_positions(
+                        &mut self.bodies,
+                        &self.joints,
+                        correction,
+                        slop,
+                        &joint_states,
+                    );
                 }
             }
         }
+        // 8. Break joints whose accumulated constraint impulse exceeded their
+        //    threshold; removed joints are reported through `broken_joints`.
+        if !self.joints.is_empty() {
+            let mut kept = Vec::with_capacity(self.joints.len());
+            for (index, joint) in self.joints.drain(..).enumerate() {
+                let state = &joint_states[index];
+                let broke = state.broken
+                    || joint
+                        .settings
+                        .break_impulse
+                        .filter(|threshold| threshold.is_finite() && *threshold >= 0.0)
+                        .is_some_and(|threshold| state.load > threshold);
+                if broke {
+                    self.broken.push(joint);
+                } else {
+                    kept.push(joint);
+                }
+            }
+            self.joints = kept;
+        }
+        // 9. Sleeping islands: an island whose dynamic bodies all stayed
+        //    under the speed thresholds for `sleep_time` falls asleep as one.
+        if self.config.sleep {
+            self.update_sleeping(dt);
+        }
+        let sleeping_bodies = self.bodies.iter().filter(|b| b.is_sleeping()).count();
         let stats = StepStats {
             manifolds: manifolds.len(),
             contacts: manifolds.iter().map(|m| m.points.len()).sum(),
             dynamic_bodies,
+            broken_joints: self.broken.len() - broken_before,
+            substeps: 0,
+            sleeping_bodies,
         };
         self.step_index = self.step_index.wrapping_add(1);
         stats
@@ -483,8 +810,25 @@ impl PhysicsWorld {
         for body in &self.bodies {
             aabbs.push(body.shape.aabb(body.position, body.rotation));
         }
+        let filtered: Vec<(usize, usize)> = self
+            .joints
+            .iter()
+            .filter(|joint| !joint.settings.collide_connected)
+            .map(|joint| {
+                let a = joint.a.index();
+                let b = joint.b.index();
+                if a < b {
+                    (a, b)
+                } else {
+                    (b, a)
+                }
+            })
+            .collect();
         for i in 0..count {
             for j in (i + 1)..count {
+                if !filtered.is_empty() && filtered.contains(&(i, j)) {
+                    continue;
+                }
                 let a = &self.bodies[i];
                 let b = &self.bodies[j];
                 if !a.is_dynamic() && !b.is_dynamic() {
@@ -545,6 +889,72 @@ impl PhysicsWorld {
             }
         }
         manifolds
+    }
+}
+
+/// Root of `index` in the union-find forest `parent`.
+fn island_root(parent: &mut [usize], mut index: usize) -> usize {
+    while parent[index] != index {
+        parent[index] = parent[parent[index]];
+        index = parent[index];
+    }
+    index
+}
+
+fn island_union(parent: &mut [usize], a: usize, b: usize) {
+    let root_a = island_root(parent, a);
+    let root_b = island_root(parent, b);
+    if root_a != root_b {
+        parent[root_b] = root_a;
+    }
+}
+
+/// Groups bodies into islands connected by `pairs` (dynamic-dynamic contacts)
+/// and joints. Returns the root index of each body; fixed bodies are nodes
+/// but never bridge two dynamic bodies because only dynamic-dynamic pairs
+/// are unioned.
+fn island_roots(count: usize, joints: &[Joint], pairs: &[(usize, usize)]) -> Vec<usize> {
+    let mut parent: Vec<usize> = (0..count).collect();
+    for &(a, b) in pairs {
+        island_union(&mut parent, a, b);
+    }
+    for joint in joints {
+        island_union(&mut parent, joint.a.index(), joint.b.index());
+    }
+    (0..count)
+        .map(|index| island_root(&mut parent, index))
+        .collect()
+}
+
+/// Largest distance from a shape's centre to any of its points: the radius of
+/// its bounding sphere. Used to turn angular speed into surface travel.
+fn shape_bounding_radius(shape: &Shape) -> f64 {
+    match *shape {
+        Shape::Sphere { radius } => radius,
+        Shape::Box { half_extents } => length(half_extents),
+        Shape::Capsule {
+            radius,
+            half_height,
+        } => radius + half_height,
+    }
+}
+
+/// Smallest thickness of a shape: the linear distance a body can travel in
+/// one CCD sub-step before it could skip over this feature.
+fn shape_smallest_feature(shape: &Shape) -> f64 {
+    match *shape {
+        Shape::Sphere { radius } => radius,
+        Shape::Box { half_extents } => half_extents[0].min(half_extents[1]).min(half_extents[2]),
+        Shape::Capsule {
+            radius,
+            half_height,
+        } => {
+            if half_height > 0.0 {
+                radius.min(half_height)
+            } else {
+                radius
+            }
+        }
     }
 }
 

@@ -164,7 +164,7 @@ fn scene_version_twelve_keeps_the_rolling_grip() {
     assert!(world.set_platform_rolling_grip(platform, 600));
 
     let text = world.to_scene_text();
-    assert!(text.starts_with("trit-world 12\n"), "{text}");
+    assert!(text.starts_with("trit-world 14\n"), "{text}");
     assert!(text.contains("friction:1000 grip:600"), "{text}");
     let loaded = World::from_scene_text(&text).expect("v9 loads");
     assert_eq!(

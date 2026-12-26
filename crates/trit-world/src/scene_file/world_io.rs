@@ -10,7 +10,7 @@ impl World {
     /// body after a load cannot reuse a live id.
     pub fn to_scene_text(&self) -> String {
         let mut out = String::new();
-        let _ = writeln!(out, "{WORLD_HEADER_V12}");
+        let _ = writeln!(out, "{WORLD_HEADER_V14}");
         write_world_lines(self, &mut out);
         out
     }
@@ -33,10 +33,12 @@ impl World {
             && header != WORLD_HEADER_V10
             && header != WORLD_HEADER_V11
             && header != WORLD_HEADER_V12
+            && header != WORLD_HEADER_V13
+            && header != WORLD_HEADER_V14
         {
             return Err(parse_error(
                 line,
-                format!("expected `{WORLD_HEADER_V1}` to `{WORLD_HEADER_V12}`"),
+                format!("expected `{WORLD_HEADER_V1}` to `{WORLD_HEADER_V14}`"),
             ));
         }
         let world = parse_world(&mut reader, line)?;

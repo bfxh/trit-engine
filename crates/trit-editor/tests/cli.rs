@@ -302,7 +302,7 @@ fn convert_writes_canonical_files_for_every_input_kind() {
     fs::write(&prefab_path, canonical_prefab.trim_end_matches('\n')).unwrap();
     // an older world version is upgraded to version 11 by to_scene_text
     let canonical_world = sample_world().to_scene_text();
-    let older_world = canonical_world.replacen("trit-world 12", "trit-world 10", 1);
+    let older_world = canonical_world.replacen("trit-world 14", "trit-world 10", 1);
     fs::write(&world_path, &older_world).unwrap();
     assert_ne!(older_world, canonical_world);
 

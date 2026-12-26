@@ -175,7 +175,7 @@ fn storm_field_roundtrips_scene_text_and_set_text() {
     assert_eq!(id, 1);
 
     let text = world.to_scene_text();
-    assert!(text.starts_with("trit-world 12\n"), "{text}");
+    assert!(text.starts_with("trit-world 14\n"), "{text}");
     assert!(
         text.contains(
             "field 1 3 1 storm 0 0 1250000 100000 8000 40000 15000 6000 600000 800000 2500 400000 1 250000\n"
@@ -207,7 +207,7 @@ fn storm_field_roundtrips_scene_text_and_set_text() {
 
 #[test]
 fn malformed_storm_records_are_rejected() {
-    let base = "trit-world 12\ncell_mm 2000\nticks 0\nnext 1 1 1 2\nzone 1\n";
+    let base = "trit-world 14\ncell_mm 2000\nticks 0\nnext 1 1 1 2\nzone 1\n";
     // cx cz time height rc0 vmax wmax amb wdx wdz gust suction tornado drag
     let good = "field 1 1 1 storm 0 0 0 100000 4000 0 0 1000 1000000 0 0 0 0 0\nend\n";
     assert!(World::from_scene_text(&format!("{base}{good}")).is_ok());

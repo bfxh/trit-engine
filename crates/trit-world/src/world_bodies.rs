@@ -212,6 +212,7 @@ impl World {
             return false;
         }
         self.sim.space_mut(zone).remove_body(id);
+        self.remove_joints_touching(zone, id);
         // Queries read the body grid; leaving the dead box there would hand out
         // an index that no longer exists until the next tick rebuild.
         self.rebuild_body_grid(zone);
@@ -294,13 +295,14 @@ impl World {
         found && self.sim.space_mut(zone).set_velocity(id, velocity_mm_s)
     }
 
-    /// Set a sphere's angular velocity, milliradians per second, world axes.
+    /// Set a body's angular velocity, milliradians per second, world axes.
     ///
-    /// Returns `false` for a missing body or a shape whose collider would
-    /// change under rotation (a box or a capsule with a non-zero segment).
-    /// Values are clamped to [`MAX_BODY_SPIN_MRAD_S`] per component. While the
-    /// sphere is supported, the kinematic rolling rule overwrites this on the
-    /// next tick; in free flight the value persists.
+    /// Every shape — sphere, box and vertical capsule — carries a spin and a
+    /// Q30 orientation, integrated every tick. Values are clamped to
+    /// [`MAX_BODY_SPIN_MRAD_S`] per component. Returns `false` for a missing
+    /// body. While a sphere is supported, the kinematic rolling rule overwrites
+    /// this on the next tick; a box or capsule keeps its spin until a contact
+    /// impulse or the world's fields change it.
     pub fn set_body_spin(&mut self, zone: u64, id: u64, spin_mrad_s: [i64; 3]) -> bool {
         let spin =
             spin_mrad_s.map(|value| value.clamp(-MAX_BODY_SPIN_MRAD_S, MAX_BODY_SPIN_MRAD_S));
@@ -310,29 +312,23 @@ impl World {
         let Some(body) = zone_ref.bodies.iter_mut().find(|body| body.id == id) else {
             return false;
         };
-        if !body.is_sphere() {
-            return false;
-        }
         body.angular_velocity_mrad_s = spin;
         true
     }
 
-    /// A sphere's current spin, or `None` for a non-sphere or missing body.
+    /// A body's current spin, or `None` for a missing body or zone.
     pub fn body_spin(&self, zone: u64, id: u64) -> Option<[i64; 3]> {
         self.zone(zone)
             .and_then(|zone| zone.body(id))
-            .filter(|body| body.is_sphere())
             .map(|body| body.angular_velocity_mrad_s)
     }
 
-    /// Set a sphere's orientation, Q30 unit quaternion `[x, y, z, w]`.
+    /// Set a body's orientation, Q30 unit quaternion `[x, y, z, w]`.
     ///
-    /// Returns `false` for a missing body or for a box / capsule with a
-    /// segment: their collider is axis-aligned in the solver. The quaternion
-    /// is normalised (a zero one falls back to identity) and written to both
-    /// the current and previous orientation, so view interpolation does not
-    /// smear across the jump. This is the write side for a sphere driven by
-    /// another solver; the tick's rolling rule may overwrite it next tick.
+    /// Works for every shape. The quaternion is normalised (a zero one falls
+    /// back to identity) and written to both the current and previous
+    /// orientation, so view interpolation does not smear across the jump.
+    /// Returns `false` for a missing body.
     pub fn set_body_orientation_q30(
         &mut self,
         zone: u64,
@@ -345,12 +341,98 @@ impl World {
         let Some(body) = zone_ref.bodies.iter_mut().find(|body| body.id == id) else {
             return false;
         };
-        if !body.is_sphere() {
-            return false;
-        }
         let orientation = normalize_quat(orientation_q30.map(i128::from));
         body.orientation_q30 = orientation;
         body.prev_orientation_q30 = orientation;
+        true
+    }
+
+    /// Body-space principal moments of inertia `[Ix, Iy, Iz]` in `mass · mm²`.
+    ///
+    /// Box: `Ix = m (hy² + hz²) / 3` and cyclic. Sphere: `2/5 m r²`.
+    /// Capsule: a solid cylinder plus sphere composite, see the crate docs'
+    /// angular dynamics notes. `None` for a missing body; `[0; 3]` for an
+    /// immovable one (`mass == 0`, infinite inertia).
+    pub fn body_inertia_diagonal(&self, zone: u64, id: u64) -> Option<[i128; 3]> {
+        let body = self.zone(zone)?.body(id)?;
+        Some(inertia_diagonal(body))
+    }
+
+    /// Apply a pure world-space torque impulse `mass · mm² / s` to a body.
+    ///
+    /// The spin delta is `1000 · R I_local⁻¹ Rᵀ τ` milliradians per second,
+    /// through the body's orientation and shape inertia, clamped to
+    /// [`MAX_BODY_SPIN_MRAD_S`]. Returns `false` for a missing body or an
+    /// immovable one (`mass == 0`).
+    pub fn apply_body_angular_impulse(
+        &mut self,
+        zone: u64,
+        id: u64,
+        torque_impulse: [i64; 3],
+    ) -> bool {
+        let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == zone) else {
+            return false;
+        };
+        let Some(body) = zone_ref.bodies.iter_mut().find(|body| body.id == id) else {
+            return false;
+        };
+        if body.mass == 0 {
+            return false;
+        }
+        let delta = angular_delta_mrad(body, torque_impulse.map(i128::from));
+        let spin = [0, 1, 2].map(|axis| body.angular_velocity_mrad_s[axis] as i128 + delta[axis]);
+        body.angular_velocity_mrad_s = clamp_spin(spin);
+        true
+    }
+
+    /// Apply a world-space linear impulse `mass · mm / s` at `offset_mm` from
+    /// the body's centre of mass.
+    ///
+    /// Updates the linear velocity by `J / m` and the spin by the angular
+    /// impulse `r × J` through the inertia tensor, then hands the new linear
+    /// velocity to the solver so the next tick starts from it. An off-centre
+    /// kick both moves and tumbles the body; a centre kick (`offset_mm == [0;
+    /// 3]`) only moves it. Returns `false` for a missing body or an immovable
+    /// one (`mass == 0`).
+    pub fn apply_body_impulse_at_point(
+        &mut self,
+        zone: u64,
+        id: u64,
+        impulse_mass_mm_s: [i64; 3],
+        offset_mm: [i64; 3],
+    ) -> bool {
+        let updated = {
+            let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == zone) else {
+                return false;
+            };
+            let Some(body) = zone_ref.bodies.iter_mut().find(|body| body.id == id) else {
+                return false;
+            };
+            if body.mass == 0 {
+                return false;
+            }
+            let mass = body.mass as i128;
+            let velocity = [
+                (body.velocity_mm_s[0] as i128 + impulse_mass_mm_s[0] as i128 / mass) as i64,
+                (body.velocity_mm_s[1] as i128 + impulse_mass_mm_s[1] as i128 / mass) as i64,
+                (body.velocity_mm_s[2] as i128 + impulse_mass_mm_s[2] as i128 / mass) as i64,
+            ];
+            let torque = [
+                offset_mm[1] as i128 * impulse_mass_mm_s[2] as i128
+                    - offset_mm[2] as i128 * impulse_mass_mm_s[1] as i128,
+                offset_mm[2] as i128 * impulse_mass_mm_s[0] as i128
+                    - offset_mm[0] as i128 * impulse_mass_mm_s[2] as i128,
+                offset_mm[0] as i128 * impulse_mass_mm_s[1] as i128
+                    - offset_mm[1] as i128 * impulse_mass_mm_s[0] as i128,
+            ];
+            let delta = angular_delta_mrad(body, torque);
+            let spin =
+                [0, 1, 2].map(|axis| body.angular_velocity_mrad_s[axis] as i128 + delta[axis]);
+            body.velocity_mm_s = velocity;
+            body.angular_velocity_mrad_s = clamp_spin(spin);
+            velocity
+        };
+        self.sim.space_mut(zone).set_velocity(id, updated);
         true
     }
 
@@ -421,11 +503,6 @@ impl World {
             body.center_mm[1] = feet + half_mm[1];
             body.prev_center_mm = body.center_mm;
             body.support_velocity_mm_s = [0; 3];
-            if !matches!(shape, Shape::Capsule(capsule) if capsule.half_height_mm == 0) {
-                body.orientation_q30 = IDENTITY_ORIENTATION_Q30;
-                body.prev_orientation_q30 = IDENTITY_ORIENTATION_Q30;
-                body.angular_velocity_mrad_s = [0; 3];
-            }
             (body.aabb(), body.center_mm)
         };
         match shape {

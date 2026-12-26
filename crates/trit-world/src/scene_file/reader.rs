@@ -26,6 +26,10 @@ pub(super) const WORLD_HEADER_V11: &str = "trit-world 11";
 
 pub(super) const WORLD_HEADER_V12: &str = "trit-world 12";
 
+pub(super) const WORLD_HEADER_V13: &str = "trit-world 13";
+
+pub(super) const WORLD_HEADER_V14: &str = "trit-world 14";
+
 /// Current world scene-text version written by [`World::to_scene_text`].
 ///
 /// Version 2 adds explicit `zone` records, so an empty zone (one with only a
@@ -35,7 +39,7 @@ pub(super) const WORLD_HEADER_V12: &str = "trit-world 12";
 /// appends a per-static `asset` id. Version 6 appends a per-static shape token,
 /// so a level can hold a vertical capsule as well as a box. Version 7 appends
 /// a per-platform sideways friction token, `friction:<permille>`, so a
-/// frictionless platform survives a save. Version 8 appends a sphere's
+/// frictionless platform survives a save. Version 8 appends a body's
 /// `spin:<x>:<y>:<z>` (milliradians per second) and
 /// `quat:<x>:<y>:<z>:<w>` (Q30) after the shape token. A spherical body writes
 /// the readable `sphere:<radius>` shape; a non-sphere writes zero spin and
@@ -49,8 +53,17 @@ pub(super) const WORLD_HEADER_V12: &str = "trit-world 12";
 /// (`field <id> <zone> <enabled> storm <cx> <cz> <time_us> <height> <rc0>
 /// <vmax> <wmax> <amb> <wdx> <wdz> <gust> <suction> <tornado> <drag>`), the
 /// integer twin of `NsWind.windAt`. Versions 1-11 still load; the next save
-/// writes version 12.
-pub const SCENE_VERSION: u32 = 12;
+/// writes version 12. Version 13 adds a fifth number to the `next` line
+/// (`next joint`) and `joint` records (`joint <id> <zone> <a> <b> <kind> ...`)
+/// for the integer joints: `distance` (anchors + rest), `hinge` (anchors +
+/// two axes in micro-units) and `spring` (anchors + rest + stiffness N/m +
+/// damping N·s/m). Versions 1-12 load with no joints and `next joint = 1`.
+/// Version 14 lets every shape carry its `spin` and `quat`: boxes and
+/// capsules now have angular dynamics, so a rotated or spinning box survives
+/// a save; versions 1-13 files with a box/capsule spin or orientation are
+/// still rejected only when the format itself did not allow them (v8+ loads
+/// them for every shape).
+pub const SCENE_VERSION: u32 = 14;
 
 pub(super) const SET_HEADER: &str = "trit-scenes 1";
 

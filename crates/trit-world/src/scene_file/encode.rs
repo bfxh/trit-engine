@@ -7,8 +7,8 @@ pub(super) fn write_world_lines(world: &World, out: &mut String) {
     let _ = writeln!(out, "ticks {}", world.ticks);
     let _ = writeln!(
         out,
-        "next {} {} {} {}",
-        world.next_body, world.next_static, world.next_trigger, world.next_field
+        "next {} {} {} {} {}",
+        world.next_body, world.next_static, world.next_trigger, world.next_field, world.next_joint
     );
 
     let mut zone_ids: Vec<u64> = world.zones().iter().map(|zone| zone.id()).collect();
@@ -225,6 +225,82 @@ pub(super) fn write_world_lines(world: &World, out: &mut String) {
                     wind.suction_micro,
                     u8::from(wind.tornado),
                     wind.drag_micro_s
+                );
+            }
+        }
+    }
+
+    let mut joints: Vec<&crate::WorldJoint> = world.joints().iter().collect();
+    joints.sort_unstable_by_key(|joint| joint.id);
+    for joint in joints {
+        match joint.kind {
+            crate::JointKind::Distance {
+                anchor_a_mm,
+                anchor_b_mm,
+                rest_mm,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "joint {} {} {} {} distance {} {} {} {} {} {} {rest_mm}",
+                    joint.id,
+                    joint.zone,
+                    joint.a,
+                    joint.b,
+                    anchor_a_mm[0],
+                    anchor_a_mm[1],
+                    anchor_a_mm[2],
+                    anchor_b_mm[0],
+                    anchor_b_mm[1],
+                    anchor_b_mm[2]
+                );
+            }
+            crate::JointKind::Hinge {
+                anchor_a_mm,
+                anchor_b_mm,
+                axis_a_micro,
+                axis_b_micro,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "joint {} {} {} {} hinge {} {} {} {} {} {} {} {} {} {} {} {}",
+                    joint.id,
+                    joint.zone,
+                    joint.a,
+                    joint.b,
+                    anchor_a_mm[0],
+                    anchor_a_mm[1],
+                    anchor_a_mm[2],
+                    anchor_b_mm[0],
+                    anchor_b_mm[1],
+                    anchor_b_mm[2],
+                    axis_a_micro[0],
+                    axis_a_micro[1],
+                    axis_a_micro[2],
+                    axis_b_micro[0],
+                    axis_b_micro[1],
+                    axis_b_micro[2]
+                );
+            }
+            crate::JointKind::Spring {
+                anchor_a_mm,
+                anchor_b_mm,
+                rest_mm,
+                stiffness_n_m,
+                damping_ns_m,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "joint {} {} {} {} spring {} {} {} {} {} {} {rest_mm} {stiffness_n_m} {damping_ns_m}",
+                    joint.id,
+                    joint.zone,
+                    joint.a,
+                    joint.b,
+                    anchor_a_mm[0],
+                    anchor_a_mm[1],
+                    anchor_a_mm[2],
+                    anchor_b_mm[0],
+                    anchor_b_mm[1],
+                    anchor_b_mm[2]
                 );
             }
         }

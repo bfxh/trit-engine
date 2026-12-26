@@ -149,6 +149,57 @@ impl World {
         }
     }
 
+    /// Every body and static an axis-aligned box overlaps in `zone`.
+    ///
+    /// `center` and `half_mm` describe the query box in the zone's millimetre
+    /// space. The box's AABB is the broad phase; the narrow phase is exact: a
+    /// box body or static keeps the AABB test, a capsule uses the rounded
+    /// capsule-versus-box distance, so a query in the envelope corner but
+    /// outside the radius is not a hit. A negative half extent finds nothing.
+    pub fn overlaps_box(&self, zone: u64, center: [i64; 3], half_mm: [i64; 3]) -> ZoneOverlap {
+        self.overlaps_box_inner(zone, center, half_mm, None)
+    }
+
+    /// [`World::overlaps_box`] for a query box on `layer` that reacts to `mask`.
+    pub fn overlaps_box_filtered(
+        &self,
+        zone: u64,
+        center: [i64; 3],
+        half_mm: [i64; 3],
+        layer: u16,
+        mask: u16,
+    ) -> ZoneOverlap {
+        self.overlaps_box_inner(zone, center, half_mm, Some((layer, mask)))
+    }
+
+    fn overlaps_box_inner(
+        &self,
+        zone: u64,
+        center: [i64; 3],
+        half_mm: [i64; 3],
+        filter: Option<(u16, u16)>,
+    ) -> ZoneOverlap {
+        if half_mm.iter().any(|half| *half < 0) {
+            return ZoneOverlap {
+                zone,
+                ..ZoneOverlap::default()
+            };
+        }
+        let query = Aabb::new(
+            [
+                center[0] - half_mm[0],
+                center[1] - half_mm[1],
+                center[2] - half_mm[2],
+            ],
+            [
+                center[0] + half_mm[0],
+                center[1] + half_mm[1],
+                center[2] + half_mm[2],
+            ],
+        );
+        self.overlaps_inner(zone, query, filter)
+    }
+
     /// Sweeps a sphere of `radius_mm` from `ray.origin` along `ray` and returns
     /// the first body or static box it touches within `max_t`.
     ///
@@ -163,7 +214,7 @@ impl World {
     /// Walks the zone's bodies and statics linearly (no grid acceleration); a
     /// negative radius, a zero direction or a negative `max_t` returns `None`.
     pub fn cast_sphere(&self, zone: u64, radius_mm: i64, ray: &Ray, max_t: f32) -> Option<RayHit> {
-        self.cast_sphere_inner(zone, radius_mm, ray, max_t, None)
+        self.cast_shape_inner(zone, SweepShape::Sphere { radius_mm }, ray, max_t, None)
     }
 
     /// [`World::cast_sphere`] for a sphere sweep on `layer` that reacts to `mask`.
@@ -176,19 +227,94 @@ impl World {
         layer: u16,
         mask: u16,
     ) -> Option<RayHit> {
-        self.cast_sphere_inner(zone, radius_mm, ray, max_t, Some((layer, mask)))
+        self.cast_shape_inner(
+            zone,
+            SweepShape::Sphere { radius_mm },
+            ray,
+            max_t,
+            Some((layer, mask)),
+        )
     }
 
-    fn cast_sphere_inner(
+    /// Sweeps a vertical capsule `capsule` from `ray.origin` (its centre) along
+    /// `ray` and returns the first body or static it touches within `max_t`.
+    ///
+    /// Exact Minkowski sweep: against a box the rounded box grows by the
+    /// capsule's half height along y and by its radius as the rounding; against
+    /// a vertical capsule the segments merge (half heights add) and the radii
+    /// add. Touching at the start reports `0`; ties go to the body. A negative
+    /// radius or half height, a zero direction or a negative `max_t` returns
+    /// `None`.
+    pub fn cast_capsule(
         &self,
         zone: u64,
-        radius_mm: i64,
+        capsule: Capsule,
+        ray: &Ray,
+        max_t: f32,
+    ) -> Option<RayHit> {
+        self.cast_shape_inner(zone, SweepShape::Capsule(capsule), ray, max_t, None)
+    }
+
+    /// [`World::cast_capsule`] for a capsule sweep on `layer` that reacts to `mask`.
+    pub fn cast_capsule_filtered(
+        &self,
+        zone: u64,
+        capsule: Capsule,
+        ray: &Ray,
+        max_t: f32,
+        layer: u16,
+        mask: u16,
+    ) -> Option<RayHit> {
+        self.cast_shape_inner(
+            zone,
+            SweepShape::Capsule(capsule),
+            ray,
+            max_t,
+            Some((layer, mask)),
+        )
+    }
+
+    /// Sweeps an axis-aligned box (`half_mm`, centred at `ray.origin`) along
+    /// `ray` and returns the first body or static it touches within `max_t`.
+    ///
+    /// Exact Minkowski sweep: against a box the two axis-aligned boxes add
+    /// their half extents; against a vertical capsule the box's y extent grows
+    /// by the capsule's half height and the corners round by its radius; a
+    /// touching start reports `0`; ties go to the body. A negative half extent,
+    /// a zero direction or a negative `max_t` returns `None`.
+    pub fn cast_box(&self, zone: u64, half_mm: [i64; 3], ray: &Ray, max_t: f32) -> Option<RayHit> {
+        self.cast_shape_inner(zone, SweepShape::Box(half_mm), ray, max_t, None)
+    }
+
+    /// [`World::cast_box`] for a box sweep on `layer` that reacts to `mask`.
+    pub fn cast_box_filtered(
+        &self,
+        zone: u64,
+        half_mm: [i64; 3],
+        ray: &Ray,
+        max_t: f32,
+        layer: u16,
+        mask: u16,
+    ) -> Option<RayHit> {
+        self.cast_shape_inner(
+            zone,
+            SweepShape::Box(half_mm),
+            ray,
+            max_t,
+            Some((layer, mask)),
+        )
+    }
+
+    fn cast_shape_inner(
+        &self,
+        zone: u64,
+        sweep: SweepShape,
         ray: &Ray,
         max_t: f32,
         filter: Option<(u16, u16)>,
     ) -> Option<RayHit> {
         let zone_ref = self.zone(zone)?;
-        if radius_mm < 0 || max_t.is_nan() || max_t < 0.0 {
+        if !sweep.is_valid() || max_t.is_nan() || max_t < 0.0 {
             return None;
         }
         let origin = [
@@ -222,18 +348,7 @@ impl World {
                     continue;
                 }
             }
-            let t = match wall.shape() {
-                Shape::Box => sweep_box(origin, dir, radius_mm as f64, &wall.aabb(), limit),
-                Shape::Capsule(capsule) => sweep_capsule(
-                    origin,
-                    dir,
-                    radius_mm as f64 + capsule.radius_mm as f64,
-                    wall.aabb().center(),
-                    capsule.half_height_mm as f64,
-                    limit,
-                ),
-            };
-            if let Some(t) = t {
+            if let Some(t) = sweep.sweep_static(origin, dir, wall, limit) {
                 consider(HitTarget::Static(wall.id()), t);
             }
         }
@@ -243,18 +358,7 @@ impl World {
                     continue;
                 }
             }
-            let t = match body.shape {
-                Shape::Box => sweep_box(origin, dir, radius_mm as f64, &body.aabb(), limit),
-                Shape::Capsule(capsule) => sweep_capsule(
-                    origin,
-                    dir,
-                    radius_mm as f64 + capsule.radius_mm as f64,
-                    body.center_mm,
-                    capsule.half_height_mm as f64,
-                    limit,
-                ),
-            };
-            if let Some(t) = t {
+            if let Some(t) = sweep.sweep_body(origin, dir, body, limit) {
                 consider(HitTarget::Body(body.id), t);
             }
         }
@@ -541,6 +645,7 @@ impl World {
             statics: Vec::new(),
             grid: Grid::new(self.cell_mm),
             static_grid: Grid::new(self.cell_mm),
+            grid_signature: None,
         });
         self.zones.last_mut().expect("just pushed")
     }
@@ -560,7 +665,10 @@ impl World {
         self.ticks
     }
 
-    /// Grid rebuilds since creation (one per zone per tick).
+    /// Grid rebuilds since creation: one per zone on the first tick and on
+    /// every later tick where some body in the zone changed bounds (moved,
+    /// appeared or was removed). A tick where nothing moved skips the
+    /// rebuild and adds zero.
     pub fn grid_rebuilds(&self) -> u64 {
         self.grid_rebuilds
     }
@@ -768,4 +876,145 @@ fn sweep_capsule(
         qc += c * c;
         (qa, qb, qc)
     })
+}
+
+/// The convex shape a [`World::cast_sphere`] / [`World::cast_capsule`] /
+/// [`World::cast_box`] sweep moves. Each variant is centred on the ray origin;
+/// every sweep is the exact Minkowski sum of the moving shape and travel, so
+/// rounded corners stay rounded.
+#[derive(Clone, Copy, Debug)]
+enum SweepShape {
+    /// Sphere of `radius_mm`.
+    Sphere { radius_mm: i64 },
+    /// Vertical capsule (same convention as a capsule body).
+    Capsule(Capsule),
+    /// Axis-aligned box with `half_mm` half extents.
+    Box([i64; 3]),
+}
+
+impl SweepShape {
+    fn is_valid(&self) -> bool {
+        match self {
+            Self::Sphere { radius_mm } => *radius_mm >= 0,
+            Self::Capsule(capsule) => capsule.radius_mm >= 0 && capsule.half_height_mm >= 0,
+            Self::Box(half) => half.iter().all(|h| *h >= 0),
+        }
+    }
+
+    /// Sweep against a static axis-aligned box.
+    ///
+    /// Every variant is a box/segment "core" swept with a rounding radius:
+    /// box ⊕ box adds half extents (radius 0), capsule ⊕ box extends the box
+    /// along y by the capsule's half height and rounds by its radius, sphere ⊕
+    /// box is the rounded box itself.
+    fn sweep_box(&self, origin: [f64; 3], dir: [f64; 3], aabb: &Aabb, limit: f64) -> Option<f64> {
+        match self {
+            Self::Sphere { radius_mm } => sweep_box(origin, dir, *radius_mm as f64, aabb, limit),
+            Self::Capsule(capsule) => {
+                let extended = Aabb::new(
+                    [
+                        aabb.min[0],
+                        aabb.min[1] - capsule.half_height_mm,
+                        aabb.min[2],
+                    ],
+                    [
+                        aabb.max[0],
+                        aabb.max[1] + capsule.half_height_mm,
+                        aabb.max[2],
+                    ],
+                );
+                sweep_box(origin, dir, capsule.radius_mm as f64, &extended, limit)
+            }
+            Self::Box(half) => {
+                let extended = Aabb::new(
+                    [
+                        aabb.min[0] - half[0],
+                        aabb.min[1] - half[1],
+                        aabb.min[2] - half[2],
+                    ],
+                    [
+                        aabb.max[0] + half[0],
+                        aabb.max[1] + half[1],
+                        aabb.max[2] + half[2],
+                    ],
+                );
+                sweep_box(origin, dir, 0.0, &extended, limit)
+            }
+        }
+    }
+
+    /// Sweep against a static vertical capsule at `center`.
+    ///
+    /// Capsule ⊕ capsule merges the two vertical segments (half heights add)
+    /// and adds the radii. A sphere is a capsule with zero half height, so the
+    /// two round variants share one formula; box ⊕ capsule extends the box
+    /// along y by the capsule's half height and rounds it by the capsule radius.
+    fn sweep_capsule(
+        &self,
+        origin: [f64; 3],
+        dir: [f64; 3],
+        center: [i64; 3],
+        target: Capsule,
+        limit: f64,
+    ) -> Option<f64> {
+        match self {
+            Self::Sphere { radius_mm } => sweep_capsule(
+                origin,
+                dir,
+                *radius_mm as f64 + target.radius_mm as f64,
+                center,
+                target.half_height_mm as f64,
+                limit,
+            ),
+            Self::Capsule(capsule) => sweep_capsule(
+                origin,
+                dir,
+                capsule.radius_mm as f64 + target.radius_mm as f64,
+                center,
+                (capsule.half_height_mm + target.half_height_mm) as f64,
+                limit,
+            ),
+            Self::Box(half) => {
+                let reach =
+                    |axis: usize| half[axis] + if axis == 1 { target.half_height_mm } else { 0 };
+                let extended = Aabb::new(
+                    [
+                        center[0] - reach(0),
+                        center[1] - reach(1),
+                        center[2] - reach(2),
+                    ],
+                    [
+                        center[0] + reach(0),
+                        center[1] + reach(1),
+                        center[2] + reach(2),
+                    ],
+                );
+                sweep_box(origin, dir, target.radius_mm as f64, &extended, limit)
+            }
+        }
+    }
+
+    fn sweep_static(
+        &self,
+        origin: [f64; 3],
+        dir: [f64; 3],
+        wall: &StaticBox,
+        limit: f64,
+    ) -> Option<f64> {
+        match wall.shape() {
+            Shape::Box => self.sweep_box(origin, dir, &wall.aabb(), limit),
+            Shape::Capsule(capsule) => {
+                self.sweep_capsule(origin, dir, wall.aabb().center(), capsule, limit)
+            }
+        }
+    }
+
+    fn sweep_body(&self, origin: [f64; 3], dir: [f64; 3], body: &Body, limit: f64) -> Option<f64> {
+        match body.shape {
+            Shape::Box => self.sweep_box(origin, dir, &body.aabb(), limit),
+            Shape::Capsule(capsule) => {
+                self.sweep_capsule(origin, dir, body.center_mm, capsule, limit)
+            }
+        }
+    }
 }

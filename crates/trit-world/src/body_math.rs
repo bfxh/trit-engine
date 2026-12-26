@@ -52,6 +52,30 @@ pub(super) fn quat_mul(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
     ])
 }
 
+/// Rotate a vector by a Q30 unit quaternion `[x, y, z, w]` (`q · v · q⁻¹`).
+///
+/// Pure integer: the quaternion components are Q30, `v` is in any integer
+/// unit (mm, mass·mm²/s, …), and every division truncates toward zero.
+pub(super) fn quat_rotate(q: [i32; 4], v: [i128; 3]) -> [i128; 3] {
+    let scale = QUAT_ONE as i128;
+    let (x, y, z, w) = (q[0] as i128, q[1] as i128, q[2] as i128, q[3] as i128);
+    // t = 2 · (q_vec × v)
+    let tx = 2 * (y * v[2] - z * v[1]) / scale;
+    let ty = 2 * (z * v[0] - x * v[2]) / scale;
+    let tz = 2 * (x * v[1] - y * v[0]) / scale;
+    // v' = v + w · t + q_vec × t
+    [
+        v[0] + (w * tx + (y * tz - z * ty)) / scale,
+        v[1] + (w * ty + (z * tx - x * tz)) / scale,
+        v[2] + (w * tz + (x * ty - y * tx)) / scale,
+    ]
+}
+
+/// Rotate a world-space vector into the body's local frame (`q⁻¹ · v · q`).
+pub(super) fn quat_rotate_inverse(q: [i32; 4], v: [i128; 3]) -> [i128; 3] {
+    quat_rotate([-q[0], -q[1], -q[2], q[3]], v)
+}
+
 /// Integrate a world-axis angular velocity into a Q30 orientation.
 ///
 /// The tick is split so each sub-step is at most 50 mrad. At that size the

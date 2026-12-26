@@ -26,9 +26,11 @@
 
 use std::collections::HashMap;
 
+mod angular;
 mod body_math;
 mod events;
 mod fields;
+mod joints;
 mod level_pack;
 mod platform;
 mod scene_file;
@@ -49,6 +51,7 @@ use trit_sim::{Sim, SpaceStats, StepStats};
 use trit_spatial::{sweep_toi, Grid};
 pub use trit_spatial::{Aabb, Capsule, Ray, Shape};
 
+use self::angular::*;
 pub use self::body_math::ZoneSolve;
 use self::body_math::*;
 use self::events::*;
@@ -56,6 +59,9 @@ pub use self::events::{
     ContactEvent, ContactPhase, StaticSweep, Trigger, TriggerEvent, TriggerPhase, WorldStats,
 };
 pub use self::fields::{FieldKind, FieldSpec, WindField, WorldField};
+pub use self::joints::{
+    JointKind, WorldJoint, MAX_AXIS_MICRO, MAX_SPRING_DAMPING_NS_M, MAX_SPRING_STIFFNESS_N_M,
+};
 use self::platform::*;
 pub use self::platform::{Platform, StuckBody, RIDE_SKIN_MM};
 pub use self::set::{SetStats, WorldSet};

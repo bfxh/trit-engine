@@ -40,6 +40,16 @@ pub enum ReplayError {
         /// Missing field id.
         id: u64,
     },
+    /// No joint with this id exists in the world.
+    JointNotFound {
+        /// Missing joint id.
+        id: u64,
+    },
+    /// A joint command named the same body twice or carried parameters outside
+    /// their documented domain (`JointKind::is_valid`).
+    InvalidJoint,
+    /// A binary joint spec carried a kind tag unknown to this crate.
+    UnknownJointKind(u8),
     /// A binary field spec carried an enabled byte other than `0` or `1`.
     InvalidFieldEnabled(u8),
     /// A binary field spec carried a field-kind tag unknown to this crate.
@@ -144,6 +154,9 @@ impl fmt::Display for ReplayError {
                 write!(f, "static {id} does not exist in zone {zone}")
             }
             Self::FieldNotFound { id } => write!(f, "field {id} does not exist"),
+            Self::JointNotFound { id } => write!(f, "joint {id} does not exist"),
+            Self::InvalidJoint => write!(f, "joint command is invalid"),
+            Self::UnknownJointKind(tag) => write!(f, "unknown joint kind tag {tag}"),
             Self::InvalidFieldEnabled(byte) => {
                 write!(f, "field enabled flag must be 0 or 1, found {byte}")
             }

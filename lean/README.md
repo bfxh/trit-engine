@@ -33,6 +33,12 @@
   - 点重力：`gravity_integer_component_error`（Plummer 分量取整误差 ≤ 1/2 mm/s²）、`gravity_integer_clamped_bound`（夹取后界）；
   - Q30 风场：`fromQ30_error`（取整误差 ≤ 1/2 LSB）、`fromQ30_round_trip`（整数→Q30→整数无损）、`q30Mul_error`（乘法误差 ≤ 1/2 LSB）、`ceilQ30_spec`（`wind_bound_x_mm_s` / `wind_bound_y_mm_s` 的向上取整覆盖 Q30 值且为最小 2^30 倍数）、`q30Clamp01_bounds` / `q30ClampUnit_bounds`、`wind_assembly_bounds`（在预阵风界上叠加阵风项仍落在 `windBoundX` / `windBoundY` 内，对应 `WindField::wind_at` 的整数装配）。
 
+- 关节内核（第 111 轮，`TritEngine/JointKernel.lean`，对应 `crates/trit-world/src/joints.rs`）：
+  - 位置投影（`Distance` / `Hinge` 共用）：`joint_projection_closes_gap`（质量加权投影后间距恰好等于 `rest`）、`joint_hinge_closes_gap`（`rest = 0` 时两端锚点重合）、`joint_projection_com`（投影前后 `ma·pa + mb·pb` 不变，质心不动）、`joint_projection_fixed_a` / `joint_projection_fixed_b`（一端 `mass = 0` 固定时权重 `0/1` 或 `1/0`，只移动可动体且间距仍为 `rest`）；
+  - 速度投影：`joint_velocity_zero`（沿约束轴相对速度归零）、`joint_velocity_momentum`（沿轴动量 `ma·va + mb·vb` 守恒）；
+  - 弹簧（`F = k·extension − c·vrel`）：`spring_zero_at_rest`（静止在 rest 长度时无冲量）、`spring_stretched_pulls_together`（拉伸时张力为正，a 被拉向 b）、`spring_compressed_pushes_apart`（压缩时张力为负，两体被推开）、`spring_damping_opposes_approach`（rest 长度下靠近时阻尼给负张力）、`spring_momentum_preserved`（等大反向冲量按质量除后总动量不变）。
+  - 未建模：`isqrt` 精确性、`i128` 截断与饱和（由 Rust 单测断言整数界）。
+
 以上定理都在各自文件末尾 `#print axioms` 自检，只依赖 `propext` / `Classical.choice` / `Quot.sound`（或零公理），没有 `sorry`。
 
 ## 未验证

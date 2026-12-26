@@ -1,18 +1,20 @@
 //! Versioned binary persistence for [`Replay`].
 //!
-//! # Format (version 2)
+//! # Format (version 3)
 //!
 //! All integer fields are little-endian. The file starts with a 22-byte header:
 //!
 //! | Offset | Size | Field |
 //! |--------|------|-------|
 //! | 0      | 10   | magic `TRITREPLAY` (ASCII) |
-//! | 10     | 4    | format version (`u32`, currently `2`) |
+//! | 10     | 4    | format version (`u32`, currently `3`) |
 //! | 14     | 8    | checksum: FNV-1a 64 of every byte after this field |
 //! | 22     | ...  | payload |
 //!
-//! Version 2 keeps the version-1 payload layout and adds three command tags; a
-//! version-1 file (which cannot contain those tags) still decodes.
+//! Version 2 keeps the version-1 payload layout and adds three field command
+//! tags; a version-1 file (which cannot contain those tags) still decodes.
+//! Version 3 adds three joint command tags; a version-1 or version-2 file
+//! (which cannot contain them) still decodes.
 //!
 //! Payload, in order:
 //!
@@ -33,7 +35,17 @@
 //!   - `8` `Signal`: `u32` byte length followed by UTF-8 bytes (empty allowed);
 //!   - `9` `AddField` (v2): `zone u64`, field spec;
 //!   - `10` `SetField` (v2): `id u64`, field spec;
-//!   - `11` `RemoveField` (v2): `id u64`.
+//!   - `11` `RemoveField` (v2): `id u64`;
+//!   - `12` `AddJoint` (v3): `zone u64`, `a u64`, `b u64`, joint spec;
+//!   - `13` `SetJoint` (v3): `id u64`, joint spec;
+//!   - `14` `RemoveJoint` (v3): `id u64`.
+//!
+//! A joint spec is `kind u8`, then `i64` parameters:
+//! - kind `1` distance: `anchor_a [i64; 3]`, `anchor_b [i64; 3]`, `rest_mm`;
+//! - kind `2` hinge: `anchor_a [i64; 3]`, `anchor_b [i64; 3]`, `axis_a [i64; 3]`,
+//!   `axis_b [i64; 3]`;
+//! - kind `3` spring: `anchor_a [i64; 3]`, `anchor_b [i64; 3]`, `rest_mm`,
+//!   `stiffness_n_m`, `damping_ns_m`.
 //!
 //! A field spec is `enabled u8` (`0` or `1`), `kind u8`, then `i64` parameters:
 //! - kind `1` point gravity: `center [i64; 3]`, `gm`, `softening`, `max_accel`;
@@ -58,7 +70,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use trit_world::{FieldKind, FieldSpec, WindField, World};
+use trit_world::{FieldKind, FieldSpec, JointKind, WindField, World};
 
 use crate::command::ReplayCommand;
 use crate::digest::{digest_text, fnv1a_64, WorldDigest};
@@ -72,8 +84,9 @@ use crate::{
 /// File magic: `TRITREPLAY`.
 pub(crate) const MAGIC: &[u8; 10] = b"TRITREPLAY";
 /// The format version this crate writes.
-pub(crate) const FORMAT_VERSION: u32 = 2;
-/// Oldest format version this crate still decodes (version 1 has no field commands).
+pub(crate) const FORMAT_VERSION: u32 = 3;
+/// Oldest format version this crate still decodes (version 1 has no field or
+/// joint commands, version 2 no joint commands).
 pub(crate) const MIN_FORMAT_VERSION: u32 = 1;
 /// Magic (10) + version (4) + checksum (8).
 pub(crate) const HEADER_LEN: usize = 10 + 4 + 8;
@@ -92,6 +105,13 @@ const TAG_SIGNAL: u8 = 8;
 const TAG_ADD_FIELD: u8 = 9;
 const TAG_SET_FIELD: u8 = 10;
 const TAG_REMOVE_FIELD: u8 = 11;
+const TAG_ADD_JOINT: u8 = 12;
+const TAG_SET_JOINT: u8 = 13;
+const TAG_REMOVE_JOINT: u8 = 14;
+
+const JOINT_KIND_DISTANCE: u8 = 1;
+const JOINT_KIND_HINGE: u8 = 2;
+const JOINT_KIND_SPRING: u8 = 3;
 
 const FIELD_KIND_POINT_GRAVITY: u8 = 1;
 const FIELD_KIND_BUOYANCY: u8 = 2;
@@ -107,6 +127,15 @@ pub(crate) fn field_spec_encoded_len(spec: &FieldSpec) -> usize {
         FieldKind::BoxAccel { .. } => 9 * 8,
         FieldKind::WindDrag { .. } => 4 * 8,
         FieldKind::Wind(_) => 13 * 8 + 1,
+    }
+}
+
+/// Encoded byte length of one joint kind (`kind` byte and parameters).
+pub(crate) fn joint_kind_encoded_len(kind: &JointKind) -> usize {
+    1 + match kind {
+        JointKind::Distance { .. } => 7 * 8,
+        JointKind::Hinge { .. } => 12 * 8,
+        JointKind::Spring { .. } => 9 * 8,
     }
 }
 
@@ -128,6 +157,9 @@ pub(crate) fn command_encoded_len(command: &ReplayCommand) -> usize {
         ReplayCommand::AddField { spec, .. } => 1 + 8 + field_spec_encoded_len(spec),
         ReplayCommand::SetField { spec, .. } => 1 + 8 + field_spec_encoded_len(spec),
         ReplayCommand::RemoveField { .. } => 1 + 8,
+        ReplayCommand::AddJoint { kind, .. } => 1 + 8 + 8 + 8 + joint_kind_encoded_len(kind),
+        ReplayCommand::SetJoint { kind, .. } => 1 + 8 + joint_kind_encoded_len(kind),
+        ReplayCommand::RemoveJoint { .. } => 1 + 8,
         ReplayCommand::Signal(text) => 1 + 4 + text.len(),
     }
 }
@@ -213,6 +245,47 @@ fn encode_field_spec(out: &mut Vec<u8>, spec: &FieldSpec) {
     }
 }
 
+fn encode_joint_kind(out: &mut Vec<u8>, kind: &JointKind) {
+    match *kind {
+        JointKind::Distance {
+            anchor_a_mm,
+            anchor_b_mm,
+            rest_mm,
+        } => {
+            out.push(JOINT_KIND_DISTANCE);
+            push_point(out, anchor_a_mm);
+            push_point(out, anchor_b_mm);
+            push_i64(out, rest_mm);
+        }
+        JointKind::Hinge {
+            anchor_a_mm,
+            anchor_b_mm,
+            axis_a_micro,
+            axis_b_micro,
+        } => {
+            out.push(JOINT_KIND_HINGE);
+            push_point(out, anchor_a_mm);
+            push_point(out, anchor_b_mm);
+            push_point(out, axis_a_micro);
+            push_point(out, axis_b_micro);
+        }
+        JointKind::Spring {
+            anchor_a_mm,
+            anchor_b_mm,
+            rest_mm,
+            stiffness_n_m,
+            damping_ns_m,
+        } => {
+            out.push(JOINT_KIND_SPRING);
+            push_point(out, anchor_a_mm);
+            push_point(out, anchor_b_mm);
+            push_i64(out, rest_mm);
+            push_i64(out, stiffness_n_m);
+            push_i64(out, damping_ns_m);
+        }
+    }
+}
+
 fn encode_command(out: &mut Vec<u8>, command: &ReplayCommand) {
     match command {
         ReplayCommand::SpawnBox {
@@ -291,6 +364,22 @@ fn encode_command(out: &mut Vec<u8>, command: &ReplayCommand) {
         }
         ReplayCommand::RemoveField { id } => {
             out.push(TAG_REMOVE_FIELD);
+            push_u64(out, *id);
+        }
+        ReplayCommand::AddJoint { zone, a, b, kind } => {
+            out.push(TAG_ADD_JOINT);
+            push_u64(out, *zone);
+            push_u64(out, *a);
+            push_u64(out, *b);
+            encode_joint_kind(out, kind);
+        }
+        ReplayCommand::SetJoint { id, kind } => {
+            out.push(TAG_SET_JOINT);
+            push_u64(out, *id);
+            encode_joint_kind(out, kind);
+        }
+        ReplayCommand::RemoveJoint { id } => {
+            out.push(TAG_REMOVE_JOINT);
             push_u64(out, *id);
         }
         ReplayCommand::Signal(text) => {
@@ -423,9 +512,36 @@ fn decode_field_spec(cursor: &mut Cursor<'_>) -> Result<FieldSpec, ReplayError> 
     Ok(FieldSpec { enabled, kind })
 }
 
+fn decode_joint_kind(cursor: &mut Cursor<'_>) -> Result<JointKind, ReplayError> {
+    Ok(match cursor.u8()? {
+        JOINT_KIND_DISTANCE => JointKind::Distance {
+            anchor_a_mm: cursor.point()?,
+            anchor_b_mm: cursor.point()?,
+            rest_mm: cursor.i64()?,
+        },
+        JOINT_KIND_HINGE => JointKind::Hinge {
+            anchor_a_mm: cursor.point()?,
+            anchor_b_mm: cursor.point()?,
+            axis_a_micro: cursor.point()?,
+            axis_b_micro: cursor.point()?,
+        },
+        JOINT_KIND_SPRING => JointKind::Spring {
+            anchor_a_mm: cursor.point()?,
+            anchor_b_mm: cursor.point()?,
+            rest_mm: cursor.i64()?,
+            stiffness_n_m: cursor.i64()?,
+            damping_ns_m: cursor.i64()?,
+        },
+        other => return Err(ReplayError::UnknownJointKind(other)),
+    })
+}
+
 fn decode_command(cursor: &mut Cursor<'_>, version: u32) -> Result<ReplayCommand, ReplayError> {
     let tag = cursor.u8()?;
     if version < 2 && tag >= TAG_ADD_FIELD {
+        return Err(ReplayError::UnknownCommandTag(tag));
+    }
+    if version < 3 && tag >= TAG_ADD_JOINT {
         return Err(ReplayError::UnknownCommandTag(tag));
     }
     match tag {
@@ -475,6 +591,17 @@ fn decode_command(cursor: &mut Cursor<'_>, version: u32) -> Result<ReplayCommand
             spec: decode_field_spec(cursor)?,
         }),
         TAG_REMOVE_FIELD => Ok(ReplayCommand::RemoveField { id: cursor.u64()? }),
+        TAG_ADD_JOINT => Ok(ReplayCommand::AddJoint {
+            zone: cursor.u64()?,
+            a: cursor.u64()?,
+            b: cursor.u64()?,
+            kind: decode_joint_kind(cursor)?,
+        }),
+        TAG_SET_JOINT => Ok(ReplayCommand::SetJoint {
+            id: cursor.u64()?,
+            kind: decode_joint_kind(cursor)?,
+        }),
+        TAG_REMOVE_JOINT => Ok(ReplayCommand::RemoveJoint { id: cursor.u64()? }),
         TAG_SIGNAL => {
             let len = cursor.u32()? as usize;
             if len > MAX_SIGNAL_BYTES {

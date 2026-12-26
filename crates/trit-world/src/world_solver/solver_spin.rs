@@ -139,25 +139,24 @@ impl World {
         }
     }
 
-    /// Advance every sphere's orientation by its spin and remember the previous
+    /// Advance every body's orientation by its spin and remember the previous
     /// sample for view interpolation.
     ///
-    /// Non-spheres are pinned to identity here, not just at spawn: their
-    /// collider has no orientation, so a stray scene value cannot leak into a
-    /// rendered box or capsule that the solver does not match.
+    /// Every shape — sphere, box and vertical capsule — integrates its Q30
+    /// orientation the same way: a free body tumbles, a spinning one keeps
+    /// turning, and a resting body with zero spin keeps its orientation.
+    /// Contact impulses and the angular impulse API are what change the spin;
+    /// this step only integrates it.
     pub(super) fn integrate_spins(&mut self, dt_ns: u64) {
         for zone in &mut self.zones {
             for body in &mut zone.bodies {
                 body.prev_orientation_q30 = body.orientation_q30;
-                if body.is_sphere() {
+                if body.angular_velocity_mrad_s != [0; 3] {
                     body.orientation_q30 = integrate_orientation(
                         body.orientation_q30,
                         body.angular_velocity_mrad_s,
                         dt_ns,
                     );
-                } else {
-                    body.orientation_q30 = IDENTITY_ORIENTATION_Q30;
-                    body.angular_velocity_mrad_s = [0; 3];
                 }
             }
         }

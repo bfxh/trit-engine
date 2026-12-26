@@ -2,8 +2,30 @@
 
 use super::*;
 
+/// FNV-1a signature of every body's id and bounding box in a zone. Equal
+/// signatures mean the body grid would be filled with exactly the same cells.
+fn body_grid_signature(bodies: &[Body]) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET;
+    let mut mix = |value: u64| {
+        hash ^= value;
+        hash = hash.wrapping_mul(PRIME);
+    };
+    mix(bodies.len() as u64);
+    for body in bodies {
+        mix(body.id);
+        let aabb = body.aabb();
+        for value in aabb.min.iter().chain(aabb.max.iter()) {
+            mix(*value as u64);
+        }
+    }
+    hash
+}
+
 impl World {
-    /// Advance every zone by `dt_ns`, then rebuild its grid.
+    /// Advance every zone by `dt_ns`, then refresh its grid when the zone's
+    /// body bounds changed since the previous rebuild.
     pub fn tick(&mut self, dt_ns: u64) -> WorldStats {
         // Platforms move first: a rider has to be carried before the solver
         // integrates it, or every lift starts with the body one delta inside the
@@ -12,6 +34,9 @@ impl World {
         // Force fields adjust velocities once per tick before the solver moves
         // anything; with no active field this is a no-op.
         self.apply_fields(dt_ns);
+        // Spring joints add their velocity delta before anything moves, like
+        // fields do. Distance and hinge joints are projected after the step.
+        self.apply_joint_forces(dt_ns);
         // The edits made since the previous tick become this tick's record, the
         // same one-tick shape contacts use: a tick that saw no edits reports none.
         self.static_sweeps = std::mem::take(&mut self.pending_sweeps);
@@ -43,15 +68,24 @@ impl World {
                 body.stuck_ticks = mover.blocked_ticks();
                 bodies += 1;
             }
-            zone.grid.clear();
-            for body in &zone.bodies {
-                zone.grid.insert(body.aabb());
+            // Incremental broad phase: refill the body grid only when some
+            // body's bounds changed since the grid was last built. A tick that
+            // moved nothing (a resting scene) keeps the existing grid and
+            // counts no rebuild.
+            let signature = body_grid_signature(&zone.bodies);
+            if zone.grid_signature != Some(signature) {
+                zone.grid.clear();
+                for body in &zone.bodies {
+                    zone.grid.insert(body.aabb());
+                }
+                zone.grid_signature = Some(signature);
+                rebuilds += 1;
             }
-            rebuilds += 1;
         }
         self.grid_rebuilds += rebuilds;
         self.apply_static_contacts();
         self.apply_sphere_contacts();
+        self.solve_joint_constraints();
         self.rebuild_support(support_before, dt_ns > 0);
         self.integrate_spins(dt_ns);
         self.observe_triggers();

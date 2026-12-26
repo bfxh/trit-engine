@@ -10,7 +10,7 @@ use trit_replay::{
     apply_command, digest_world, Replay, ReplayCommand, ReplayDivergence, ReplayEffect,
     ReplayEffectCounts, ReplayError, ReplayRecorder, WorldDigest, MAX_DT_NS, MAX_SIGNAL_BYTES,
 };
-use trit_world::{FieldKind, FieldSpec, World};
+use trit_world::{FieldKind, FieldSpec, JointKind, World};
 
 type FailureCase = (ReplayCommand, fn(&ReplayError) -> bool);
 
@@ -185,6 +185,7 @@ fn recorded_world_replays_clean_and_reproduces_scene_text_every_frame() {
             bodies_spawned: 2,
             statics_added: 1,
             fields_added: 0,
+            joints_added: 0,
             changed: 6,
             signals: 3,
         }
@@ -406,6 +407,7 @@ fn mod_commands_convert_and_drive_a_recorded_replay() {
             bodies_spawned: 1,
             statics_added: 0,
             fields_added: 0,
+            joints_added: 0,
             changed: 4, // teleport, set_velocity, set_velocity, despawn
             signals: 1,
         }
@@ -721,6 +723,7 @@ fn play_with_hook_injection_reports_divergence_and_stops() {
             bodies_spawned: 2,
             statics_added: 1,
             fields_added: 0,
+            joints_added: 0,
             changed: 2,
             signals: 2,
         }
@@ -864,7 +867,7 @@ fn replay_seed_carries_force_fields_through_recording_and_playback() {
     assert_ne!(text0, text1, "the fields actually move the body");
     let replay = recorder.finish();
 
-    assert!(replay.initial_text().starts_with("trit-world 12\n"));
+    assert!(replay.initial_text().starts_with("trit-world 14\n"));
     assert!(
         replay
             .initial_text()
@@ -1002,9 +1005,112 @@ fn field_commands_add_set_and_remove_fields_during_replay() {
             bodies_spawned: 0,
             statics_added: 0,
             fields_added: 2,
+            joints_added: 0,
             changed: 2, // set_field, remove_field
             signals: 0,
         }
     );
     assert_eq!(report.final_digest, replay.frames()[3].digest());
+}
+
+#[test]
+fn joint_commands_add_set_and_remove_joints_during_replay() {
+    let mut world = build_world();
+    world.spawn(
+        1,
+        trit_world::Aabb::new([-25, 975, -25], [25, 1_025, 25]),
+        [0; 3],
+        1,
+    );
+    world.spawn(
+        1,
+        trit_world::Aabb::new([275, 975, -25], [325, 1_025, 25]),
+        [0; 3],
+        1,
+    );
+    let mut recorder = ReplayRecorder::new(&world, DT).unwrap();
+
+    // Frame 0: a distance joint at the current separation holds both bodies.
+    let distance = JointKind::Distance {
+        anchor_a_mm: [0; 3],
+        anchor_b_mm: [0; 3],
+        rest_mm: 300,
+    };
+    recorder
+        .step(
+            &mut world,
+            &[ReplayCommand::AddJoint {
+                zone: 1,
+                a: 1,
+                b: 2,
+                kind: distance,
+            }],
+        )
+        .unwrap();
+    let held = world.to_scene_text();
+    assert!(held.contains("joint 1 1 1 2 distance 0 0 0 0 0 0 300\n"));
+
+    // Frame 1: swap it to a tighter spring; the bodies are pulled together.
+    let spring = JointKind::Spring {
+        anchor_a_mm: [0; 3],
+        anchor_b_mm: [0; 3],
+        rest_mm: 200,
+        stiffness_n_m: 500,
+        damping_ns_m: 50,
+    };
+    recorder
+        .step(
+            &mut world,
+            &[ReplayCommand::SetJoint {
+                id: 1,
+                kind: spring,
+            }],
+        )
+        .unwrap();
+    let pulled = world.to_scene_text();
+    assert_ne!(pulled, held);
+    let separation = world.zone(1).unwrap().body(2).unwrap().center_mm[0]
+        - world.zone(1).unwrap().body(1).unwrap().center_mm[0];
+    assert!(
+        separation < 300,
+        "spring pulls the bodies closer: {separation}"
+    );
+    assert!(pulled.contains("spring 0 0 0 0 0 0 200 500 50\n"));
+
+    // Frame 2: remove the joint; the record is gone and the id is retired.
+    recorder
+        .step(&mut world, &[ReplayCommand::RemoveJoint { id: 1 }])
+        .unwrap();
+    let free = world.to_scene_text();
+    assert!(!free.contains("joint "));
+
+    let replay = recorder.finish();
+    assert_eq!(replay.len(), 3);
+    assert_eq!(replay.frames()[0].commands().len(), 1);
+    assert_eq!(replay.frames()[1].commands().len(), 1);
+    assert_eq!(replay.frames()[2].commands().len(), 1);
+
+    // Binary roundtrip keeps the joint commands and playback matches the live world.
+    let decoded = Replay::from_bytes(&replay.to_bytes()).unwrap();
+    assert_eq!(decoded, replay);
+
+    let mut played = decoded;
+    let mut texts = Vec::new();
+    let report = played
+        .play_with(|_, replayed| texts.push(replayed.to_scene_text()))
+        .unwrap();
+    assert!(report.is_clean(), "{report:?}");
+    assert_eq!(texts, vec![held, pulled, free]);
+    assert_eq!(
+        report.effects,
+        ReplayEffectCounts {
+            bodies_spawned: 0,
+            statics_added: 0,
+            fields_added: 0,
+            joints_added: 1,
+            changed: 2, // set_joint, remove_joint
+            signals: 0,
+        }
+    );
+    assert_eq!(report.final_digest, replay.frames()[2].digest());
 }

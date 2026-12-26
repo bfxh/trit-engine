@@ -33,10 +33,10 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
         .next()
         .ok_or_else(|| parse_error(line, "missing `next`"))?;
     fields = tokens(text);
-    if fields.len() != 4 && fields.len() != 5 {
+    if !(4..=6).contains(&fields.len()) {
         return Err(parse_error(
             line,
-            format!("expected 4 or 5 fields on `next`, found {}", fields.len()),
+            format!("expected 4 to 6 fields on `next`, found {}", fields.len()),
         ));
     }
     if fields[0] != "next" {
@@ -45,8 +45,13 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
     let next_body = u64_at(&fields, 1, line, "next body")?;
     let next_static = u64_at(&fields, 2, line, "next static")?;
     let next_trigger = u64_at(&fields, 3, line, "next trigger")?;
-    let next_field = if fields.len() == 5 {
+    let next_field = if fields.len() >= 5 {
         u64_at(&fields, 4, line, "next field")?
+    } else {
+        1
+    };
+    let next_joint = if fields.len() == 6 {
+        u64_at(&fields, 5, line, "next joint")?
     } else {
         1
     };
@@ -59,6 +64,8 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
     let mut platform_ids = HashSet::new();
     let mut field_ids = HashSet::new();
     let mut world_fields: Vec<WorldField> = Vec::new();
+    let mut joint_ids = HashSet::new();
+    let mut world_joints: Vec<(usize, crate::WorldJoint)> = Vec::new();
     let mut platforms: Vec<(usize, Platform)> = Vec::new();
 
     loop {
@@ -131,17 +138,6 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
                 } else {
                     ([0; 3], crate::IDENTITY_ORIENTATION_Q30)
                 };
-                let spherical =
-                    matches!(shape, Shape::Capsule(capsule) if capsule.half_height_mm == 0);
-                if !spherical
-                    && (angular_velocity != [0; 3]
-                        || orientation != crate::IDENTITY_ORIENTATION_Q30)
-                {
-                    return Err(parse_error(
-                        line,
-                        "only a sphere may carry orientation or spin",
-                    ));
-                }
                 let body = Body {
                     id,
                     half_mm: half,
@@ -446,6 +442,100 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
                     spec: FieldSpec { enabled, kind },
                 });
             }
+            "joint" => {
+                if fields.len() < 6 {
+                    return Err(parse_error(
+                        line,
+                        format!(
+                            "expected at least 6 fields on `joint`, found {}",
+                            fields.len()
+                        ),
+                    ));
+                }
+                let id = u64_at(&fields, 1, line, "joint id")?;
+                let zone = u64_at(&fields, 2, line, "zone")?;
+                let a = u64_at(&fields, 3, line, "joint body a")?;
+                let b = u64_at(&fields, 4, line, "joint body b")?;
+                if zone == 0 || id == 0 || a == 0 || b == 0 {
+                    return Err(parse_error(line, "zone, joint and body ids start at 1"));
+                }
+                if a == b {
+                    return Err(parse_error(line, "a joint needs two different bodies"));
+                }
+                if !joint_ids.insert(id) {
+                    return Err(parse_error(line, format!("duplicate joint id {id}")));
+                }
+                let anchors = |at: usize| -> Result<([i64; 3], [i64; 3]), SceneError> {
+                    Ok((
+                        [
+                            i64_at(&fields, at, line, "anchor a x")?,
+                            i64_at(&fields, at + 1, line, "anchor a y")?,
+                            i64_at(&fields, at + 2, line, "anchor a z")?,
+                        ],
+                        [
+                            i64_at(&fields, at + 3, line, "anchor b x")?,
+                            i64_at(&fields, at + 4, line, "anchor b y")?,
+                            i64_at(&fields, at + 5, line, "anchor b z")?,
+                        ],
+                    ))
+                };
+                let kind = match fields[5] {
+                    "distance" => {
+                        expect(&fields, 13, line)?;
+                        let (anchor_a_mm, anchor_b_mm) = anchors(6)?;
+                        crate::JointKind::Distance {
+                            anchor_a_mm,
+                            anchor_b_mm,
+                            rest_mm: i64_at(&fields, 12, line, "rest length")?,
+                        }
+                    }
+                    "hinge" => {
+                        expect(&fields, 18, line)?;
+                        let (anchor_a_mm, anchor_b_mm) = anchors(6)?;
+                        crate::JointKind::Hinge {
+                            anchor_a_mm,
+                            anchor_b_mm,
+                            axis_a_micro: [
+                                i64_at(&fields, 12, line, "axis a x")?,
+                                i64_at(&fields, 13, line, "axis a y")?,
+                                i64_at(&fields, 14, line, "axis a z")?,
+                            ],
+                            axis_b_micro: [
+                                i64_at(&fields, 15, line, "axis b x")?,
+                                i64_at(&fields, 16, line, "axis b y")?,
+                                i64_at(&fields, 17, line, "axis b z")?,
+                            ],
+                        }
+                    }
+                    "spring" => {
+                        expect(&fields, 15, line)?;
+                        let (anchor_a_mm, anchor_b_mm) = anchors(6)?;
+                        crate::JointKind::Spring {
+                            anchor_a_mm,
+                            anchor_b_mm,
+                            rest_mm: i64_at(&fields, 12, line, "rest length")?,
+                            stiffness_n_m: i64_at(&fields, 13, line, "stiffness")?,
+                            damping_ns_m: i64_at(&fields, 14, line, "damping")?,
+                        }
+                    }
+                    other => {
+                        return Err(parse_error(line, format!("unknown joint kind `{other}`")))
+                    }
+                };
+                if !kind.is_valid() {
+                    return Err(parse_error(line, "joint parameters out of domain"));
+                }
+                world_joints.push((
+                    line,
+                    crate::WorldJoint {
+                        id,
+                        zone,
+                        a,
+                        b,
+                        kind,
+                    },
+                ));
+            }
             "bounds" => {
                 expect(&fields, 8, line)?;
                 let zone = u64_at(&fields, 1, line, "zone")?;
@@ -489,12 +579,37 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
             "`next field` does not exceed the largest field id",
         ));
     }
+    if next_joint <= joint_ids.iter().copied().max().unwrap_or(0) {
+        return Err(parse_error(
+            start,
+            "`next joint` does not exceed the largest joint id",
+        ));
+    }
     world.next_body = next_body;
     world.next_static = next_static;
     world.next_trigger = next_trigger;
     world.next_field = next_field;
+    world.next_joint = next_joint;
     world_fields.sort_unstable_by_key(|field| field.id);
     world.fields = world_fields;
+    for (line, joint) in world_joints {
+        let Some(zone) = world.zone(joint.zone) else {
+            return Err(parse_error(
+                line,
+                format!("joint {} is in missing zone {}", joint.id, joint.zone),
+            ));
+        };
+        if zone.body(joint.a).is_none() || zone.body(joint.b).is_none() {
+            return Err(parse_error(
+                line,
+                format!(
+                    "joint {} names a body that does not exist in zone {}",
+                    joint.id, joint.zone
+                ),
+            ));
+        }
+        world.joints.push(joint);
+    }
 
     for (line, platform) in platforms {
         let Some(zone) = world.zone(platform.zone) else {

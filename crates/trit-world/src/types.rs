@@ -114,6 +114,10 @@ pub struct World {
     pub(super) fields: Vec<crate::fields::WorldField>,
     /// Next field id handed out by World::add_field.
     pub(super) next_field: u64,
+    /// Integer joints (rigid rods, hinges, springs; runtime state, see `joints.rs`).
+    pub(super) joints: Vec<crate::joints::WorldJoint>,
+    /// Next joint id handed out by World::add_joint.
+    pub(super) next_joint: u64,
 }
 
 /// One scene: statics, bodies, broad phase.
@@ -126,6 +130,10 @@ pub struct Zone {
     /// Static boxes, for queries that must not wait for a tick. The solver has
     /// its own copy; this one only serves [`World::overlaps`] / [`World::raycast`].
     pub(super) static_grid: Grid,
+    /// Signature of the body bounds the body grid was last filled from.
+    /// `None` until the first rebuild; a tick whose bodies still produce the
+    /// same signature skips clearing and refilling the grid.
+    pub(super) grid_signature: Option<u64>,
 }
 
 /// A body the world owns.
@@ -147,21 +155,24 @@ pub struct Body {
     /// Orientation of this body's local axes in world space, Q30 unit
     /// quaternion `[x, y, z, w]`.
     ///
-    /// Only a sphere (`Shape::Capsule` with `half_height_mm == 0`) may carry a
-    /// non-identity value. A box or a vertical capsule stays at identity: its
-    /// collider is axis-aligned, so drawing it rotated would be a shape the
-    /// solver does not have. This is a kinematic orientation, not a rigid-body
-    /// inertia state.
+    /// Every shape integrates its orientation from its angular velocity; a box
+    /// or capsule is no longer pinned to identity. The `trit-sim` collider
+    /// remains the axis-aligned envelope while the angular state, inertia
+    /// tensor and contact impulses respond in 3D (see the angular dynamics
+    /// notes on [`World::body_inertia_diagonal`]). This is integrated angular
+    /// state, not an oriented-box narrow phase.
     pub orientation_q30: [i32; 4],
     /// Orientation at the end of the previous tick, for view interpolation.
     pub prev_orientation_q30: [i32; 4],
     /// Angular velocity in milliradians per second, world axes.
     ///
-    /// Set by [`World::set_body_spin`] in free flight, by the kinematic rolling
-    /// rule while a sphere is supported without grip, or by the M1.123 contact
-    /// impulse while a sphere is supported with `rolling_grip_permille > 0`.
-    /// There is no persistent angular-momentum state or inertia tensor; the
-    /// impulse computes `I = 2/5 m R²` for the sphere at the contact.
+    /// Carried by every shape. Set by [`World::set_body_spin`], changed by the
+    /// contact grip impulse (a sphere rolling, a sliding or tumbling box),
+    /// by [`World::apply_body_impulse_at_point`] and
+    /// [`World::apply_body_angular_impulse`], and integrated into
+    /// `orientation_q30` once per tick. Inertia is derived from the shape and
+    /// mass at the moment of an impulse (box, sphere and capsule formulas in
+    /// [`World::body_inertia_diagonal`]); it is not stored on the body.
     pub angular_velocity_mrad_s: [i64; 3],
     /// Contact-tangent velocity of the platform carrying this body at the end
     /// of the last tick.
@@ -201,9 +212,9 @@ pub struct Body {
 impl Body {
     /// Whether this body is a sphere: a capsule with no cylindrical section.
     ///
-    /// The collider is rotationally symmetric, so a non-identity orientation
-    /// does not describe a shape the solver cannot handle. This is the only
-    /// shape allowed to spin in the current engine.
+    /// The collider is rotationally symmetric, so the kinematic rolling rules
+    /// and the closed-form sphere inertia apply. Boxes and segmented capsules
+    /// also carry orientation and spin, through their own inertia tensor.
     pub fn is_sphere(&self) -> bool {
         matches!(self.shape, Shape::Capsule(capsule) if capsule.half_height_mm == 0)
     }

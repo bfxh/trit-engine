@@ -4,7 +4,7 @@ use trit_replay::{
     apply_command, digest_world, ReplayCommand, ReplayEffect, ReplayError, MAX_BOX_CELLS,
     MAX_SIGNAL_BYTES,
 };
-use trit_world::{FieldKind, FieldSpec, World, LAYER_DEFAULT};
+use trit_world::{FieldKind, FieldSpec, JointKind, World, LAYER_DEFAULT};
 
 fn world_with_zones() -> World {
     let mut world = World::new(2_000);
@@ -668,5 +668,214 @@ fn field_command_errors_leave_the_world_unchanged() {
     assert_eq!(
         ReplayError::UnknownFieldKind(9).to_string(),
         "unknown field kind tag 9"
+    );
+}
+
+#[test]
+fn joint_commands_add_set_and_remove_with_explicit_effects() {
+    let mut world = world_with_zones();
+    apply_command(&mut world, &spawn_box(1, [0, 0, 0])).unwrap();
+    apply_command(&mut world, &spawn_box(1, [300, 0, 0])).unwrap();
+    let before = world.to_scene_text();
+    assert!(world.joints().is_empty());
+
+    let distance = JointKind::Distance {
+        anchor_a_mm: [0, 0, 0],
+        anchor_b_mm: [1, 0, 0],
+        rest_mm: 299,
+    };
+    let effect = apply_command(
+        &mut world,
+        &ReplayCommand::AddJoint {
+            zone: 1,
+            a: 1,
+            b: 2,
+            kind: distance,
+        },
+    )
+    .unwrap();
+    assert_eq!(effect, ReplayEffect::Joint(1));
+    assert_eq!(world.joint(1).unwrap().zone, 1);
+    assert_eq!(world.joint(1).unwrap().kind, distance);
+    let with_first = world.to_scene_text();
+    assert_ne!(with_first, before, "a joint changes the digest input");
+    assert!(with_first.contains("joint 1 1 1 2 distance 0 0 0 1 0 0 299\n"));
+
+    // SetJoint replaces the parameters in place and keeps the id.
+    let hinge = JointKind::Hinge {
+        anchor_a_mm: [0, 0, 0],
+        anchor_b_mm: [-10, 0, 0],
+        axis_a_micro: [0, 1_000_000, 0],
+        axis_b_micro: [0, 1_000_000, 0],
+    };
+    let before_set = digest_world(&world);
+    assert_eq!(
+        apply_command(&mut world, &ReplayCommand::SetJoint { id: 1, kind: hinge }).unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_ne!(digest_world(&world), before_set);
+    assert_eq!(world.joint(1).unwrap().kind, hinge);
+    assert_eq!(
+        world.joint(1).unwrap().zone,
+        1,
+        "SetJoint keeps zone and bodies"
+    );
+
+    // RemoveJoint retires the id; a fresh add gets the next id.
+    assert_eq!(
+        apply_command(&mut world, &ReplayCommand::RemoveJoint { id: 1 }).unwrap(),
+        ReplayEffect::Changed
+    );
+    assert!(world.joint(1).is_none());
+    let spring = JointKind::Spring {
+        anchor_a_mm: [0, 0, 0],
+        anchor_b_mm: [0, 0, 0],
+        rest_mm: 300,
+        stiffness_n_m: 40,
+        damping_ns_m: 4,
+    };
+    let cross_zone = apply_command(
+        &mut world,
+        &ReplayCommand::AddJoint {
+            zone: 2,
+            a: 1,
+            b: 2,
+            kind: spring,
+        },
+    );
+    assert!(
+        matches!(
+            cross_zone,
+            Err(ReplayError::BodyNotFound { zone: 2, body: 1 })
+        ),
+        "bodies live in zone 1 only: {cross_zone:?}"
+    );
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::AddJoint {
+                zone: 1,
+                a: 1,
+                b: 2,
+                kind: spring,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Joint(2),
+        "removed ids are not reused"
+    );
+}
+
+#[test]
+fn joint_command_errors_leave_the_world_unchanged() {
+    let mut world = world_with_zones();
+    apply_command(&mut world, &spawn_box(1, [0, 0, 0])).unwrap();
+    apply_command(&mut world, &spawn_box(1, [300, 0, 0])).unwrap();
+    let before = world.to_scene_text();
+    let distance = JointKind::Distance {
+        anchor_a_mm: [0; 3],
+        anchor_b_mm: [0; 3],
+        rest_mm: 300,
+    };
+
+    // AddJoint naming a missing or zero zone.
+    for zone in [0u64, 9] {
+        assert_err_unchanged(
+            &mut world,
+            &ReplayCommand::AddJoint {
+                zone,
+                a: 1,
+                b: 2,
+                kind: distance,
+            },
+            |error| matches!(error, ReplayError::ZoneNotFound(z) if *z == zone),
+        );
+    }
+
+    // AddJoint naming a missing body, the same body twice, or invalid parameters.
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::AddJoint {
+            zone: 1,
+            a: 1,
+            b: 99,
+            kind: distance,
+        },
+        |error| matches!(error, ReplayError::BodyNotFound { zone: 1, body: 99 }),
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::AddJoint {
+            zone: 1,
+            a: 1,
+            b: 1,
+            kind: distance,
+        },
+        |error| matches!(error, ReplayError::InvalidJoint),
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::AddJoint {
+            zone: 1,
+            a: 1,
+            b: 2,
+            kind: JointKind::Distance {
+                anchor_a_mm: [0; 3],
+                anchor_b_mm: [0; 3],
+                rest_mm: -1,
+            },
+        },
+        |error| matches!(error, ReplayError::InvalidJoint),
+    );
+
+    // SetJoint / RemoveJoint naming a joint that does not exist.
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetJoint {
+            id: 1,
+            kind: distance,
+        },
+        |error| matches!(error, ReplayError::JointNotFound { id: 1 }),
+    );
+    assert_err_unchanged(&mut world, &ReplayCommand::RemoveJoint { id: 1 }, |error| {
+        matches!(error, ReplayError::JointNotFound { id: 1 })
+    });
+    assert_eq!(
+        world.to_scene_text(),
+        before,
+        "failed commands changed nothing"
+    );
+
+    // Removing twice: the second removal fails and keeps the joint list empty.
+    apply_command(
+        &mut world,
+        &ReplayCommand::AddJoint {
+            zone: 1,
+            a: 1,
+            b: 2,
+            kind: distance,
+        },
+    )
+    .unwrap();
+    apply_command(&mut world, &ReplayCommand::RemoveJoint { id: 1 }).unwrap();
+    let after = world.to_scene_text();
+    assert_err_unchanged(&mut world, &ReplayCommand::RemoveJoint { id: 1 }, |error| {
+        matches!(error, ReplayError::JointNotFound { id: 1 })
+    });
+    assert_eq!(world.to_scene_text(), after);
+    assert!(!after.contains("joint "));
+
+    // Error Display strings are human readable.
+    assert_eq!(
+        ReplayError::JointNotFound { id: 7 }.to_string(),
+        "joint 7 does not exist"
+    );
+    assert_eq!(
+        ReplayError::InvalidJoint.to_string(),
+        "joint command is invalid"
+    );
+    assert_eq!(
+        ReplayError::UnknownJointKind(9).to_string(),
+        "unknown joint kind tag 9"
     );
 }

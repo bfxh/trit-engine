@@ -145,6 +145,11 @@ pub struct RigidBody {
     pub(crate) linear_damping: f64,
     pub(crate) angular_damping: f64,
     pub(crate) gravity_scale: f64,
+    /// Asleep bodies are skipped by integration and act as immovable in the
+    /// solver until woken; see [`PhysicsWorld::wake_body`](crate::PhysicsWorld::wake_body).
+    pub(crate) sleeping: bool,
+    /// Seconds this body has stayed below the sleep thresholds.
+    pub(crate) sleep_timer: f64,
 }
 
 fn finite_or_zero(value: Vec3) -> Vec3 {
@@ -267,6 +272,8 @@ impl RigidBody {
             linear_damping,
             angular_damping,
             gravity_scale,
+            sleeping: false,
+            sleep_timer: 0.0,
         }
     }
 
@@ -275,9 +282,57 @@ impl RigidBody {
         self.kind
     }
 
-    /// Whether this body is integrated by the solver.
+    /// Whether this body is integrated by the solver (fixed bodies are not;
+    /// a sleeping dynamic body still reports `true` here, check
+    /// [`RigidBody::is_sleeping`] or [`RigidBody::is_active`]).
     pub fn is_dynamic(&self) -> bool {
         self.kind == BodyKind::Dynamic
+    }
+
+    /// Whether this dynamic body is asleep: its velocities are zero, gravity
+    /// and forces are skipped and the solver treats it as immovable until it
+    /// is woken.
+    pub fn is_sleeping(&self) -> bool {
+        self.sleeping
+    }
+
+    /// Whether this body is dynamic and awake (integrated and solved).
+    pub fn is_active(&self) -> bool {
+        self.is_dynamic() && !self.sleeping
+    }
+
+    /// Puts the body to sleep: zero velocities and accumulated forces, and
+    /// clear its inverse mass/inertia so the solver holds it still.
+    pub(crate) fn fall_asleep(&mut self) {
+        if !self.is_dynamic() {
+            return;
+        }
+        self.sleeping = true;
+        self.linear_velocity = [0.0; 3];
+        self.angular_velocity = [0.0; 3];
+        self.force = [0.0; 3];
+        self.torque = [0.0; 3];
+        self.inv_mass = 0.0;
+        self.inv_inertia = [0.0; 3];
+    }
+
+    /// Wakes a sleeping body, restoring its inverse mass/inertia and resetting
+    /// the sleep timer. Waking an awake body resets its timer too.
+    pub(crate) fn wake(&mut self) {
+        if !self.is_dynamic() {
+            return;
+        }
+        self.sleep_timer = 0.0;
+        if !self.sleeping {
+            return;
+        }
+        self.sleeping = false;
+        self.inv_mass = 1.0 / self.mass.max(1.0e-12);
+        self.inv_inertia = [
+            1.0 / self.inertia[0].max(1.0e-12),
+            1.0 / self.inertia[1].max(1.0e-12),
+            1.0 / self.inertia[2].max(1.0e-12),
+        ];
     }
 
     /// Collider geometry (sanitised at insertion).
@@ -328,6 +383,7 @@ impl RigidBody {
     /// Teleports the body (also clears accumulated forces for this step).
     pub fn set_position(&mut self, position: Vec3) {
         if is_finite3(position) {
+            self.wake();
             self.position = position;
         }
     }
@@ -339,6 +395,7 @@ impl RigidBody {
             && rotation.z.is_finite()
             && rotation.w.is_finite()
         {
+            self.wake();
             self.rotation = rotation.normalized();
         }
     }
@@ -346,6 +403,7 @@ impl RigidBody {
     /// Sets the linear velocity (non-finite values are zeroed).
     pub fn set_linear_velocity(&mut self, velocity: Vec3) {
         if self.is_dynamic() {
+            self.wake();
             self.linear_velocity = finite_or_zero(velocity);
         }
     }
@@ -353,6 +411,7 @@ impl RigidBody {
     /// Sets the angular velocity (non-finite values are zeroed).
     pub fn set_angular_velocity(&mut self, angular_velocity: Vec3) {
         if self.is_dynamic() {
+            self.wake();
             self.angular_velocity = finite_or_zero(angular_velocity);
         }
     }
@@ -397,6 +456,7 @@ impl RigidBody {
         if !self.is_dynamic() || !is_finite3(impulse) || !is_finite3(world_point) {
             return;
         }
+        self.wake();
         self.linear_velocity = add(self.linear_velocity, scale(impulse, self.inv_mass));
         let r = sub(world_point, self.position);
         let torque_impulse = cross(r, impulse);
@@ -416,6 +476,7 @@ impl RigidBody {
         if !self.is_dynamic() || !is_finite3(force) || !is_finite3(world_point) {
             return;
         }
+        self.wake();
         self.force = add(self.force, force);
         let r = sub(world_point, self.position);
         self.torque = add(self.torque, cross(r, force));
@@ -429,6 +490,7 @@ impl RigidBody {
     /// Accumulates a pure torque (N·m) for the next step.
     pub fn apply_torque(&mut self, torque: Vec3) {
         if self.is_dynamic() && is_finite3(torque) {
+            self.wake();
             self.torque = add(self.torque, torque);
         }
     }
@@ -444,7 +506,7 @@ impl RigidBody {
     }
 
     pub(crate) fn integrate_velocities(&mut self, gravity: Vec3, dt: f64) {
-        if !self.is_dynamic() {
+        if !self.is_dynamic() || self.sleeping {
             self.force = [0.0; 3];
             self.torque = [0.0; 3];
             return;
@@ -469,7 +531,7 @@ impl RigidBody {
     }
 
     pub(crate) fn integrate_position(&mut self, dt: f64) {
-        if !self.is_dynamic() {
+        if !self.is_dynamic() || self.sleeping {
             return;
         }
         self.position = add(self.position, scale(self.linear_velocity, dt));

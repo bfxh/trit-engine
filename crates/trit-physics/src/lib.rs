@@ -24,7 +24,11 @@
 //!   rods, [`JointKind::Hinge`] revolute joints and soft [`JointKind::Spring`]
 //!   dampers — solved in insertion order after the contact solver each velocity
 //!   iteration, with a split-impulse position pass; with no joints the step is
-//!   unchanged.
+//!   unchanged. Per-joint [`JointSettings`] add hinge angle limits, a hinge
+//!   [`JointMotor`], a break threshold (`break_impulse`) and contact filtering
+//!   between the connected pair (jointed bodies do not collide with each
+//!   other unless `collide_connected` is set). Springs carry independent
+//!   stiffness and damping coefficients.
 //! - **Determinism**: contacts are generated in ascending body-index order and
 //!   every iteration runs in a fixed order, so identical inputs produce
 //!   bit-identical state on every platform.
@@ -48,13 +52,13 @@
 //! ```
 //!
 //! Non-goals: continuous collision detection (TOI), soft bodies, cloth, fluid
-//! simulation, fracture, sleeping islands, joint motors/limits and
-//! multithreaded solving. Large time steps should be split by the caller
-//! (`step` clamps `dt` to 0.1 s).
+//! simulation, fracture, sleeping islands and multithreaded solving. Large time
+//! steps should be split by the caller (`step` clamps `dt` to 0.1 s).
 
 #![forbid(unsafe_code)]
 
 mod body;
+mod cast;
 mod collide;
 mod field;
 mod joint;
@@ -63,8 +67,9 @@ mod shape;
 mod world;
 
 pub use body::{BodyDesc, BodyKind, RigidBody};
+pub use cast::CastHit;
 pub use field::{FieldId, FieldKind, ForceField, WindParams};
-pub use joint::{Joint, JointId, JointKind};
+pub use joint::{Joint, JointId, JointKind, JointMotor, JointSettings};
 pub use math::{Quat, Vec3};
 pub use shape::Shape;
 pub use world::{

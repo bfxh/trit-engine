@@ -11,7 +11,7 @@ use trit_replay::{
     MAX_COMMANDS_PER_FRAME, MAX_DT_NS, MAX_FRAMES, MAX_INITIAL_WORLD_BYTES, MAX_REPLAY_BYTES,
     MAX_SIGNAL_BYTES,
 };
-use trit_world::{FieldKind, FieldSpec, WindField, World};
+use trit_world::{FieldKind, FieldSpec, JointKind, WindField, World};
 
 const DT: u64 = 1_000_000;
 
@@ -160,9 +160,9 @@ fn fnv64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Wrap a payload in magic, version 2 and a correct checksum.
+/// Wrap a payload in magic, the current version and a correct checksum.
 fn wrap(payload: &[u8]) -> Vec<u8> {
-    wrap_version(payload, 2)
+    wrap_version(payload, 3)
 }
 
 /// Wrap a payload in magic, an explicit format version and a correct checksum.
@@ -207,7 +207,7 @@ fn recorded_replay_roundtrips_with_magic_version_and_checksum() {
     let bytes = replay.to_bytes();
 
     assert_eq!(&bytes[..10], b"TRITREPLAY");
-    assert_eq!(&bytes[10..14], &2u32.to_le_bytes());
+    assert_eq!(&bytes[10..14], &3u32.to_le_bytes());
     let stored = u64::from_le_bytes(bytes[14..22].try_into().unwrap());
     assert_eq!(stored, fnv64(&bytes[22..]));
 
@@ -325,7 +325,7 @@ fn bad_magic_version_header_and_checksum_are_rejected() {
     ));
 
     // Unsupported version (the version field is checked before the checksum).
-    for version in [0u32, 3, u32::MAX] {
+    for version in [0u32, 4, u32::MAX] {
         let mut bad = bytes.clone();
         bad[10..14].copy_from_slice(&version.to_le_bytes());
         match Replay::from_bytes(&bad) {
@@ -550,7 +550,7 @@ fn version_one_files_still_decode_but_cannot_carry_field_commands() {
     assert_eq!(
         decoded.to_bytes(),
         bytes,
-        "re-encoding upgrades the file to version 2"
+        "re-encoding upgrades the file to version 3"
     );
 
     // The same v1 header in front of a payload that contains a field command is
@@ -618,6 +618,138 @@ fn malformed_field_specs_are_rejected() {
         ReplayError::InvalidFieldFlag(2).to_string(),
         "field flag must be 0 or 1, found 2"
     );
+}
+
+#[test]
+fn joint_commands_roundtrip_and_older_versions_reject_them() {
+    let mut world = seeded_world();
+    let mut recorder = ReplayRecorder::new(&world, DT).unwrap();
+    let boxes = [
+        ReplayCommand::SpawnBox {
+            zone: 1,
+            center_mm: [0, 100, 0],
+            half_mm: [25, 25, 25],
+            velocity_mm_s: [0, 0, 0],
+            mass: 1,
+            asset: 0,
+        },
+        ReplayCommand::SpawnBox {
+            zone: 1,
+            center_mm: [300, 100, 0],
+            half_mm: [25, 25, 25],
+            velocity_mm_s: [0, 0, 0],
+            mass: 1,
+            asset: 0,
+        },
+    ];
+    recorder.step(&mut world, &boxes).unwrap();
+    let add_distance = ReplayCommand::AddJoint {
+        zone: 1,
+        a: 1,
+        b: 2,
+        kind: JointKind::Distance {
+            anchor_a_mm: [1, -2, 3],
+            anchor_b_mm: [-4, 5, -6],
+            rest_mm: 299,
+        },
+    };
+    recorder
+        .step(&mut world, std::slice::from_ref(&add_distance))
+        .unwrap();
+    let set_hinge = ReplayCommand::SetJoint {
+        id: 1,
+        kind: JointKind::Hinge {
+            anchor_a_mm: [0, 0, 0],
+            anchor_b_mm: [1, 0, 0],
+            axis_a_micro: [0, 0, 1_000_000],
+            axis_b_micro: [0, 0, 1_000_000],
+        },
+    };
+    recorder
+        .step(&mut world, std::slice::from_ref(&set_hinge))
+        .unwrap();
+    let add_spring = ReplayCommand::AddJoint {
+        zone: 1,
+        a: 1,
+        b: 2,
+        kind: JointKind::Spring {
+            anchor_a_mm: [0, 0, 0],
+            anchor_b_mm: [0, 0, 0],
+            rest_mm: 150,
+            stiffness_n_m: 40,
+            damping_ns_m: 4,
+        },
+    };
+    recorder
+        .step(&mut world, std::slice::from_ref(&add_spring))
+        .unwrap();
+    let remove = ReplayCommand::RemoveJoint { id: 2 };
+    recorder
+        .step(&mut world, std::slice::from_ref(&remove))
+        .unwrap();
+    let replay = recorder.finish();
+
+    let bytes = replay.to_bytes();
+    assert_eq!(&bytes[10..14], &3u32.to_le_bytes());
+    let decoded = Replay::from_bytes(&bytes).unwrap();
+    assert_eq!(decoded, replay);
+    assert_eq!(decoded.frames()[1].commands()[0], add_distance);
+    assert_eq!(decoded.frames()[2].commands()[0], set_hinge);
+    assert_eq!(decoded.frames()[3].commands()[0], add_spring);
+    assert_eq!(decoded.frames()[4].commands()[0], remove);
+    assert_eq!(decoded.to_bytes(), bytes, "byte-identical re-encoding");
+    let report = decoded.play().unwrap();
+    assert!(report.is_clean(), "{:?}", report.divergence);
+    assert_eq!(report.effects.joints_added, 2);
+
+    // Version 1 and version 2 headers cannot carry joint commands.
+    for version in [1u32, 2] {
+        match Replay::from_bytes(&wrap_version(&bytes[22..], version)) {
+            Err(ReplayError::UnknownCommandTag(tag)) => assert_eq!(tag, 12),
+            other => panic!("expected UnknownCommandTag(12) at v{version}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn malformed_joint_specs_are_rejected() {
+    let (text, digest) = valid_head_parts();
+    let frame_digest = WorldDigest::from_bytes([0x45; 16]);
+
+    // AddJoint with an unknown kind tag.
+    let mut payload = head(DT, &text, digest, 1);
+    frame_head(&mut payload, 0, frame_digest, 1);
+    payload.push(12);
+    push_u64(&mut payload, 1);
+    push_u64(&mut payload, 1);
+    push_u64(&mut payload, 2);
+    payload.push(9);
+    assert!(matches!(
+        Replay::from_bytes(&wrap(&payload)),
+        Err(ReplayError::UnknownJointKind(9))
+    ));
+
+    // SetJoint whose spring spec is cut short inside its parameters.
+    let mut payload = head(DT, &text, digest, 1);
+    frame_head(&mut payload, 0, frame_digest, 1);
+    payload.push(13);
+    push_u64(&mut payload, 1);
+    payload.push(3);
+    payload.extend_from_slice(&[0u8; 40]);
+    assert!(matches!(
+        Replay::from_bytes(&wrap(&payload)),
+        Err(ReplayError::Truncated)
+    ));
+
+    // RemoveJoint with a complete body but a missing trailing id byte.
+    let mut payload = head(DT, &text, digest, 1);
+    frame_head(&mut payload, 0, frame_digest, 1);
+    payload.push(14);
+    payload.extend_from_slice(&[0u8; 7]);
+    assert!(matches!(
+        Replay::from_bytes(&wrap(&payload)),
+        Err(ReplayError::Truncated)
+    ));
 }
 
 #[test]

@@ -37,6 +37,8 @@ impl JointId {
 const BAUMGARTE: f64 = 0.2;
 /// Largest bias speed a joint row may ask for, m/s.
 const MAX_BIAS_SPEED: f64 = 5.0;
+/// Largest angular bias a hinge limit may ask for, rad/s.
+const MAX_ANGULAR_BIAS: f64 = 20.0;
 /// Denominator guard for effective masses.
 const MIN_K: f64 = 1.0e-12;
 
@@ -124,6 +126,100 @@ impl JointKind {
     }
 }
 
+/// Motor on a hinge joint: drives the relative angular velocity of body B
+/// with respect to body A about the hinge axis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JointMotor {
+    /// Target relative angular velocity about A's hinge axis, rad/s.
+    pub target_velocity: f64,
+    /// Largest torque the motor may apply, N·m (`>= 0`).
+    pub max_torque: f64,
+}
+
+impl JointMotor {
+    /// Motor driving toward `target_velocity` with at most `max_torque` N·m.
+    pub fn new(target_velocity: f64, max_torque: f64) -> Self {
+        Self {
+            target_velocity: if target_velocity.is_finite() {
+                target_velocity
+            } else {
+                0.0
+            },
+            max_torque: non_negative(max_torque),
+        }
+    }
+}
+
+/// Optional limits, motor, break threshold and contact filtering of a joint.
+///
+/// [`JointSettings::default`] disables limits, motors and breaking, and makes
+/// the two connected bodies skip contacts with each other (the usual
+/// behaviour: a hinge's two halves overlap at the pivot and must not collide).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct JointSettings {
+    /// Hinge angle limits `[min, max]` in radians, `min <= max`, measured
+    /// about A's hinge axis (body B's relative angle to body A; zero when the
+    /// two local hinge reference tangents, derived by `tangent_basis` from each
+    /// local hinge axis, coincide). Only used by [`JointKind::Hinge`];
+    /// `None` leaves rotation free.
+    pub limits: Option<[f64; 2]>,
+    /// Hinge motor. Only used by [`JointKind::Hinge`].
+    pub motor: Option<JointMotor>,
+    /// Break threshold in N·s: the joint is removed after a step whose
+    /// constraint impulse magnitude (for springs, `|force| · dt`) exceeds this
+    /// value. `None`, negative or non-finite values never break.
+    pub break_impulse: Option<f64>,
+    /// Whether the two connected bodies still generate contacts with each
+    /// other. Default `false`: jointed pairs skip narrow-phase contacts.
+    pub collide_connected: bool,
+}
+
+/// Per-joint scratch state accumulated during one step: limit and motor
+/// impulse accumulators and the total constraint impulse magnitude (used for
+/// the break threshold). Rebuilt from zero on every step.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct JointSolveState {
+    /// Accumulated impulse magnitude this step (N·s; springs use `|F|·dt`).
+    pub load: f64,
+    /// Accumulated lower-limit angular impulse (N·m·s, `>= 0`).
+    pub limit_lower: f64,
+    /// Accumulated upper-limit angular impulse (N·m·s, `<= 0`).
+    pub limit_upper: f64,
+    /// Accumulated motor angular impulse (N·m·s).
+    pub motor_impulse: f64,
+    /// The joint hit its break threshold this step: remaining constraint rows
+    /// are skipped and the joint is removed at the end of the step.
+    pub broken: bool,
+}
+
+/// Budgets one impulse of magnitude `magnitude` against the joint's break
+/// threshold. Returns the magnitude the joint can still transmit (`<= |magnitude|`)
+/// and records the load; when the demand exceeds the remaining budget the
+/// joint is marked `broken` and only the remaining budget is applied.
+fn budget_impulse(state: &mut JointSolveState, threshold: Option<f64>, magnitude: f64) -> f64 {
+    let demand = magnitude.abs();
+    if !demand.is_finite() {
+        return magnitude;
+    }
+    let Some(limit) = threshold.filter(|value| value.is_finite() && *value >= 0.0) else {
+        state.load += demand;
+        return magnitude;
+    };
+    let remaining = (limit - state.load).max(0.0);
+    if demand > remaining {
+        state.load = limit;
+        state.broken = true;
+        if demand > 0.0 {
+            magnitude * (remaining / demand)
+        } else {
+            0.0
+        }
+    } else {
+        state.load += demand;
+        magnitude
+    }
+}
+
 /// A constraint between two bodies of a [`crate::PhysicsWorld`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Joint {
@@ -133,6 +229,8 @@ pub struct Joint {
     pub b: BodyId,
     /// Geometry and parameters.
     pub kind: JointKind,
+    /// Optional limits, motor, break threshold and contact filtering.
+    pub settings: JointSettings,
 }
 
 fn sanitize_vec(value: Vec3) -> Vec3 {
@@ -306,9 +404,15 @@ fn body_indices(joint: &Joint, count: usize) -> Option<(usize, usize)> {
     Some((ia, ib))
 }
 
-/// Accumulates spring-damper forces for this step.
-pub(crate) fn solve_springs(bodies: &mut [RigidBody], joints: &[Joint]) {
-    for joint in joints {
+/// Accumulates spring-damper forces for this step and records `|F|·dt` as the
+/// joint's load for break detection.
+pub(crate) fn solve_springs(
+    bodies: &mut [RigidBody],
+    joints: &[Joint],
+    dt: f64,
+    states: &mut [JointSolveState],
+) {
+    for (index, joint) in joints.iter().enumerate() {
         let JointKind::Spring {
             local_anchor_a,
             local_anchor_b,
@@ -354,16 +458,30 @@ pub(crate) fn solve_springs(bodies: &mut [RigidBody], joints: &[Joint]) {
         // Force on B points toward A when stretched; A feels the opposite.
         bodies[ib].apply_force(force, pb);
         bodies[ia].apply_force(scale(force, -1.0), pa);
+        if let Some(state) = states.get_mut(index) {
+            state.load += magnitude.abs() * dt;
+        }
     }
 }
 
 /// One sequential-impulse pass over every distance and hinge joint.
-pub(crate) fn solve_joint_velocities(bodies: &mut [RigidBody], joints: &[Joint], dt: f64) {
+///
+/// Also accumulates each joint's impulse magnitude into `states[index].load`
+/// for the break threshold.
+pub(crate) fn solve_joint_velocities(
+    bodies: &mut [RigidBody],
+    joints: &[Joint],
+    dt: f64,
+    states: &mut [JointSolveState],
+) {
     if dt <= 0.0 {
         return;
     }
     let bias_factor = BAUMGARTE / dt;
-    for joint in joints {
+    for (index, joint) in joints.iter().enumerate() {
+        if states.get(index).is_some_and(|state| state.broken) {
+            continue;
+        }
         let Some((ia, ib)) = body_indices(joint, bodies.len()) else {
             continue;
         };
@@ -406,12 +524,16 @@ pub(crate) fn solve_joint_velocities(bodies: &mut [RigidBody], joints: &[Joint],
                 if !k.is_finite() || k < MIN_K {
                     continue;
                 }
-                let bias = clamp_scalar(-bias_factor * c, MAX_BIAS_SPEED);
+                let bias = clamp_scalar(bias_factor * c, MAX_BIAS_SPEED);
                 let lambda = -(cdot + bias) / k;
                 if !lambda.is_finite() {
                     continue;
                 }
-                let impulse = scale(u, lambda);
+                let budgeted = match states.get_mut(index) {
+                    Some(state) => budget_impulse(state, joint.settings.break_impulse, lambda),
+                    None => lambda,
+                };
+                let impulse = scale(u, budgeted);
                 apply_velocity_impulse(&mut a, ra, impulse, -1.0);
                 apply_velocity_impulse(&mut b, rb, impulse, 1.0);
                 bodies[ia] = a;
@@ -443,6 +565,19 @@ pub(crate) fn solve_joint_velocities(bodies: &mut [RigidBody], joints: &[Joint],
                     let rhs = clamp_vec(add(cdot, scale(c, bias_factor)), MAX_BIAS_SPEED);
                     let impulse = mat_vec(&k_inv, scale(rhs, -1.0));
                     if is_finite3(impulse) {
+                        let impulse = match states.get_mut(index) {
+                            Some(state) => {
+                                let magnitude = length(impulse);
+                                let budgeted =
+                                    budget_impulse(state, joint.settings.break_impulse, magnitude);
+                                if magnitude > 0.0 && budgeted != magnitude {
+                                    scale(impulse, budgeted / magnitude)
+                                } else {
+                                    impulse
+                                }
+                            }
+                            None => impulse,
+                        };
                         apply_velocity_impulse(&mut a, ra, impulse, -1.0);
                         apply_velocity_impulse(&mut b, rb, impulse, 1.0);
                     }
@@ -466,6 +601,10 @@ pub(crate) fn solve_joint_velocities(bodies: &mut [RigidBody], joints: &[Joint],
                     if !lambda.is_finite() {
                         continue;
                     }
+                    let lambda = match states.get_mut(index) {
+                        Some(state) => budget_impulse(state, joint.settings.break_impulse, lambda),
+                        None => lambda,
+                    };
                     let torque_impulse = scale(tangent, lambda);
                     if a.is_dynamic() {
                         a.angular_velocity =
@@ -483,17 +622,173 @@ pub(crate) fn solve_joint_velocities(bodies: &mut [RigidBody], joints: &[Joint],
     }
 }
 
+/// Hinge angles: relative angle of B with respect to A about A's hinge axis
+/// and the world-space unit axis. `None` for non-hinge joints or non-finite
+/// data.
+pub(crate) fn hinge_angle_of(
+    a: &RigidBody,
+    b: &RigidBody,
+    kind: &JointKind,
+) -> Option<(f64, Vec3)> {
+    let JointKind::Hinge {
+        local_axis_a,
+        local_axis_b,
+        ..
+    } = *kind
+    else {
+        return None;
+    };
+    if !is_finite3(local_axis_a) || !is_finite3(local_axis_b) {
+        return None;
+    }
+    let axis = normalize_or(a.rotation.rotate(local_axis_a), [0.0, 1.0, 0.0]);
+    let ref_a = normalize_or(
+        a.rotation.rotate(tangent_basis(local_axis_a)[0]),
+        tangent_basis(axis)[0],
+    );
+    let ref_b = normalize_or(
+        b.rotation.rotate(tangent_basis(local_axis_b)[0]),
+        tangent_basis(axis)[0],
+    );
+    let sin_part = dot(cross(ref_a, ref_b), axis);
+    let cos_part = dot(ref_a, ref_b);
+    if !sin_part.is_finite() || !cos_part.is_finite() {
+        return None;
+    }
+    Some((sin_part.atan2(cos_part), axis))
+}
+
+/// Applies hinge limits and motors for one velocity iteration.
+///
+/// Runs after [`solve_joint_velocities`] in every iteration. Limits use
+/// accumulated angular impulses clamped to one sign (a lower limit only pushes
+/// the relative angle up, an upper limit only pushes it down, with a
+/// Baumgarte bias bounded by `MAX_ANGULAR_BIAS` rad/s). Motors drive the
+/// relative angular velocity about the hinge axis toward `target_velocity`
+/// with the accumulated torque impulse clamped to `max_torque · dt`.
+pub(crate) fn solve_hinge_actuators(
+    bodies: &mut [RigidBody],
+    joints: &[Joint],
+    dt: f64,
+    states: &mut [JointSolveState],
+) {
+    if dt <= 0.0 {
+        return;
+    }
+    let bias_factor = BAUMGARTE / dt;
+    for (index, joint) in joints.iter().enumerate() {
+        if joint.settings.limits.is_none() && joint.settings.motor.is_none() {
+            continue;
+        }
+        if states.get(index).is_some_and(|state| state.broken) {
+            continue;
+        }
+        let Some((ia, ib)) = body_indices(joint, bodies.len()) else {
+            continue;
+        };
+        let Some((angle, axis)) = hinge_angle_of(&bodies[ia], &bodies[ib], &joint.kind) else {
+            continue;
+        };
+        let mut a = bodies[ia];
+        let mut b = bodies[ib];
+        if !a.is_dynamic() && !b.is_dynamic() {
+            continue;
+        }
+        let Some(state) = states.get_mut(index) else {
+            continue;
+        };
+        let k = dot(axis, a.inv_inertia_world(axis)) + dot(axis, b.inv_inertia_world(axis));
+        if !k.is_finite() || k < MIN_K {
+            continue;
+        }
+        let apply = |a: &mut RigidBody, b: &mut RigidBody, delta: f64| {
+            let torque = scale(axis, delta);
+            if a.is_dynamic() {
+                a.angular_velocity = sub(a.angular_velocity, a.inv_inertia_world(torque));
+            }
+            if b.is_dynamic() {
+                b.angular_velocity = add(b.angular_velocity, b.inv_inertia_world(torque));
+            }
+        };
+        // Motor first, then limits (limits win at the stops).
+        if let Some(motor) = joint.settings.motor {
+            if motor.max_torque.is_finite()
+                && motor.max_torque >= 0.0
+                && motor.target_velocity.is_finite()
+            {
+                let w_rel = dot(sub(b.angular_velocity, a.angular_velocity), axis);
+                let lambda = (motor.target_velocity - w_rel) / k;
+                if lambda.is_finite() {
+                    let cap = motor.max_torque * dt;
+                    let old = state.motor_impulse;
+                    let new = (old + lambda).clamp(-cap, cap);
+                    let delta = budget_impulse(state, joint.settings.break_impulse, new - old);
+                    if delta != 0.0 {
+                        apply(&mut a, &mut b, delta);
+                        state.motor_impulse = old + delta;
+                    }
+                }
+            }
+        }
+        if let Some(limits) = joint.settings.limits {
+            let [min, max] = limits;
+            if min.is_finite() && max.is_finite() && min <= max {
+                // Lower limit: angle >= min. Active while the angle penetrates
+                // below the stop; the bias asks for a separating spin.
+                let penetration = min - angle;
+                if penetration > 0.0 {
+                    let w_rel = dot(sub(b.angular_velocity, a.angular_velocity), axis);
+                    let bias = clamp_scalar(bias_factor * penetration, MAX_ANGULAR_BIAS);
+                    let lambda = (bias - w_rel) / k;
+                    if lambda.is_finite() {
+                        let old = state.limit_lower;
+                        let new = (old + lambda).max(0.0);
+                        let delta = budget_impulse(state, joint.settings.break_impulse, new - old);
+                        if delta != 0.0 && delta.is_finite() {
+                            apply(&mut a, &mut b, delta);
+                            state.limit_lower = old + delta;
+                        }
+                    }
+                }
+                // Upper limit: angle <= max. Active while the angle penetrates
+                // above the stop; the impulse pushes the relative spin back.
+                let penetration = angle - max;
+                if penetration > 0.0 {
+                    let w_rel = dot(sub(b.angular_velocity, a.angular_velocity), axis);
+                    let bias = clamp_scalar(bias_factor * penetration, MAX_ANGULAR_BIAS);
+                    let lambda = -(w_rel + bias) / k;
+                    if lambda.is_finite() {
+                        let old = state.limit_upper;
+                        let new = (old + lambda).min(0.0);
+                        let delta = budget_impulse(state, joint.settings.break_impulse, new - old);
+                        if delta != 0.0 && delta.is_finite() {
+                            apply(&mut a, &mut b, delta);
+                            state.limit_upper = old + delta;
+                        }
+                    }
+                }
+            }
+        }
+        bodies[ia] = a;
+        bodies[ib] = b;
+    }
+}
+
 /// One split-impulse position pass over every distance and hinge joint.
 pub(crate) fn solve_joint_positions(
     bodies: &mut [RigidBody],
     joints: &[Joint],
     correction: f64,
     slop: f64,
+    states: &[JointSolveState],
 ) {
     if correction <= 0.0 {
         return;
     }
-    for joint in joints {
+    for (index, joint) in joints.iter().enumerate() {
+        if states.get(index).is_some_and(|state| state.broken) {
+            continue;
+        }
         let Some((ia, ib)) = body_indices(joint, bodies.len()) else {
             continue;
         };

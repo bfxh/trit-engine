@@ -557,6 +557,12 @@ impl PlayerController {
         velocity[2] = z;
 
         self.grounded = grounded && !jump_pressed;
+        if grounded {
+            // Walking a capsule over the floor gives it roll spin through the
+            // surface grip; a character stands rather than rolls, so clear the
+            // spin while grounded or it creeps on after the keys are released.
+            world.set_body_spin(self.zone, self.body, [0; 3]);
+        }
         world.set_velocity(self.zone, self.body, velocity)
     }
 

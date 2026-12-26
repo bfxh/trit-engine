@@ -104,10 +104,12 @@ fn desc_maps_box_sphere_and_capsule_bodies() {
     );
     let stone_id = world.spawn(1, cube([0, -500, 0], [50, 50, 50]), [0; 3], 0);
 
-    // The write side refuses non-spheres.
-    assert!(!world.set_body_orientation_q30(1, box_id, q30_quarter_turn()));
-    assert!(!world.set_body_orientation_q30(1, capsule_id, q30_quarter_turn()));
+    // Every shape accepts orientation and spin; only a missing body fails.
+    assert!(world.set_body_orientation_q30(1, box_id, q30_quarter_turn()));
+    assert!(world.set_body_orientation_q30(1, capsule_id, q30_quarter_turn()));
     assert!(!world.set_body_orientation_q30(1, 999, q30_quarter_turn()));
+    // Put the box back upright so the rest of the test sees the plain body.
+    assert!(world.set_body_orientation_q30(1, box_id, [0, 0, 0, 1_073_741_824]));
 
     let zone = world.zone(1).unwrap();
     let box_body = zone.body(box_id).unwrap();
@@ -141,7 +143,8 @@ fn desc_maps_box_sphere_and_capsule_bodies() {
             half_height: 0.3
         }
     );
-    assert_eq!(capsule_desc.rotation, Quat::IDENTITY);
+    // A rotated capsule imports its orientation too.
+    assert!((capsule_desc.rotation.z - capsule_desc.rotation.w).abs() < 1e-9);
     assert_eq!(capsule_desc.angular_velocity, [0.0; 3]);
     assert_eq!(capsule_desc.mass, Some(3.0));
 
@@ -264,7 +267,7 @@ fn import_zone_and_export_zone_move_the_world_bodies() {
 }
 
 #[test]
-fn export_writes_sphere_orientation_and_spin_but_not_box_rotation() {
+fn export_writes_orientation_and_spin_for_sphere_and_box() {
     let mut world = World::new(2_000);
     let ball = world.spawn_capsule_filtered(
         1,
@@ -341,10 +344,18 @@ fn export_writes_sphere_orientation_and_spin_but_not_box_rotation() {
     let written_box = zone.body(box_body).unwrap();
     assert_eq!(written_box.center_mm, [3_500, 1_000, -1_000]);
     assert_eq!(written_box.velocity_mm_s, [0, -1_500, 0]);
-    // A box keeps its axis-aligned orientation and zero spin.
+    // A box now carries its physics rotation back into the world too.
+    for (a, b) in written_box.orientation_q30.iter().zip(expected.iter()) {
+        assert!(
+            (a - b).abs() <= 1,
+            "{:?} vs {:?}",
+            written_box.orientation_q30,
+            expected
+        );
+    }
     assert_eq!(
-        written_box.orientation_q30,
-        trit_world::IDENTITY_ORIENTATION_Q30
+        written_box.prev_orientation_q30,
+        written_box.orientation_q30
     );
     assert_eq!(written_box.angular_velocity_mrad_s, [0; 3]);
 }
@@ -377,4 +388,178 @@ fn export_body_into_plain_value_leaves_interpolation_fields_alone() {
     assert_eq!(body.prev_center_mm, [-10, -20, -30]);
     assert_eq!(body.support_velocity_mm_s, [7, 8, 9]);
     assert_eq!(body.stuck_ticks, 4);
+}
+
+#[test]
+fn joint_kinds_convert_both_ways() {
+    use trit_bridge::{
+        axis_from_micro, axis_to_micro, joint_kind_from_physics, joint_kind_to_physics,
+    };
+    use trit_physics::JointKind as PhysicsJoint;
+    use trit_world::JointKind as WorldJoint;
+
+    let distance = WorldJoint::Distance {
+        anchor_a_mm: [1_000, -250, 500],
+        anchor_b_mm: [-2_000, 0, 750],
+        rest_mm: 1_500,
+    };
+    match joint_kind_to_physics(&distance) {
+        PhysicsJoint::Distance {
+            local_anchor_a,
+            local_anchor_b,
+            rest_length,
+        } => {
+            assert_eq!(local_anchor_a, [1.0, -0.25, 0.5]);
+            assert_eq!(local_anchor_b, [-2.0, 0.0, 0.75]);
+            assert_eq!(rest_length, 1.5);
+        }
+        other => panic!("expected a distance joint, got {other:?}"),
+    }
+    assert_eq!(
+        joint_kind_from_physics(&joint_kind_to_physics(&distance)),
+        distance
+    );
+
+    let hinge = WorldJoint::Hinge {
+        anchor_a_mm: [0; 3],
+        anchor_b_mm: [100, 0, 0],
+        axis_a_micro: [0, 600_000, 800_000],
+        axis_b_micro: [0, 0, 1_000_000],
+    };
+    match joint_kind_to_physics(&hinge) {
+        PhysicsJoint::Hinge {
+            local_axis_a,
+            local_axis_b,
+            ..
+        } => {
+            assert_eq!(local_axis_a, [0.0, 0.6, 0.8]);
+            assert_eq!(local_axis_b, [0.0, 0.0, 1.0]);
+        }
+        other => panic!("expected a hinge joint, got {other:?}"),
+    }
+    assert_eq!(
+        joint_kind_from_physics(&joint_kind_to_physics(&hinge)),
+        hinge
+    );
+    assert_eq!(
+        axis_to_micro([0.0, -2.0, 0.0]),
+        [0, -1_000_000, 0],
+        "non-unit physics axes are clamped to the world domain"
+    );
+    assert_eq!(axis_from_micro([0, -1_000_000, 0]), [0.0, -1.0, 0.0]);
+
+    let spring = WorldJoint::Spring {
+        anchor_a_mm: [0, 0, 0],
+        anchor_b_mm: [0, 500, 0],
+        rest_mm: 400,
+        stiffness_n_m: 40,
+        damping_ns_m: 4,
+    };
+    match joint_kind_to_physics(&spring) {
+        PhysicsJoint::Spring {
+            rest_length,
+            stiffness,
+            damping,
+            ..
+        } => {
+            assert_eq!(rest_length, 0.4);
+            assert_eq!(stiffness, 40.0);
+            assert_eq!(damping, 4.0);
+        }
+        other => panic!("expected a spring joint, got {other:?}"),
+    }
+    assert_eq!(
+        joint_kind_from_physics(&joint_kind_to_physics(&spring)),
+        spring
+    );
+
+    // Values outside the world domain come back clamped but valid.
+    let wild = PhysicsJoint::spring([0.0015, 0.0, 0.0], [0.0; 3], -1.0, 1.0e12, 1.0e12);
+    let converted = joint_kind_from_physics(&wild);
+    assert!(converted.is_valid());
+    match converted {
+        WorldJoint::Spring {
+            anchor_a_mm,
+            rest_mm,
+            stiffness_n_m,
+            damping_ns_m,
+            ..
+        } => {
+            assert_eq!(anchor_a_mm, [2, 0, 0]);
+            assert_eq!(rest_mm, 0);
+            assert_eq!(stiffness_n_m, trit_world::MAX_SPRING_STIFFNESS_N_M);
+            assert_eq!(damping_ns_m, trit_world::MAX_SPRING_DAMPING_NS_M);
+        }
+        other => panic!("expected a spring joint, got {other:?}"),
+    }
+}
+
+#[test]
+fn import_zone_brings_joints_into_physics() {
+    use trit_bridge::joint_kind_to_physics;
+    use trit_world::JointKind as WorldJoint;
+
+    let mut world = World::new(2_000);
+    let a = world.spawn(1, cube([0, 1_000, 0], [100, 100, 100]), [0; 3], 1);
+    let b = world.spawn(1, cube([800, 1_000, 0], [100, 100, 100]), [0; 3], 1);
+    let c = world.spawn(2, cube([0, 1_000, 0], [100, 100, 100]), [0; 3], 1);
+    let d = world.spawn(2, cube([800, 1_000, 0], [100, 100, 100]), [0; 3], 1);
+    let rod = WorldJoint::Distance {
+        anchor_a_mm: [0; 3],
+        anchor_b_mm: [0; 3],
+        rest_mm: 800,
+    };
+    let world_joint = world.add_joint(1, a, b, rod).expect("joint added");
+    let other_zone = WorldJoint::Spring {
+        anchor_a_mm: [0; 3],
+        anchor_b_mm: [0; 3],
+        rest_mm: 800,
+        stiffness_n_m: 40,
+        damping_ns_m: 4,
+    };
+    world
+        .add_joint(2, c, d, other_zone)
+        .expect("second joint added");
+
+    let mut physics = PhysicsWorld::new([0.0, 0.0, 0.0]);
+    let imported = import_zone(&mut physics, &world, 1);
+    assert_eq!(imported.bodies.len(), 2);
+    assert_eq!(imported.joints.len(), 1, "only zone 1 joints are imported");
+    assert_eq!(imported.joints[0].0, world_joint);
+    assert_eq!(physics.joint_count(), 1);
+
+    let handle = imported.joints[0].1;
+    let joint = physics.joint(handle).expect("imported joint exists");
+    assert_eq!(joint.a, imported.bodies[0].1);
+    assert_eq!(joint.b, imported.bodies[1].1);
+    assert_eq!(joint.kind, joint_kind_to_physics(&rod));
+
+    // Pull body B away and let the imported rod pull it back to 0.8 m.
+    physics
+        .body_mut(imported.bodies[1].1)
+        .set_position([1.8, 1.0, 0.0]);
+    for _ in 0..120 {
+        physics.step(1.0 / 60.0);
+    }
+    let a_pos = physics.body(imported.bodies[0].1).position();
+    let b_pos = physics.body(imported.bodies[1].1).position();
+    let distance = ((b_pos[0] - a_pos[0]).powi(2)
+        + (b_pos[1] - a_pos[1]).powi(2)
+        + (b_pos[2] - a_pos[2]).powi(2))
+    .sqrt();
+    assert!(
+        (distance - 0.8).abs() < 0.05,
+        "physics rod holds the imported rest length: {distance}"
+    );
+
+    // A joint whose bodies are missing from the table is skipped, not invented.
+    let stray = trit_world::WorldJoint {
+        id: 99,
+        zone: 1,
+        a,
+        b: 123_456,
+        kind: rod,
+    };
+    assert!(trit_bridge::import_joint(&mut physics, &imported.bodies, &stray).is_none());
+    assert_eq!(physics.joint_count(), 1);
 }

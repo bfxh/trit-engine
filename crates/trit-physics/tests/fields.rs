@@ -361,6 +361,7 @@ fn wind_drag_step_is_the_implicit_convex_blend() {
                 .with_linear_velocity([-4.0, 0.0, 0.0]),
         );
         world.add_field(ForceField::new(FieldKind::Wind(wind)));
+
         world.step(0.1);
         let v = world.body(sphere).linear_velocity()[0];
         let s = k * 0.1 / (1.0 + k * 0.1);

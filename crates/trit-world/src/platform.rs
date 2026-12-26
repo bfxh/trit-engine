@@ -106,6 +106,8 @@ impl World {
             static_prev: HashMap::new(),
             fields: Vec::new(),
             next_field: 1,
+            joints: Vec::new(),
+            next_joint: 1,
         }
     }
 

@@ -15,7 +15,7 @@
 //! Empty zones survive `World::to_scene_text`, so a replay rebuilt from the initial
 //! text has the same zones as the recorded world.
 
-use trit_world::{Aabb, Body, FieldSpec, World, LAYER_DEFAULT};
+use trit_world::{Aabb, Body, FieldSpec, JointKind, World, LAYER_DEFAULT};
 
 use crate::error::ReplayError;
 use crate::MAX_SIGNAL_BYTES;
@@ -37,7 +37,8 @@ pub const MAX_BOX_CELLS: u64 = 1_048_576;
 /// stored in frames, compared and serialized.
 ///
 /// Not every command is available from the mod scripting language: `SetBodyAsset`,
-/// `AddStatic`, `RemoveStatic`, `AddField`, `SetField` and `RemoveField` have no
+/// `AddStatic`, `RemoveStatic`, `AddField`, `SetField`, `RemoveField` and the
+/// joint commands `AddJoint`, `SetJoint`, `RemoveJoint` have no
 /// script opcode, but scripts can emit the other variants, which
 /// [`From<trit_mod::Command>`] converts (with `asset = 0` for `SpawnBox` and
 /// `EmitSignal` mapped to [`ReplayCommand::Signal`]).
@@ -132,6 +133,33 @@ pub enum ReplayCommand {
         /// Field id; must exist.
         id: u64,
     },
+    /// Add an integer joint between two existing bodies of a zone and return
+    /// its new id.
+    ///
+    /// The zone and both bodies must exist, `a != b`, and `kind` must be in
+    /// its documented domain (`JointKind::is_valid`).
+    AddJoint {
+        /// Target zone; must exist and be non-zero.
+        zone: u64,
+        /// First body; must exist in `zone`.
+        a: u64,
+        /// Second body; must exist in `zone` and differ from `a`.
+        b: u64,
+        /// Constraint parameters.
+        kind: JointKind,
+    },
+    /// Replace an existing joint's parameters.
+    SetJoint {
+        /// Joint id; must exist.
+        id: u64,
+        /// New constraint parameters.
+        kind: JointKind,
+    },
+    /// Remove an existing joint. The id counter is not decremented.
+    RemoveJoint {
+        /// Joint id; must exist.
+        id: u64,
+    },
     /// Emit a gameplay signal with a text payload. Does not change the world.
     ///
     /// The payload must be at most [`MAX_SIGNAL_BYTES`] UTF-8 bytes.
@@ -188,6 +216,8 @@ pub enum ReplayEffect {
     Static(u64),
     /// A new force field was added with this id.
     Field(u64),
+    /// A new joint was added with this id.
+    Joint(u64),
     /// An existing body, static or field was changed or removed.
     Changed,
     /// A signal was emitted; the world was not changed.
@@ -340,6 +370,37 @@ pub fn apply_command(
                 Err(ReplayError::FieldNotFound { id: *id })
             }
         }
+        ReplayCommand::AddJoint { zone, a, b, kind } => {
+            require_zone(world, *zone)?;
+            body_in_zone(world, *zone, *a)?;
+            body_in_zone(world, *zone, *b)?;
+            if *a == *b || !kind.is_valid() {
+                return Err(ReplayError::InvalidJoint);
+            }
+            match world.add_joint(*zone, *a, *b, *kind) {
+                Some(id) => Ok(ReplayEffect::Joint(id)),
+                None => Err(ReplayError::InvalidJoint),
+            }
+        }
+        ReplayCommand::SetJoint { id, kind } => {
+            joint_exists(world, *id)?;
+            if !kind.is_valid() {
+                return Err(ReplayError::InvalidJoint);
+            }
+            if world.set_joint(*id, *kind) {
+                Ok(ReplayEffect::Changed)
+            } else {
+                Err(ReplayError::JointNotFound { id: *id })
+            }
+        }
+        ReplayCommand::RemoveJoint { id } => {
+            joint_exists(world, *id)?;
+            if world.remove_joint(*id) {
+                Ok(ReplayEffect::Changed)
+            } else {
+                Err(ReplayError::JointNotFound { id: *id })
+            }
+        }
         ReplayCommand::Signal(text) => {
             if text.len() > MAX_SIGNAL_BYTES {
                 return Err(ReplayError::LimitExceeded {
@@ -377,6 +438,15 @@ fn field_exists(world: &World, id: u64) -> Result<(), ReplayError> {
         Ok(())
     } else {
         Err(ReplayError::FieldNotFound { id })
+    }
+}
+
+/// The joint `id` must exist; otherwise the explicit error naming it.
+fn joint_exists(world: &World, id: u64) -> Result<(), ReplayError> {
+    if world.joint(id).is_some() {
+        Ok(())
+    } else {
+        Err(ReplayError::JointNotFound { id })
     }
 }
 
