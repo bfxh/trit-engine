@@ -24,6 +24,8 @@ pub(super) const WORLD_HEADER_V10: &str = "trit-world 10";
 
 pub(super) const WORLD_HEADER_V11: &str = "trit-world 11";
 
+pub(super) const WORLD_HEADER_V12: &str = "trit-world 12";
+
 /// Current world scene-text version written by [`World::to_scene_text`].
 ///
 /// Version 2 adds explicit `zone` records, so an empty zone (one with only a
@@ -43,8 +45,12 @@ pub(super) const WORLD_HEADER_V11: &str = "trit-world 11";
 /// as `1000`. Version 11 adds a fourth number to the `next` line (`next field`)
 /// and `field` records (`field <id> <zone> <enabled> <kind> ...`) for the
 /// integer force fields; a version 1-10 file loads with no fields and
-/// `next field = 1`. Versions 1-10 still load; the next save writes version 11.
-pub const SCENE_VERSION: u32 = 11;
+/// `next field = 1`. Version 12 adds the full wind field record
+/// (`field <id> <zone> <enabled> storm <cx> <cz> <time_us> <height> <rc0>
+/// <vmax> <wmax> <amb> <wdx> <wdz> <gust> <suction> <tornado> <drag>`), the
+/// integer twin of `NsWind.windAt`. Versions 1-11 still load; the next save
+/// writes version 12.
+pub const SCENE_VERSION: u32 = 12;
 
 pub(super) const SET_HEADER: &str = "trit-scenes 1";
 

@@ -55,7 +55,7 @@ use self::events::*;
 pub use self::events::{
     ContactEvent, ContactPhase, StaticSweep, Trigger, TriggerEvent, TriggerPhase, WorldStats,
 };
-pub use self::fields::{FieldKind, FieldSpec, WorldField};
+pub use self::fields::{FieldKind, FieldSpec, WindField, WorldField};
 use self::platform::*;
 pub use self::platform::{Platform, StuckBody, RIDE_SKIN_MM};
 pub use self::set::{SetStats, WorldSet};

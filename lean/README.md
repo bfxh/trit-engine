@@ -27,6 +27,12 @@
   - `drag_zero_coeff` / `drag_no_change_at_wind`：阻力为 0 是恒等；已经在风速上的物体不再被推动；
   - 软化重力、浮力、风场的公式与界见 `Gravity.lean` / `NsWind.lean`（`softGrav_norm_bound`、`clamp_vec_bounds`、`buoyancy_restoring_direction`、`wind_at_component_bounds` 等），Rust 采样器的单测按这些界逐条断言。
 
+- 整数力场内核（第 110 轮，`TritEngine/IntegerFields.lean`，对应 `crates/trit-world/src/fields/`）：
+  - 风阻：`iDragWeight_bounds`（权重 `k·dt/(1+k·dt) ∈ [0,1]`，`num = drag_micro_s·dt_ns`，`DRAG_DEN = 10^15`）、`iDragStep_between`（四舍五入到整数后一步仍落在 `[min(u,v), max(u,v)]`，不冲过风速）、`iDragStep_gap_shrinks`（速度差 natAbs 不增）、`iDragStep_zero_drag` / `iDragStep_at_wind`；
+  - 浮力与加速度积分：`tdiv_sign` / `tdiv_abs_le`（Rust 向零截断除法的符号与幅值界）、`iBuoyancy_restoring`（`N² ≥ 0` 时向参考高度恢复的符号）、`iBuoyancy_magnitude`（`|a_y| ≤ |N²·dy|`，省略了 `10^6` 分母前的精确界）、`iIntegrateAccel_sign`（`a·dt/10^9` 同号且不超过 `a·dt`）、`clampAccel_bounds`（`±max_accel` 夹取）；
+  - 点重力：`gravity_integer_component_error`（Plummer 分量取整误差 ≤ 1/2 mm/s²）、`gravity_integer_clamped_bound`（夹取后界）；
+  - Q30 风场：`fromQ30_error`（取整误差 ≤ 1/2 LSB）、`fromQ30_round_trip`（整数→Q30→整数无损）、`q30Mul_error`（乘法误差 ≤ 1/2 LSB）、`ceilQ30_spec`（`wind_bound_x_mm_s` / `wind_bound_y_mm_s` 的向上取整覆盖 Q30 值且为最小 2^30 倍数）、`q30Clamp01_bounds` / `q30ClampUnit_bounds`、`wind_assembly_bounds`（在预阵风界上叠加阵风项仍落在 `windBoundX` / `windBoundY` 内，对应 `WindField::wind_at` 的整数装配）。
+
 以上定理都在各自文件末尾 `#print axioms` 自检，只依赖 `propext` / `Classical.choice` / `Quot.sound`（或零公理），没有 `sorry`。
 
 ## 未验证

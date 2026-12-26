@@ -8,3 +8,6 @@ publish = false
 [dependencies]
 trit-sim = { path = "../trit-sim" }
 trit-spatial = { path = "../trit-spatial" }
+
+[dev-dependencies]
+trit-physics = { path = "../trit-physics" }

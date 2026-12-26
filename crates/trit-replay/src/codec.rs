@@ -1,15 +1,18 @@
 //! Versioned binary persistence for [`Replay`].
 //!
-//! # Format (version 1)
+//! # Format (version 2)
 //!
 //! All integer fields are little-endian. The file starts with a 22-byte header:
 //!
 //! | Offset | Size | Field |
 //! |--------|------|-------|
 //! | 0      | 10   | magic `TRITREPLAY` (ASCII) |
-//! | 10     | 4    | format version (`u32`, currently `1`) |
+//! | 10     | 4    | format version (`u32`, currently `2`) |
 //! | 14     | 8    | checksum: FNV-1a 64 of every byte after this field |
 //! | 22     | ...  | payload |
+//!
+//! Version 2 keeps the version-1 payload layout and adds three command tags; a
+//! version-1 file (which cannot contain those tags) still decodes.
 //!
 //! Payload, in order:
 //!
@@ -27,7 +30,20 @@
 //!   - `5` `SetBodyAsset`: `zone u64`, `body u64`, `asset u64`;
 //!   - `6` `AddStatic`: `zone u64`, `min [i64; 3]`, `max [i64; 3]`, `asset u64`;
 //!   - `7` `RemoveStatic`: `zone u64`, `id u64`;
-//!   - `8` `Signal`: `u32` byte length followed by UTF-8 bytes (empty allowed).
+//!   - `8` `Signal`: `u32` byte length followed by UTF-8 bytes (empty allowed);
+//!   - `9` `AddField` (v2): `zone u64`, field spec;
+//!   - `10` `SetField` (v2): `id u64`, field spec;
+//!   - `11` `RemoveField` (v2): `id u64`.
+//!
+//! A field spec is `enabled u8` (`0` or `1`), `kind u8`, then `i64` parameters:
+//! - kind `1` point gravity: `center [i64; 3]`, `gm`, `softening`, `max_accel`;
+//! - kind `2` buoyancy: `reference_y`, `brunt_n2`, `max_accel`;
+//! - kind `3` box acceleration: `min [i64; 3]`, `max [i64; 3]`, `accel [i64; 3]`;
+//! - kind `4` wind drag: `velocity [i64; 3]`, `drag_micro_s`;
+//! - kind `5` full wind (`storm`): `center_x`, `center_z`, `time_us`, `height`,
+//!   `core_radius`, `vortex_max`, `updraft_max`, `ambient`, `wind_dir_x`,
+//!   `wind_dir_z`, `gust`, `suction_micro`, `drag_micro_s` (all `i64`), then
+//!   `tornado u8` (`0` or `1`).
 //!
 //! The checksum is a non-cryptographic change detector, not a signature. Decoding
 //! is strict: every length and count is checked against its limit before memory is
@@ -42,7 +58,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use trit_world::World;
+use trit_world::{FieldKind, FieldSpec, WindField, World};
 
 use crate::command::ReplayCommand;
 use crate::digest::{digest_text, fnv1a_64, WorldDigest};
@@ -55,8 +71,10 @@ use crate::{
 
 /// File magic: `TRITREPLAY`.
 pub(crate) const MAGIC: &[u8; 10] = b"TRITREPLAY";
-/// The only format version this crate writes and reads.
-pub(crate) const FORMAT_VERSION: u32 = 1;
+/// The format version this crate writes.
+pub(crate) const FORMAT_VERSION: u32 = 2;
+/// Oldest format version this crate still decodes (version 1 has no field commands).
+pub(crate) const MIN_FORMAT_VERSION: u32 = 1;
 /// Magic (10) + version (4) + checksum (8).
 pub(crate) const HEADER_LEN: usize = 10 + 4 + 8;
 /// Frame index (8) + digest (16) + command count (4).
@@ -71,6 +89,26 @@ const TAG_SET_BODY_ASSET: u8 = 5;
 const TAG_ADD_STATIC: u8 = 6;
 const TAG_REMOVE_STATIC: u8 = 7;
 const TAG_SIGNAL: u8 = 8;
+const TAG_ADD_FIELD: u8 = 9;
+const TAG_SET_FIELD: u8 = 10;
+const TAG_REMOVE_FIELD: u8 = 11;
+
+const FIELD_KIND_POINT_GRAVITY: u8 = 1;
+const FIELD_KIND_BUOYANCY: u8 = 2;
+const FIELD_KIND_BOX_ACCEL: u8 = 3;
+const FIELD_KIND_WIND_DRAG: u8 = 4;
+const FIELD_KIND_WIND: u8 = 5;
+
+/// Encoded byte length of one field spec (`enabled`, `kind` and parameters).
+pub(crate) fn field_spec_encoded_len(spec: &FieldSpec) -> usize {
+    2 + match spec.kind {
+        FieldKind::PointGravity { .. } => 6 * 8,
+        FieldKind::Buoyancy { .. } => 3 * 8,
+        FieldKind::BoxAccel { .. } => 9 * 8,
+        FieldKind::WindDrag { .. } => 4 * 8,
+        FieldKind::Wind(_) => 13 * 8 + 1,
+    }
+}
 
 /// Encoded byte length of the payload fields that precede the frames.
 pub(crate) fn initial_payload_len(text_len: usize) -> usize {
@@ -87,6 +125,9 @@ pub(crate) fn command_encoded_len(command: &ReplayCommand) -> usize {
         ReplayCommand::SetBodyAsset { .. } => 1 + 8 + 8 + 8,
         ReplayCommand::AddStatic { .. } => 1 + 8 + 24 + 24 + 8,
         ReplayCommand::RemoveStatic { .. } => 1 + 8 + 8,
+        ReplayCommand::AddField { spec, .. } => 1 + 8 + field_spec_encoded_len(spec),
+        ReplayCommand::SetField { spec, .. } => 1 + 8 + field_spec_encoded_len(spec),
+        ReplayCommand::RemoveField { .. } => 1 + 8,
         ReplayCommand::Signal(text) => 1 + 4 + text.len(),
     }
 }
@@ -106,6 +147,69 @@ fn push_i64(out: &mut Vec<u8>, value: i64) {
 fn push_point(out: &mut Vec<u8>, point: [i64; 3]) {
     for value in point {
         push_i64(out, value);
+    }
+}
+
+fn encode_field_spec(out: &mut Vec<u8>, spec: &FieldSpec) {
+    out.push(u8::from(spec.enabled));
+    match spec.kind {
+        FieldKind::PointGravity {
+            center_mm,
+            gm_mm3_s2,
+            softening_mm,
+            max_accel_mm_s2,
+        } => {
+            out.push(FIELD_KIND_POINT_GRAVITY);
+            push_point(out, center_mm);
+            push_i64(out, gm_mm3_s2);
+            push_i64(out, softening_mm);
+            push_i64(out, max_accel_mm_s2);
+        }
+        FieldKind::Buoyancy {
+            reference_y_mm,
+            brunt_n2_micro_s2,
+            max_accel_mm_s2,
+        } => {
+            out.push(FIELD_KIND_BUOYANCY);
+            push_i64(out, reference_y_mm);
+            push_i64(out, brunt_n2_micro_s2);
+            push_i64(out, max_accel_mm_s2);
+        }
+        FieldKind::BoxAccel {
+            min_mm,
+            max_mm,
+            accel_mm_s2,
+        } => {
+            out.push(FIELD_KIND_BOX_ACCEL);
+            push_point(out, min_mm);
+            push_point(out, max_mm);
+            push_point(out, accel_mm_s2);
+        }
+        FieldKind::WindDrag {
+            velocity_mm_s,
+            drag_micro_s,
+        } => {
+            out.push(FIELD_KIND_WIND_DRAG);
+            push_point(out, velocity_mm_s);
+            push_i64(out, drag_micro_s);
+        }
+        FieldKind::Wind(wind) => {
+            out.push(FIELD_KIND_WIND);
+            push_i64(out, wind.center_x_mm);
+            push_i64(out, wind.center_z_mm);
+            push_i64(out, wind.time_us);
+            push_i64(out, wind.height_mm);
+            push_i64(out, wind.core_radius_mm);
+            push_i64(out, wind.vortex_max_mm_s);
+            push_i64(out, wind.updraft_max_mm_s);
+            push_i64(out, wind.ambient_mm_s);
+            push_i64(out, wind.wind_dir_micro[0]);
+            push_i64(out, wind.wind_dir_micro[1]);
+            push_i64(out, wind.gust_mm_s);
+            push_i64(out, wind.suction_micro);
+            push_i64(out, wind.drag_micro_s);
+            out.push(u8::from(wind.tornado));
+        }
     }
 }
 
@@ -175,6 +279,20 @@ fn encode_command(out: &mut Vec<u8>, command: &ReplayCommand) {
             push_u64(out, *zone);
             push_u64(out, *id);
         }
+        ReplayCommand::AddField { zone, spec } => {
+            out.push(TAG_ADD_FIELD);
+            push_u64(out, *zone);
+            encode_field_spec(out, spec);
+        }
+        ReplayCommand::SetField { id, spec } => {
+            out.push(TAG_SET_FIELD);
+            push_u64(out, *id);
+            encode_field_spec(out, spec);
+        }
+        ReplayCommand::RemoveField { id } => {
+            out.push(TAG_REMOVE_FIELD);
+            push_u64(out, *id);
+        }
         ReplayCommand::Signal(text) => {
             out.push(TAG_SIGNAL);
             push_u32(out, text.len() as u32);
@@ -238,8 +356,78 @@ fn digest_from_slice(bytes: &[u8]) -> WorldDigest {
     WorldDigest::from_bytes(raw)
 }
 
-fn decode_command(cursor: &mut Cursor<'_>) -> Result<ReplayCommand, ReplayError> {
+fn decode_field_spec(cursor: &mut Cursor<'_>) -> Result<FieldSpec, ReplayError> {
+    let enabled = match cursor.u8()? {
+        0 => false,
+        1 => true,
+        other => return Err(ReplayError::InvalidFieldEnabled(other)),
+    };
+    let kind = match cursor.u8()? {
+        FIELD_KIND_POINT_GRAVITY => FieldKind::PointGravity {
+            center_mm: cursor.point()?,
+            gm_mm3_s2: cursor.i64()?,
+            softening_mm: cursor.i64()?,
+            max_accel_mm_s2: cursor.i64()?,
+        },
+        FIELD_KIND_BUOYANCY => FieldKind::Buoyancy {
+            reference_y_mm: cursor.i64()?,
+            brunt_n2_micro_s2: cursor.i64()?,
+            max_accel_mm_s2: cursor.i64()?,
+        },
+        FIELD_KIND_BOX_ACCEL => FieldKind::BoxAccel {
+            min_mm: cursor.point()?,
+            max_mm: cursor.point()?,
+            accel_mm_s2: cursor.point()?,
+        },
+        FIELD_KIND_WIND_DRAG => FieldKind::WindDrag {
+            velocity_mm_s: cursor.point()?,
+            drag_micro_s: cursor.i64()?,
+        },
+        FIELD_KIND_WIND => {
+            let center_x_mm = cursor.i64()?;
+            let center_z_mm = cursor.i64()?;
+            let time_us = cursor.i64()?;
+            let height_mm = cursor.i64()?;
+            let core_radius_mm = cursor.i64()?;
+            let vortex_max_mm_s = cursor.i64()?;
+            let updraft_max_mm_s = cursor.i64()?;
+            let ambient_mm_s = cursor.i64()?;
+            let wind_dir_x = cursor.i64()?;
+            let wind_dir_z = cursor.i64()?;
+            let gust_mm_s = cursor.i64()?;
+            let suction_micro = cursor.i64()?;
+            let drag_micro_s = cursor.i64()?;
+            let tornado = match cursor.u8()? {
+                0 => false,
+                1 => true,
+                other => return Err(ReplayError::InvalidFieldFlag(other)),
+            };
+            FieldKind::Wind(WindField {
+                center_x_mm,
+                center_z_mm,
+                time_us,
+                height_mm,
+                core_radius_mm,
+                vortex_max_mm_s,
+                updraft_max_mm_s,
+                ambient_mm_s,
+                wind_dir_micro: [wind_dir_x, wind_dir_z],
+                gust_mm_s,
+                suction_micro,
+                tornado,
+                drag_micro_s,
+            })
+        }
+        other => return Err(ReplayError::UnknownFieldKind(other)),
+    };
+    Ok(FieldSpec { enabled, kind })
+}
+
+fn decode_command(cursor: &mut Cursor<'_>, version: u32) -> Result<ReplayCommand, ReplayError> {
     let tag = cursor.u8()?;
+    if version < 2 && tag >= TAG_ADD_FIELD {
+        return Err(ReplayError::UnknownCommandTag(tag));
+    }
     match tag {
         TAG_SPAWN_BOX => Ok(ReplayCommand::SpawnBox {
             zone: cursor.u64()?,
@@ -278,6 +466,15 @@ fn decode_command(cursor: &mut Cursor<'_>) -> Result<ReplayCommand, ReplayError>
             zone: cursor.u64()?,
             id: cursor.u64()?,
         }),
+        TAG_ADD_FIELD => Ok(ReplayCommand::AddField {
+            zone: cursor.u64()?,
+            spec: decode_field_spec(cursor)?,
+        }),
+        TAG_SET_FIELD => Ok(ReplayCommand::SetField {
+            id: cursor.u64()?,
+            spec: decode_field_spec(cursor)?,
+        }),
+        TAG_REMOVE_FIELD => Ok(ReplayCommand::RemoveField { id: cursor.u64()? }),
         TAG_SIGNAL => {
             let len = cursor.u32()? as usize;
             if len > MAX_SIGNAL_BYTES {
@@ -373,7 +570,7 @@ impl Replay {
             return Err(ReplayError::Truncated);
         }
         let version = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]);
-        if version != FORMAT_VERSION {
+        if !(MIN_FORMAT_VERSION..=FORMAT_VERSION).contains(&version) {
             return Err(ReplayError::UnsupportedVersion(version));
         }
         let mut checksum_raw = [0u8; 8];
@@ -448,7 +645,7 @@ impl Replay {
             let mut command_bytes = 0usize;
             for _ in 0..command_count {
                 let before = cursor.remaining();
-                let command = decode_command(&mut cursor)?;
+                let command = decode_command(&mut cursor, version)?;
                 let consumed = before - cursor.remaining();
                 command_bytes = command_bytes.saturating_add(consumed);
                 if command_bytes > MAX_FRAME_COMMAND_BYTES {

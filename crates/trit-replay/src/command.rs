@@ -15,7 +15,7 @@
 //! Empty zones survive `World::to_scene_text`, so a replay rebuilt from the initial
 //! text has the same zones as the recorded world.
 
-use trit_world::{Aabb, Body, World, LAYER_DEFAULT};
+use trit_world::{Aabb, Body, FieldSpec, World, LAYER_DEFAULT};
 
 use crate::error::ReplayError;
 use crate::MAX_SIGNAL_BYTES;
@@ -37,9 +37,10 @@ pub const MAX_BOX_CELLS: u64 = 1_048_576;
 /// stored in frames, compared and serialized.
 ///
 /// Not every command is available from the mod scripting language: `SetBodyAsset`,
-/// `AddStatic` and `RemoveStatic` have no script opcode, but scripts can emit the
-/// other variants, which [`From<trit_mod::Command>`] converts (with `asset = 0` for
-/// `SpawnBox` and `EmitSignal` mapped to [`ReplayCommand::Signal`]).
+/// `AddStatic`, `RemoveStatic`, `AddField`, `SetField` and `RemoveField` have no
+/// script opcode, but scripts can emit the other variants, which
+/// [`From<trit_mod::Command>`] converts (with `asset = 0` for `SpawnBox` and
+/// `EmitSignal` mapped to [`ReplayCommand::Signal`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReplayCommand {
     /// Spawn an axis-aligned box body in an existing zone.
@@ -109,6 +110,28 @@ pub enum ReplayCommand {
         /// Static id.
         id: u64,
     },
+    /// Add a force field to an existing zone and return its new id.
+    ///
+    /// The spec uses the world layer's integer millimetre units. A disabled or
+    /// out-of-domain spec is accepted and stays inert, matching [`World::add_field`].
+    AddField {
+        /// Target zone; must exist and be non-zero.
+        zone: u64,
+        /// Enabled flag and parameters.
+        spec: FieldSpec,
+    },
+    /// Replace an existing force field's parameters, including its enabled flag.
+    SetField {
+        /// Field id; must exist.
+        id: u64,
+        /// New enabled flag and parameters.
+        spec: FieldSpec,
+    },
+    /// Remove an existing force field. The id counter is not decremented.
+    RemoveField {
+        /// Field id; must exist.
+        id: u64,
+    },
     /// Emit a gameplay signal with a text payload. Does not change the world.
     ///
     /// The payload must be at most [`MAX_SIGNAL_BYTES`] UTF-8 bytes.
@@ -163,7 +186,9 @@ pub enum ReplayEffect {
     Body(u64),
     /// A new static was added with this id.
     Static(u64),
-    /// An existing body or static was changed or removed.
+    /// A new force field was added with this id.
+    Field(u64),
+    /// An existing body, static or field was changed or removed.
     Changed,
     /// A signal was emitted; the world was not changed.
     Signal(String),
@@ -294,6 +319,27 @@ pub fn apply_command(
                 })
             }
         }
+        ReplayCommand::AddField { zone, spec } => {
+            require_zone(world, *zone)?;
+            let id = world.add_field(*zone, *spec);
+            Ok(ReplayEffect::Field(id))
+        }
+        ReplayCommand::SetField { id, spec } => {
+            field_exists(world, *id)?;
+            if world.set_field(*id, *spec) {
+                Ok(ReplayEffect::Changed)
+            } else {
+                Err(ReplayError::FieldNotFound { id: *id })
+            }
+        }
+        ReplayCommand::RemoveField { id } => {
+            field_exists(world, *id)?;
+            if world.remove_field(*id) {
+                Ok(ReplayEffect::Changed)
+            } else {
+                Err(ReplayError::FieldNotFound { id: *id })
+            }
+        }
         ReplayCommand::Signal(text) => {
             if text.len() > MAX_SIGNAL_BYTES {
                 return Err(ReplayError::LimitExceeded {
@@ -323,6 +369,15 @@ fn body_in_zone(world: &World, zone: u64, body: u64) -> Result<Body, ReplayError
         .and_then(|zone_ref| zone_ref.body(body))
         .copied()
         .ok_or(ReplayError::BodyNotFound { zone, body })
+}
+
+/// The field `id` must exist; otherwise the explicit error naming it.
+fn field_exists(world: &World, id: u64) -> Result<(), ReplayError> {
+    if world.field(id).is_some() {
+        Ok(())
+    } else {
+        Err(ReplayError::FieldNotFound { id })
+    }
 }
 
 /// `center ± half` with checked arithmetic; `half` entries must be non-negative.

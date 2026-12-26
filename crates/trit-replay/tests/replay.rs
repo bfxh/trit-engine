@@ -10,7 +10,7 @@ use trit_replay::{
     apply_command, digest_world, Replay, ReplayCommand, ReplayDivergence, ReplayEffect,
     ReplayEffectCounts, ReplayError, ReplayRecorder, WorldDigest, MAX_DT_NS, MAX_SIGNAL_BYTES,
 };
-use trit_world::World;
+use trit_world::{FieldKind, FieldSpec, World};
 
 type FailureCase = (ReplayCommand, fn(&ReplayError) -> bool);
 
@@ -184,6 +184,7 @@ fn recorded_world_replays_clean_and_reproduces_scene_text_every_frame() {
         ReplayEffectCounts {
             bodies_spawned: 2,
             statics_added: 1,
+            fields_added: 0,
             changed: 6,
             signals: 3,
         }
@@ -404,6 +405,7 @@ fn mod_commands_convert_and_drive_a_recorded_replay() {
         ReplayEffectCounts {
             bodies_spawned: 1,
             statics_added: 0,
+            fields_added: 0,
             changed: 4, // teleport, set_velocity, set_velocity, despawn
             signals: 1,
         }
@@ -718,6 +720,7 @@ fn play_with_hook_injection_reports_divergence_and_stops() {
         ReplayEffectCounts {
             bodies_spawned: 2,
             statics_added: 1,
+            fields_added: 0,
             changed: 2,
             signals: 2,
         }
@@ -861,7 +864,7 @@ fn replay_seed_carries_force_fields_through_recording_and_playback() {
     assert_ne!(text0, text1, "the fields actually move the body");
     let replay = recorder.finish();
 
-    assert!(replay.initial_text().starts_with("trit-world 11\n"));
+    assert!(replay.initial_text().starts_with("trit-world 12\n"));
     assert!(
         replay
             .initial_text()
@@ -904,4 +907,104 @@ fn replay_seed_carries_force_fields_through_recording_and_playback() {
     assert_eq!(report.initial_digest, replay.initial_digest());
     assert_eq!(report.final_digest, digest1);
     assert_eq!(digest0, replay.frames()[0].digest());
+}
+
+#[test]
+fn field_commands_add_set_and_remove_fields_during_replay() {
+    let mut world = build_world();
+    world.spawn(
+        1,
+        trit_world::Aabb::new([-50, 950, -50], [50, 1_050, 50]),
+        [0; 3],
+        1,
+    );
+    let mut recorder = ReplayRecorder::new(&world, DT).unwrap();
+
+    // Frame 0: no field yet, the body stays put.
+    recorder.step(&mut world, &[]).unwrap();
+    let still = world.to_scene_text();
+
+    // Frame 1: add point gravity below the body; it starts falling.
+    let gravity = FieldSpec::new(FieldKind::PointGravity {
+        center_mm: [0, 0, 0],
+        gm_mm3_s2: 1_000_000_000,
+        softening_mm: 100,
+        max_accel_mm_s2: 9_800,
+    });
+    recorder
+        .step(
+            &mut world,
+            &[ReplayCommand::AddField {
+                zone: 1,
+                spec: gravity,
+            }],
+        )
+        .unwrap();
+    let pulled = world.to_scene_text();
+    assert_ne!(pulled, still, "the added field moves the body");
+    assert!(pulled.contains("field 1 1 1 gravity 0 0 0 1000000000 100 9800\n"));
+
+    // Frame 2: swap the same field id to wind drag; the spec is replaced in place.
+    let wind = FieldSpec::new(FieldKind::WindDrag {
+        velocity_mm_s: [500, 0, 0],
+        drag_micro_s: 500_000,
+    });
+    recorder
+        .step(&mut world, &[ReplayCommand::SetField { id: 1, spec: wind }])
+        .unwrap();
+    let blown = world.to_scene_text();
+    assert_ne!(blown, pulled);
+    assert!(blown.contains("field 1 1 1 wind 500 0 0 500000\n"));
+
+    // Frame 3: remove field 1 and add a new field in zone 2; the id counter moves on.
+    let buoyancy = FieldSpec::new(FieldKind::Buoyancy {
+        reference_y_mm: 1_000,
+        brunt_n2_micro_s2: 40_000,
+        max_accel_mm_s2: 500,
+    });
+    recorder
+        .step(
+            &mut world,
+            &[
+                ReplayCommand::RemoveField { id: 1 },
+                ReplayCommand::AddField {
+                    zone: 2,
+                    spec: buoyancy,
+                },
+            ],
+        )
+        .unwrap();
+    let replaced = world.to_scene_text();
+    assert!(replaced.contains("field 2 2 1 buoyancy 1000 40000 500\n"));
+    assert!(!replaced.contains("field 1 "));
+
+    let replay = recorder.finish();
+    assert_eq!(replay.len(), 4);
+    assert_eq!(replay.frames()[0].commands().len(), 0);
+    assert_eq!(replay.frames()[1].commands().len(), 1);
+    assert_eq!(replay.frames()[2].commands().len(), 1);
+    assert_eq!(replay.frames()[3].commands().len(), 2);
+
+    // Binary roundtrip keeps the field commands and playback matches the live world.
+    let decoded = Replay::from_bytes(&replay.to_bytes()).unwrap();
+    assert_eq!(decoded, replay);
+
+    let mut played = decoded;
+    let mut texts = Vec::new();
+    let report = played
+        .play_with(|_, replayed| texts.push(replayed.to_scene_text()))
+        .unwrap();
+    assert!(report.is_clean(), "{report:?}");
+    assert_eq!(texts, vec![still, pulled, blown, replaced]);
+    assert_eq!(
+        report.effects,
+        ReplayEffectCounts {
+            bodies_spawned: 0,
+            statics_added: 0,
+            fields_added: 2,
+            changed: 2, // set_field, remove_field
+            signals: 0,
+        }
+    );
+    assert_eq!(report.final_digest, replay.frames()[3].digest());
 }

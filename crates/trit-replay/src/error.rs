@@ -35,6 +35,17 @@ pub enum ReplayError {
         /// Missing static id.
         id: u64,
     },
+    /// No force field with this id exists in the world.
+    FieldNotFound {
+        /// Missing field id.
+        id: u64,
+    },
+    /// A binary field spec carried an enabled byte other than `0` or `1`.
+    InvalidFieldEnabled(u8),
+    /// A binary field spec carried a field-kind tag unknown to this crate.
+    UnknownFieldKind(u8),
+    /// A binary full-wind spec carried a tornado byte other than `0` or `1`.
+    InvalidFieldFlag(u8),
     /// `SpawnBox` needs every half extent strictly greater than zero.
     NonPositiveHalf([i64; 3]),
     /// A box had `min > max` on an axis.
@@ -131,6 +142,14 @@ impl fmt::Display for ReplayError {
             }
             Self::StaticNotFound { zone, id } => {
                 write!(f, "static {id} does not exist in zone {zone}")
+            }
+            Self::FieldNotFound { id } => write!(f, "field {id} does not exist"),
+            Self::InvalidFieldEnabled(byte) => {
+                write!(f, "field enabled flag must be 0 or 1, found {byte}")
+            }
+            Self::UnknownFieldKind(tag) => write!(f, "unknown field kind tag {tag}"),
+            Self::InvalidFieldFlag(byte) => {
+                write!(f, "field flag must be 0 or 1, found {byte}")
             }
             Self::NonPositiveHalf(half) => {
                 write!(f, "box half extents must all be > 0, got {half:?}")

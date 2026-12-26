@@ -205,6 +205,28 @@ pub(super) fn write_world_lines(world: &World, out: &mut String) {
                     drag_micro_s
                 );
             }
+            FieldKind::Wind(wind) => {
+                let _ = writeln!(
+                    out,
+                    "field {} {} {enabled} storm {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+                    field.id,
+                    field.zone,
+                    wind.center_x_mm,
+                    wind.center_z_mm,
+                    wind.time_us,
+                    wind.height_mm,
+                    wind.core_radius_mm,
+                    wind.vortex_max_mm_s,
+                    wind.updraft_max_mm_s,
+                    wind.ambient_mm_s,
+                    wind.wind_dir_micro[0],
+                    wind.wind_dir_micro[1],
+                    wind.gust_mm_s,
+                    wind.suction_micro,
+                    u8::from(wind.tornado),
+                    wind.drag_micro_s
+                );
+            }
         }
     }
 

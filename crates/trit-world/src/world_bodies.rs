@@ -325,6 +325,35 @@ impl World {
             .map(|body| body.angular_velocity_mrad_s)
     }
 
+    /// Set a sphere's orientation, Q30 unit quaternion `[x, y, z, w]`.
+    ///
+    /// Returns `false` for a missing body or for a box / capsule with a
+    /// segment: their collider is axis-aligned in the solver. The quaternion
+    /// is normalised (a zero one falls back to identity) and written to both
+    /// the current and previous orientation, so view interpolation does not
+    /// smear across the jump. This is the write side for a sphere driven by
+    /// another solver; the tick's rolling rule may overwrite it next tick.
+    pub fn set_body_orientation_q30(
+        &mut self,
+        zone: u64,
+        id: u64,
+        orientation_q30: [i32; 4],
+    ) -> bool {
+        let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == zone) else {
+            return false;
+        };
+        let Some(body) = zone_ref.bodies.iter_mut().find(|body| body.id == id) else {
+            return false;
+        };
+        if !body.is_sphere() {
+            return false;
+        }
+        let orientation = normalize_quat(orientation_q30.map(i128::from));
+        body.orientation_q30 = orientation;
+        body.prev_orientation_q30 = orientation;
+        true
+    }
+
     /// Move a body to a new centre and forget the old one.
     ///
     /// This is a teleport, not a velocity: the next [`World::tick`] starts the

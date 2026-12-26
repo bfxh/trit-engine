@@ -405,6 +405,37 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
                             drag_micro_s: i64_at(&fields, 8, line, "drag")?,
                         }
                     }
+                    "storm" => {
+                        expect(&fields, 19, line)?;
+                        let tornado = match fields[17] {
+                            "0" => false,
+                            "1" => true,
+                            other => {
+                                return Err(parse_error(
+                                    line,
+                                    format!("storm tornado flag must be 0 or 1, found `{other}`"),
+                                ))
+                            }
+                        };
+                        FieldKind::Wind(crate::WindField {
+                            center_x_mm: i64_at(&fields, 5, line, "storm center x")?,
+                            center_z_mm: i64_at(&fields, 6, line, "storm center z")?,
+                            time_us: i64_at(&fields, 7, line, "storm time")?,
+                            height_mm: i64_at(&fields, 8, line, "storm height")?,
+                            core_radius_mm: i64_at(&fields, 9, line, "storm core radius")?,
+                            vortex_max_mm_s: i64_at(&fields, 10, line, "storm vortex max")?,
+                            updraft_max_mm_s: i64_at(&fields, 11, line, "storm updraft max")?,
+                            ambient_mm_s: i64_at(&fields, 12, line, "storm ambient")?,
+                            wind_dir_micro: [
+                                i64_at(&fields, 13, line, "storm wind dir x")?,
+                                i64_at(&fields, 14, line, "storm wind dir z")?,
+                            ],
+                            gust_mm_s: i64_at(&fields, 15, line, "storm gust")?,
+                            suction_micro: i64_at(&fields, 16, line, "storm suction")?,
+                            tornado,
+                            drag_micro_s: i64_at(&fields, 18, line, "storm drag")?,
+                        })
+                    }
                     other => {
                         return Err(parse_error(line, format!("unknown field kind `{other}`")))
                     }

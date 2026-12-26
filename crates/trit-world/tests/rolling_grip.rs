@@ -158,13 +158,13 @@ fn an_existing_spin_pushes_a_sphere_across_a_stationary_platform() {
 }
 
 #[test]
-fn scene_version_eleven_keeps_the_rolling_grip() {
+fn scene_version_twelve_keeps_the_rolling_grip() {
     let mut world = World::new(2_000);
     let platform = box_platform(&mut world, [0; 3]);
     assert!(world.set_platform_rolling_grip(platform, 600));
 
     let text = world.to_scene_text();
-    assert!(text.starts_with("trit-world 11\n"), "{text}");
+    assert!(text.starts_with("trit-world 12\n"), "{text}");
     assert!(text.contains("friction:1000 grip:600"), "{text}");
     let loaded = World::from_scene_text(&text).expect("v9 loads");
     assert_eq!(

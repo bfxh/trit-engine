@@ -707,3 +707,6 @@ Boot ──► Running ──► Paused
 
 
 **v1.2 补充（2026-12-20）**：新增 `trit-video`（独立视频解码：GIF/APNG/MJPEG·RGB AVI/Y4M → 有界 RGBA 帧缓冲与缩略图，依赖外部 `gif`/`weezl`/`jpeg-decoder`/`png`，不依赖任何引擎 crate 也不被引擎运行时依赖）；`trit-runtime` `layers` 测试 `ALLOWED` 补入 `("trit-video", &[])`，全工作区 292 个测试套件 2381 项通过。
+
+
+**v1.3 补充（2026-12-27）**：`trit-world` 形状查询补齐 `overlaps_sphere(_filtered)` / `cast_sphere(_filtered)`（球对盒按最近点距离平方、对竖直胶囊按线段距离加半径和；扫掠对盒是圆角闵可夫斯基和、对胶囊加半径后分段二次求根，平手 body 优先），并新增 `World::set_body_orientation_q30`（仅球体，写入当前与上一朝向）。新增桥接 crate `trit-bridge`（依赖 `trit-physics` + `trit-world`，`layers.rs` `ALLOWED` 同步）：mm↔m、mm/s↔m/s、mrad/s↔rad/s 换算、Q30 四元数↔`Quat`、`body_shape`/`static_shape`/`desc_from_body`/`import_body`/`import_static`/`import_zone`/`export_body`/`export_body_to_world`/`export_zone`。盒/带段胶囊只导入导出位置与速度，只有球体往返朝向与自旋。两个底层 crate 互不依赖，分层不变。

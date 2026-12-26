@@ -9,3 +9,4 @@ import TritEngine.NsFloatMixCorpus
 import TritEngine.Gravity
 import TritEngine.Rounding
 import TritEngine.FieldKernel
+import TritEngine.IntegerFields

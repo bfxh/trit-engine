@@ -1,0 +1,13 @@
+[package]
+name = "trit-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Bridge between the integer millimetre world (trit-world) and the f64 rigid-body solver (trit-physics)"
+
+[dependencies]
+trit-physics = { path = "../trit-physics" }
+trit-world = { path = "../trit-world" }

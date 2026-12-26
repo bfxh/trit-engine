@@ -1749,6 +1749,14 @@ name = "trit-audio-device"
 version = "0.1.0"
 
 [[package]]
+name = "trit-bridge"
+version = "0.1.0"
+dependencies = [
+ "trit-physics",
+ "trit-world",
+]
+
+[[package]]
 name = "trit-check"
 version = "0.1.0"
 dependencies = [
@@ -2052,6 +2060,7 @@ dependencies = [
 name = "trit-world"
 version = "0.1.0"
 dependencies = [
+ "trit-physics",
  "trit-sim",
  "trit-spatial",
 ]

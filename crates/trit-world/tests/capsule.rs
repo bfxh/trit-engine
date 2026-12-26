@@ -35,8 +35,8 @@ fn a_world_capsule_falls_onto_its_hemisphere() {
 }
 
 #[test]
-fn scene_version_eleven_round_trips_a_capsule() {
-    assert_eq!(SCENE_VERSION, 11);
+fn scene_version_twelve_round_trips_a_capsule() {
+    assert_eq!(SCENE_VERSION, 12);
     let mut world = floor();
     let body = world.spawn_capsule_filtered(
         1,
@@ -49,7 +49,7 @@ fn scene_version_eleven_round_trips_a_capsule() {
     );
     world.tick(1_000_000_000 / 120);
     let text = world.to_scene_text();
-    assert!(text.starts_with("trit-world 11\n"), "{text}");
+    assert!(text.starts_with("trit-world 12\n"), "{text}");
     assert!(
         text.contains("capsule:150:300 spin:0:0:0 quat:0:0:0:1073741824"),
         "{text}"

@@ -20,6 +20,11 @@
 //!   stratified buoyancy, a boundary-layer/tornado wind field with implicit
 //!   drag, and box-shaped intervention volumes) are sampled once per dynamic
 //!   body per step; with no fields the step is unchanged.
+//! - **Joints**: optional [`Joint`]s between bodies — rigid [`JointKind::Distance`]
+//!   rods, [`JointKind::Hinge`] revolute joints and soft [`JointKind::Spring`]
+//!   dampers — solved in insertion order after the contact solver each velocity
+//!   iteration, with a split-impulse position pass; with no joints the step is
+//!   unchanged.
 //! - **Determinism**: contacts are generated in ascending body-index order and
 //!   every iteration runs in a fixed order, so identical inputs produce
 //!   bit-identical state on every platform.
@@ -42,8 +47,8 @@
 //! assert!(ground.index() == 0);
 //! ```
 //!
-//! Non-goals: joints/constraints, continuous collision detection (TOI),
-//! soft bodies, cloth, fluid simulation, fracture, sleeping islands and
+//! Non-goals: continuous collision detection (TOI), soft bodies, cloth, fluid
+//! simulation, fracture, sleeping islands, joint motors/limits and
 //! multithreaded solving. Large time steps should be split by the caller
 //! (`step` clamps `dt` to 0.1 s).
 
@@ -52,12 +57,14 @@
 mod body;
 mod collide;
 mod field;
+mod joint;
 mod math;
 mod shape;
 mod world;
 
 pub use body::{BodyDesc, BodyKind, RigidBody};
 pub use field::{FieldId, FieldKind, ForceField, WindParams};
+pub use joint::{Joint, JointId, JointKind};
 pub use math::{Quat, Vec3};
 pub use shape::Shape;
 pub use world::{

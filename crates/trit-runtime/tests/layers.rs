@@ -55,6 +55,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("trit-audio-device", &[]),
     ("trit-media", &[]),
     ("trit-physics", &[]),
+    ("trit-bridge", &["trit-physics", "trit-world"]),
     ("trit-video", &[]),
     ("trit-mod", &["trit-kernel", "trit-scene"]),
     ("trit-link", &["trit-kernel", "trit-world"]),

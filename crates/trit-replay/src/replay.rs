@@ -218,7 +218,9 @@ pub struct ReplayEffectCounts {
     pub bodies_spawned: u64,
     /// Statics added (`ReplayEffect::Static`).
     pub statics_added: u64,
-    /// Bodies or statics changed or removed (`ReplayEffect::Changed`).
+    /// Force fields added (`ReplayEffect::Field`).
+    pub fields_added: u64,
+    /// Bodies, statics or fields changed or removed (`ReplayEffect::Changed`).
     pub changed: u64,
     /// Signals emitted (`ReplayEffect::Signal`), including those from frames before
     /// a divergence.
@@ -230,6 +232,7 @@ impl ReplayEffectCounts {
         match effect {
             ReplayEffect::Body(_) => self.bodies_spawned += 1,
             ReplayEffect::Static(_) => self.statics_added += 1,
+            ReplayEffect::Field(_) => self.fields_added += 1,
             ReplayEffect::Changed => self.changed += 1,
             ReplayEffect::Signal(_) => self.signals += 1,
         }

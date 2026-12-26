@@ -42,6 +42,7 @@ members = [
     "crates/trit-physics",
     "crates/trit-audio-device",
     "crates/trit-video",
+    "crates/trit-bridge",
 ]
 
 [workspace.package]

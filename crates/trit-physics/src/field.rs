@@ -365,7 +365,11 @@ impl WindParams {
             return base;
         }
         let rc = self.rc();
-        let vw = smooth_weight((r - rc * 6.0) / (rc * 1.15 - rc * 6.0)).clamp(0.0, 1.0);
+        // `smoothWeightWgsl`: clamp the blend parameter into `[0, 1]` first, as
+        // `NsWind.preGustWind` does; clamping the weight itself is not enough,
+        // because `t²(3 - 2t)` rises again for `t < 0`.
+        let t = ((r - rc * 6.0) / (rc * 1.15 - rc * 6.0)).clamp(0.0, 1.0);
+        let vw = smooth_weight(t);
         let vort = self.wind_vortex_vel(py, rel_x, rel_z, r);
         let blended = self.vortex_mix_input(vort, base);
         let mixed = mix_v3(base, blended, vw);

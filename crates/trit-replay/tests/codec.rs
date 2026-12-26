@@ -11,7 +11,7 @@ use trit_replay::{
     MAX_COMMANDS_PER_FRAME, MAX_DT_NS, MAX_FRAMES, MAX_INITIAL_WORLD_BYTES, MAX_REPLAY_BYTES,
     MAX_SIGNAL_BYTES,
 };
-use trit_world::World;
+use trit_world::{FieldKind, FieldSpec, WindField, World};
 
 const DT: u64 = 1_000_000;
 
@@ -46,6 +46,15 @@ fn recording() -> Replay {
                 },
                 ReplayCommand::Signal("信号\n\t\r\"\\✓🎉".to_owned()),
                 ReplayCommand::Signal(String::new()),
+                ReplayCommand::AddField {
+                    zone: 1,
+                    spec: FieldSpec::new(FieldKind::PointGravity {
+                        center_mm: [0, 500, 0],
+                        gm_mm3_s2: 1_000_000,
+                        softening_mm: 100,
+                        max_accel_mm_s2: 9_800,
+                    }),
+                },
             ],
         )
         .unwrap();
@@ -68,6 +77,41 @@ fn recording() -> Replay {
                     body: 1,
                     center_mm: [10, 200, -10],
                 },
+                ReplayCommand::AddField {
+                    zone: 1,
+                    spec: FieldSpec::new(FieldKind::Buoyancy {
+                        reference_y_mm: 250,
+                        brunt_n2_micro_s2: 4_000,
+                        max_accel_mm_s2: 1_200,
+                    }),
+                },
+                ReplayCommand::SetField {
+                    id: 1,
+                    spec: FieldSpec::new(FieldKind::BoxAccel {
+                        min_mm: [-300, 0, -300],
+                        max_mm: [300, 400, 300],
+                        accel_mm_s2: [0, -500, 0],
+                    })
+                    .with_enabled(false),
+                },
+                ReplayCommand::AddField {
+                    zone: 1,
+                    spec: FieldSpec::new(FieldKind::Wind(WindField {
+                        center_x_mm: 2_000,
+                        center_z_mm: -1_500,
+                        time_us: 4_250_000,
+                        height_mm: 120_000,
+                        core_radius_mm: 9_000,
+                        vortex_max_mm_s: 42_000,
+                        updraft_max_mm_s: 18_000,
+                        ambient_mm_s: 6_500,
+                        wind_dir_micro: [600_000, 800_000],
+                        gust_mm_s: 3_200,
+                        suction_micro: 400_000,
+                        tornado: true,
+                        drag_micro_s: 150_000,
+                    })),
+                },
             ],
         )
         .unwrap();
@@ -77,6 +121,14 @@ fn recording() -> Replay {
             &[
                 ReplayCommand::RemoveStatic { zone: 1, id: 1 },
                 ReplayCommand::Despawn { zone: 1, body: 1 },
+                ReplayCommand::AddField {
+                    zone: 1,
+                    spec: FieldSpec::new(FieldKind::WindDrag {
+                        velocity_mm_s: [400, 0, -100],
+                        drag_micro_s: 250_000,
+                    }),
+                },
+                ReplayCommand::RemoveField { id: 2 },
             ],
         )
         .unwrap();
@@ -108,11 +160,16 @@ fn fnv64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Wrap a payload in magic, version 1 and a correct checksum.
+/// Wrap a payload in magic, version 2 and a correct checksum.
 fn wrap(payload: &[u8]) -> Vec<u8> {
+    wrap_version(payload, 2)
+}
+
+/// Wrap a payload in magic, an explicit format version and a correct checksum.
+fn wrap_version(payload: &[u8], version: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(22 + payload.len());
     out.extend_from_slice(b"TRITREPLAY");
-    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&fnv64(payload).to_le_bytes());
     out.extend_from_slice(payload);
     out
@@ -150,7 +207,7 @@ fn recorded_replay_roundtrips_with_magic_version_and_checksum() {
     let bytes = replay.to_bytes();
 
     assert_eq!(&bytes[..10], b"TRITREPLAY");
-    assert_eq!(&bytes[10..14], &1u32.to_le_bytes());
+    assert_eq!(&bytes[10..14], &2u32.to_le_bytes());
     let stored = u64::from_le_bytes(bytes[14..22].try_into().unwrap());
     assert_eq!(stored, fnv64(&bytes[22..]));
 
@@ -175,8 +232,8 @@ fn recorded_replay_roundtrips_with_magic_version_and_checksum() {
         decoded.frames()[0].commands()[3],
         ReplayCommand::Signal(String::new())
     );
-    assert_eq!(decoded.frames()[1].commands().len(), 3);
-    assert_eq!(decoded.frames()[2].commands().len(), 2);
+    assert_eq!(decoded.frames()[1].commands().len(), 6);
+    assert_eq!(decoded.frames()[2].commands().len(), 4);
 
     // The decoded replay still plays cleanly and ends at the recorded digest.
     let report = decoded.play().unwrap();
@@ -268,7 +325,7 @@ fn bad_magic_version_header_and_checksum_are_rejected() {
     ));
 
     // Unsupported version (the version field is checked before the checksum).
-    for version in [0u32, 2, u32::MAX] {
+    for version in [0u32, 3, u32::MAX] {
         let mut bad = bytes.clone();
         bad[10..14].copy_from_slice(&version.to_le_bytes());
         match Replay::from_bytes(&bad) {
@@ -479,6 +536,87 @@ fn valid_non_canonical_initial_text_is_canonicalized_after_digest_check() {
     assert_eq!(
         decoded.to_bytes(),
         Replay::from_bytes(&decoded.to_bytes()).unwrap().to_bytes()
+    );
+}
+
+#[test]
+fn version_one_files_still_decode_but_cannot_carry_field_commands() {
+    // A v1 file is the v2 payload of a replay that uses no field commands.
+    let replay = other_recording();
+    let bytes = replay.to_bytes();
+    let as_v1 = wrap_version(&bytes[22..], 1);
+    let decoded = Replay::from_bytes(&as_v1).unwrap();
+    assert_eq!(decoded, replay);
+    assert_eq!(
+        decoded.to_bytes(),
+        bytes,
+        "re-encoding upgrades the file to version 2"
+    );
+
+    // The same v1 header in front of a payload that contains a field command is
+    // rejected as an unknown tag, not silently misread.
+    let with_fields = recording().to_bytes();
+    match Replay::from_bytes(&wrap_version(&with_fields[22..], 1)) {
+        Err(ReplayError::UnknownCommandTag(tag)) => assert_eq!(tag, 9),
+        other => panic!("expected UnknownCommandTag(9), got {other:?}"),
+    }
+}
+
+#[test]
+fn malformed_field_specs_are_rejected() {
+    let (text, digest) = valid_head_parts();
+    let frame_digest = WorldDigest::from_bytes([0x44; 16]);
+
+    // AddField with enabled byte 2.
+    let mut payload = head(DT, &text, digest, 1);
+    frame_head(&mut payload, 0, frame_digest, 1);
+    payload.push(9);
+    push_u64(&mut payload, 1);
+    payload.extend_from_slice(&[2, 1]);
+    assert!(matches!(
+        Replay::from_bytes(&wrap(&payload)),
+        Err(ReplayError::InvalidFieldEnabled(2))
+    ));
+
+    // SetField with an unknown kind tag.
+    let mut payload = head(DT, &text, digest, 1);
+    frame_head(&mut payload, 0, frame_digest, 1);
+    payload.push(10);
+    push_u64(&mut payload, 1);
+    payload.extend_from_slice(&[1, 9]);
+    assert!(matches!(
+        Replay::from_bytes(&wrap(&payload)),
+        Err(ReplayError::UnknownFieldKind(9))
+    ));
+
+    // A field spec cut short inside its parameters is truncated.
+    let mut payload = head(DT, &text, digest, 1);
+    frame_head(&mut payload, 0, frame_digest, 1);
+    payload.push(9);
+    push_u64(&mut payload, 1);
+    payload.extend_from_slice(&[1, 2]);
+    assert!(matches!(
+        Replay::from_bytes(&wrap(&payload)),
+        Err(ReplayError::Truncated)
+    ));
+
+    // A full wind spec (kind 5) with a tornado flag of 2 is rejected.
+    let mut payload = head(DT, &text, digest, 1);
+    frame_head(&mut payload, 0, frame_digest, 1);
+    payload.push(9);
+    push_u64(&mut payload, 1);
+    payload.extend_from_slice(&[1, 5]);
+    for _ in 0..13 {
+        payload.extend_from_slice(&0i64.to_le_bytes());
+    }
+    payload.push(2);
+    assert!(matches!(
+        Replay::from_bytes(&wrap(&payload)),
+        Err(ReplayError::InvalidFieldFlag(2))
+    ));
+    assert_eq!(
+        ReplayError::InvalidFieldFlag(2).to_string(),
+        "field flag must be 0 or 1, found 2"
     );
 }
 

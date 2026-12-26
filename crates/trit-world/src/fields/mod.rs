@@ -15,15 +15,24 @@
 //! - [`FieldKind::Buoyancy`] — `a_y = -N²·(y - reference_y)` restoring toward the reference height;
 //! - [`FieldKind::BoxAccel`] — constant acceleration inside an inclusive box;
 //! - [`FieldKind::WindDrag`] — implicit drag toward a wind velocity, the integer
-//!   counterpart of `dragStep` in `FieldKernel.lean`.
+//!   counterpart of `dragStep` in `FieldKernel.lean`;
+//! - [`FieldKind::Wind`] — the full boundary-layer + tornado vortex + suction +
+//!   gust sampler of `NsWind.lean`, in deterministic Q30 fixed point (see
+//!   [`WindField`] and the `wind` submodule).
 //!
 //! Fields are part of the world state: scene text (`to_scene_text`) writes one
 //! `field <id> <zone> <enabled> <kind> ...` record per field and a fourth
-//! `next field` number on the `next` line (version 11), so a saved scene,
+//! `next field` number on the `next` line (version 12), so a saved scene,
 //! replay seed or checkpoint reloads with the same fields and never reuses a
-//! live id. Older version 1-10 text loads with no fields.
+//! live id. Older version 1-11 text loads; its `storm` records are read the
+//! same way, because the header names the oldest schema that can express the
+//! file and the record vocabulary is shared.
 
 use crate::types::World;
+
+mod wind;
+
+pub use wind::WindField;
 
 /// A force field stored in a [`World`]: id, owning zone and parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -137,6 +146,14 @@ pub enum FieldKind {
         /// Drag coefficient `k` in 1e-6 s⁻¹, `0..=1_000_000_000`.
         drag_micro_s: i64,
     },
+    /// Full wind model: boundary layer + tornado vortex + suction rings + gust
+    /// turbulence, sampled in deterministic fixed point and dragged toward
+    /// implicitly like [`FieldKind::WindDrag`].
+    ///
+    /// The velocity at `position_mm` is [`WindField::wind_at`]; the per-tick
+    /// velocity delta is `(wind - v)·k·dt / (1 + k·dt)` with
+    /// `k = drag_micro_s / 10^6`. Disabled or out-of-domain fields sample zero.
+    Wind(WindField),
 }
 
 impl FieldKind {
@@ -156,11 +173,12 @@ impl FieldKind {
             } => brunt_n2_micro_s2 >= 0 && max_accel_mm_s2 >= 0,
             FieldKind::BoxAccel { .. } => true,
             FieldKind::WindDrag { drag_micro_s, .. } => (0..=1_000_000_000).contains(&drag_micro_s),
+            FieldKind::Wind(field) => field.is_valid(),
         }
     }
 
     /// Acceleration (mm/s²) at `position_mm` for the acceleration fields;
-    /// `None` for [`FieldKind::WindDrag`].
+    /// `None` for the drag-based fields ([`FieldKind::WindDrag`], [`FieldKind::Wind`]).
     fn accel_mm_s2(&self, position_mm: [i64; 3]) -> Option<[i64; 3]> {
         match *self {
             FieldKind::PointGravity {
@@ -214,7 +232,7 @@ impl FieldKind {
                 });
                 Some(if inside { accel_mm_s2 } else { [0; 3] })
             }
-            FieldKind::WindDrag { .. } => None,
+            FieldKind::WindDrag { .. } | FieldKind::Wind(_) => None,
         }
     }
 
@@ -246,10 +264,15 @@ impl FieldKind {
                 }
                 delta
             }
-            _ => match self.accel_mm_s2(position_mm) {
-                Some(accel) => accel.map(|a| integrate_accel(a, dt_ns)),
-                None => [0; 3],
-            },
+            _ => {
+                if let Some(delta) = self.wind_velocity_delta(position_mm, velocity_mm_s, dt_ns) {
+                    return delta;
+                }
+                match self.accel_mm_s2(position_mm) {
+                    Some(accel) => accel.map(|a| integrate_accel(a, dt_ns)),
+                    None => [0; 3],
+                }
+            }
         }
     }
 }

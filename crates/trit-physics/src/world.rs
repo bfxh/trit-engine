@@ -4,6 +4,9 @@
 use crate::body::{BodyDesc, RigidBody};
 use crate::collide::{collide_pair, ContactCandidate};
 use crate::field::{FieldId, ForceField};
+use crate::joint::{
+    solve_joint_positions, solve_joint_velocities, solve_springs, Joint, JointId, JointKind,
+};
 use crate::math::{add, cross, dot, is_finite3, normalize_or, scale, sub, Vec3};
 use crate::shape::Shape;
 
@@ -118,6 +121,7 @@ pub struct PhysicsWorld {
     bodies: Vec<RigidBody>,
     gravity: Vec3,
     fields: Vec<ForceField>,
+    joints: Vec<Joint>,
     config: SolverConfig,
     contacts: Vec<ContactManifold>,
     step_index: u64,
@@ -134,6 +138,7 @@ impl PhysicsWorld {
                 [0.0, -9.81, 0.0]
             },
             fields: Vec::new(),
+            joints: Vec::new(),
             config: SolverConfig::default(),
             contacts: Vec::new(),
             step_index: 0,
@@ -203,6 +208,61 @@ impl PhysicsWorld {
     /// Immutable field access.
     pub fn field(&self, id: FieldId) -> Option<&ForceField> {
         self.fields.get(id.0)
+    }
+
+    /// Adds a joint between two existing bodies and returns its handle.
+    ///
+    /// Returns `None` when either handle is out of range or both name the same
+    /// body. Joints are solved in insertion order after the contact solver on
+    /// every velocity iteration and corrected in the split-impulse position
+    /// pass, so identical inputs stay bit-identical.
+    pub fn add_joint(&mut self, a: BodyId, b: BodyId, kind: JointKind) -> Option<JointId> {
+        if a == b || a.index() >= self.bodies.len() || b.index() >= self.bodies.len() {
+            return None;
+        }
+        let id = JointId(self.joints.len());
+        self.joints.push(Joint { a, b, kind });
+        Some(id)
+    }
+
+    /// Replaces an existing joint's kind, keeping its body pair.
+    ///
+    /// Returns `false` for an out-of-range handle.
+    pub fn set_joint(&mut self, id: JointId, kind: JointKind) -> bool {
+        let Some(joint) = self.joints.get_mut(id.0) else {
+            return false;
+        };
+        joint.kind = kind;
+        true
+    }
+
+    /// Removes a joint by swapping in the last one; ids after it shift.
+    pub fn remove_joint(&mut self, id: JointId) -> bool {
+        if id.0 >= self.joints.len() {
+            return false;
+        }
+        self.joints.swap_remove(id.0);
+        true
+    }
+
+    /// Removes every joint.
+    pub fn clear_joints(&mut self) {
+        self.joints.clear();
+    }
+
+    /// All joints in id order.
+    pub fn joints(&self) -> &[Joint] {
+        &self.joints
+    }
+
+    /// Immutable joint access.
+    pub fn joint(&self, id: JointId) -> Option<&Joint> {
+        self.joints.get(id.0)
+    }
+
+    /// Number of joints.
+    pub fn joint_count(&self) -> usize {
+        self.joints.len()
     }
 
     /// Adds a body and returns its stable handle.
@@ -317,6 +377,11 @@ impl PhysicsWorld {
             }
         }
 
+        // 1b. Soft springs accumulate forces at their anchors for this step.
+        if !self.joints.is_empty() {
+            solve_springs(&mut self.bodies, &self.joints);
+        }
+
         // 2. External forces, gravity and damping update velocities.
         for body in &mut self.bodies {
             body.integrate_velocities(self.gravity, dt);
@@ -325,11 +390,15 @@ impl PhysicsWorld {
         // 3. Broad phase (AABB overlap, ascending index pairs) + narrow phase.
         let mut manifolds = self.detect_contacts();
 
-        // 4. Sequential impulse solver.
+        // 4. Sequential impulse solver: contacts first, then joints in
+        //    insertion order, repeated for every velocity iteration.
         let iterations = self.config.velocity_iterations.max(1);
         for _ in 0..iterations {
             for manifold in &mut manifolds {
                 solve_manifold(&mut self.bodies, manifold);
+            }
+            if !self.joints.is_empty() {
+                solve_joint_velocities(&mut self.bodies, &self.joints, dt);
             }
         }
 
@@ -392,6 +461,9 @@ impl PhysicsWorld {
                     }
                     self.bodies[manifold.a] = a;
                     self.bodies[manifold.b] = b;
+                }
+                if !self.joints.is_empty() {
+                    solve_joint_positions(&mut self.bodies, &self.joints, correction, slop);
                 }
             }
         }

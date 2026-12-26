@@ -4,7 +4,7 @@ use trit_replay::{
     apply_command, digest_world, ReplayCommand, ReplayEffect, ReplayError, MAX_BOX_CELLS,
     MAX_SIGNAL_BYTES,
 };
-use trit_world::{World, LAYER_DEFAULT};
+use trit_world::{FieldKind, FieldSpec, World, LAYER_DEFAULT};
 
 fn world_with_zones() -> World {
     let mut world = World::new(2_000);
@@ -498,4 +498,175 @@ fn signal_payload_is_bounded_and_does_not_touch_the_world() {
             }
         )
     });
+}
+
+#[test]
+fn field_commands_add_set_and_remove_with_explicit_effects() {
+    let mut world = world_with_zones();
+    let empty = world.to_scene_text();
+    assert!(world.fields().is_empty());
+
+    let gravity = FieldSpec::new(FieldKind::PointGravity {
+        center_mm: [0, 500, 0],
+        gm_mm3_s2: 1_000_000,
+        softening_mm: 100,
+        max_accel_mm_s2: 9_800,
+    });
+
+    // AddField returns the new id and records zone + spec in the world text.
+    let effect = apply_command(
+        &mut world,
+        &ReplayCommand::AddField {
+            zone: 1,
+            spec: gravity,
+        },
+    )
+    .unwrap();
+    assert_eq!(effect, ReplayEffect::Field(1));
+    let with_first = world.to_scene_text();
+    assert_ne!(with_first, empty, "field changes the world digest input");
+    assert_ne!(
+        digest_world(&world),
+        digest_world(&World::from_scene_text(&empty).unwrap())
+    );
+    assert_eq!(world.field(1).unwrap().zone, 1);
+    assert_eq!(world.field(1).unwrap().spec, gravity);
+    assert!(with_first.contains("field 1 1 1 gravity 0 500 0 1000000 100 9800\n"));
+
+    // A second field gets the next id even when added to another zone.
+    let wind = FieldSpec::new(FieldKind::WindDrag {
+        velocity_mm_s: [300, 0, 0],
+        drag_micro_s: 250_000,
+    });
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::AddField {
+                zone: 2,
+                spec: wind,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Field(2)
+    );
+
+    // SetField replaces the spec (including its enabled flag) and changes the digest.
+    let before_set = digest_world(&world);
+    let disabled_buoyancy = FieldSpec::new(FieldKind::Buoyancy {
+        reference_y_mm: 1_000,
+        brunt_n2_micro_s2: 40_000,
+        max_accel_mm_s2: 500,
+    })
+    .with_enabled(false);
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetField {
+                id: 1,
+                spec: disabled_buoyancy,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_ne!(digest_world(&world), before_set);
+    assert_eq!(world.field(1).unwrap().spec, disabled_buoyancy);
+    assert_eq!(world.field(1).unwrap().zone, 1, "SetField keeps the zone");
+    assert!(world
+        .to_scene_text()
+        .contains("field 1 1 0 buoyancy 1000 40000 500\n"));
+
+    // RemoveField removes exactly that field; the removed id stays retired.
+    assert_eq!(
+        apply_command(&mut world, &ReplayCommand::RemoveField { id: 2 }).unwrap(),
+        ReplayEffect::Changed
+    );
+    assert!(world.field(2).is_none());
+    assert_eq!(world.fields().len(), 1);
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::AddField {
+                zone: 1,
+                spec: wind,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Field(3),
+        "removed ids are not reused"
+    );
+}
+
+#[test]
+fn field_command_errors_leave_the_world_unchanged() {
+    let mut world = world_with_zones();
+    let gravity = FieldSpec::new(FieldKind::PointGravity {
+        center_mm: [0; 3],
+        gm_mm3_s2: 1_000,
+        softening_mm: 50,
+        max_accel_mm_s2: 0,
+    });
+    let before = world.to_scene_text();
+
+    // AddField to a missing or zero zone.
+    for zone in [0u64, 9] {
+        assert_err_unchanged(
+            &mut world,
+            &ReplayCommand::AddField {
+                zone,
+                spec: gravity,
+            },
+            |error| matches!(error, ReplayError::ZoneNotFound(z) if *z == zone),
+        );
+    }
+
+    // SetField / RemoveField naming a field that does not exist.
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetField {
+            id: 1,
+            spec: gravity,
+        },
+        |error| matches!(error, ReplayError::FieldNotFound { id: 1 }),
+    );
+    assert_err_unchanged(&mut world, &ReplayCommand::RemoveField { id: 1 }, |error| {
+        matches!(error, ReplayError::FieldNotFound { id: 1 })
+    });
+
+    assert_eq!(
+        world.to_scene_text(),
+        before,
+        "failed commands changed nothing"
+    );
+
+    // Removing twice: the second removal fails and leaves the rest intact.
+    apply_command(
+        &mut world,
+        &ReplayCommand::AddField {
+            zone: 1,
+            spec: gravity,
+        },
+    )
+    .unwrap();
+    apply_command(&mut world, &ReplayCommand::RemoveField { id: 1 }).unwrap();
+    let after = world.to_scene_text();
+    assert_err_unchanged(&mut world, &ReplayCommand::RemoveField { id: 1 }, |error| {
+        matches!(error, ReplayError::FieldNotFound { id: 1 })
+    });
+    assert_eq!(world.to_scene_text(), after);
+    assert!(!after.contains("field "));
+
+    // Error Display strings are human readable.
+    assert_eq!(
+        ReplayError::FieldNotFound { id: 7 }.to_string(),
+        "field 7 does not exist"
+    );
+    assert_eq!(
+        ReplayError::InvalidFieldEnabled(2).to_string(),
+        "field enabled flag must be 0 or 1, found 2"
+    );
+    assert_eq!(
+        ReplayError::UnknownFieldKind(9).to_string(),
+        "unknown field kind tag 9"
+    );
 }
