@@ -225,6 +225,7 @@ impl World {
             for body in &zone.bodies {
                 zone.grid.insert(body.aabb());
             }
+            zone.grid_ids.clear();
         }
     }
 

@@ -645,7 +645,7 @@ impl World {
             statics: Vec::new(),
             grid: Grid::new(self.cell_mm),
             static_grid: Grid::new(self.cell_mm),
-            grid_signature: None,
+            grid_ids: Vec::new(),
         });
         self.zones.last_mut().expect("just pushed")
     }
@@ -669,8 +669,14 @@ impl World {
     /// every later tick where some body in the zone changed bounds (moved,
     /// appeared or was removed). A tick where nothing moved skips the
     /// rebuild and adds zero.
+    /// Total full zone-grid rebuilds since creation.
     pub fn grid_rebuilds(&self) -> u64 {
         self.grid_rebuilds
+    }
+
+    /// Total incremental body-box patches applied to zone grids.
+    pub fn grid_updates(&self) -> u64 {
+        self.grid_updates
     }
 
     /// Every body in every zone.

@@ -47,6 +47,55 @@ impl Grid {
         id
     }
 
+    /// Move box `id` to `aabb`, touching only the cells the old and new boxes
+    /// occupy.
+    ///
+    /// Returns `true` when the stored box changed (and the grid was patched),
+    /// `false` for an unknown id or an identical box. Cell buckets keep their
+    /// sorted order, so query results are identical to a full rebuild.
+    pub fn update(&mut self, id: u32, aabb: Aabb) -> bool {
+        let Some(old) = self.items.get(id as usize).copied() else {
+            return false;
+        };
+        if old == aabb {
+            return false;
+        }
+        let old_cells = self.cells_of(&old);
+        let new_cells = self.cells_of(&aabb);
+        for cell in old_cells {
+            if let Some(bucket) = self.cells.get_mut(&cell) {
+                bucket.retain(|&existing| existing != id);
+            }
+        }
+        for cell in new_cells {
+            let bucket = self.cells.entry(cell).or_default();
+            let at = bucket.partition_point(|&existing| existing < id);
+            bucket.insert(at, id);
+        }
+        self.items[id as usize] = aabb;
+        let touches_bounds = match self.bounds {
+            None => true,
+            Some(bounds) => {
+                old.min[0] <= bounds.min[0]
+                    || old.min[1] <= bounds.min[1]
+                    || old.min[2] <= bounds.min[2]
+                    || old.max[0] >= bounds.max[0]
+                    || old.max[1] >= bounds.max[1]
+                    || old.max[2] >= bounds.max[2]
+            }
+        };
+        if touches_bounds {
+            self.bounds = self
+                .items
+                .iter()
+                .copied()
+                .reduce(|left, right| left.union(&right));
+        } else if let Some(bounds) = self.bounds.as_mut() {
+            *bounds = bounds.union(&aabb);
+        }
+        true
+    }
+
     /// Empty the grid but keep its allocations.
     ///
     /// A streamed world rebuilds its broad phase every frame; reusing the hash map

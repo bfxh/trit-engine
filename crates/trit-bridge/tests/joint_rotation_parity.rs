@@ -1,0 +1,377 @@
+//! Cross-layer alignment beyond contacts: joints, spin/rotation, friction and
+//! `export_zone` handoff between the integer world and `trit-physics`.
+
+use trit_bridge::{export_zone, import_zone, quat_from_q30, quat_to_q30};
+use trit_physics::PhysicsWorld;
+use trit_world::{Aabb, Capsule, FieldKind, FieldSpec, JointKind, World, LAYER_DEFAULT};
+
+const ZONE: u64 = 1;
+const DT_NS: u64 = 10_000_000;
+const DT: f64 = 0.01;
+
+fn cube(center: [i64; 3], half: i64) -> Aabb {
+    Aabb::new(
+        [center[0] - half, center[1] - half, center[2] - half],
+        [center[0] + half, center[1] + half, center[2] + half],
+    )
+}
+
+fn body_center(world: &World, id: u64) -> [i64; 3] {
+    world.zone(ZONE).unwrap().body(id).unwrap().center_mm
+}
+
+fn gravity_box() -> FieldSpec {
+    FieldSpec::new(FieldKind::BoxAccel {
+        min_mm: [-100_000; 3],
+        max_mm: [100_000; 3],
+        accel_mm_s2: [0, -10_000, 0],
+    })
+}
+
+/// Mirror the world into a gravity-free physics solver with the same bodies
+/// and statics, letting callers set gravity explicitly.
+fn mirror(world: &World) -> (PhysicsWorld, Vec<(u64, trit_physics::BodyId)>) {
+    let mut physics = PhysicsWorld::new([0.0; 3]);
+    let imported = import_zone(&mut physics, world, ZONE);
+    (physics, imported.bodies)
+}
+
+fn physics_pos(physics: &PhysicsWorld, id: trit_physics::BodyId) -> [f64; 3] {
+    physics.body(id).position()
+}
+
+fn physics_body_id(bodies: &[(u64, trit_physics::BodyId)], world_id: u64) -> trit_physics::BodyId {
+    bodies
+        .iter()
+        .find(|(id, _)| *id == world_id)
+        .map(|(_, handle)| *handle)
+        .expect("physics body")
+}
+
+#[test]
+fn distance_joint_chain_matches_within_projection_tolerance() {
+    let mut world = World::new(2_000);
+    let anchor = world.spawn(ZONE, cube([0, 0, 0], 50), [0; 3], 0);
+    let bob = world.spawn(ZONE, cube([1_000, 0, 0], 50), [0, 0, 600], 1);
+    assert!(world
+        .add_joint(
+            ZONE,
+            anchor,
+            bob,
+            JointKind::Distance {
+                anchor_a_mm: [0; 3],
+                anchor_b_mm: [0; 3],
+                rest_mm: 1_000,
+            },
+        )
+        .is_some());
+    let (mut physics, bodies) = mirror(&world);
+    let pbob = physics_body_id(&bodies, bob);
+    for _ in 0..60 {
+        world.tick(DT_NS);
+        physics.step(DT);
+    }
+    let w = body_center(&world, bob);
+    let p = physics_pos(&physics, pbob);
+    let w_distance = ((w[0] as f64).powi(2) + (w[1] as f64).powi(2) + (w[2] as f64).powi(2)).sqrt();
+    let p_distance = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+    println!(
+        "distance: world={w:?} r={w_distance:.2}; physics={:?} r={p_distance:.3}",
+        p.map(|v| v * 1000.0)
+    );
+    assert!(
+        (w_distance - 1_000.0).abs() <= 25.0,
+        "world rod length {w_distance}"
+    );
+    assert!(
+        (p_distance - 1.0).abs() <= 1.0e-3,
+        "physics rod length {p_distance}"
+    );
+    // Both constrain the rod to 1 m and keep the tangential velocity: the bob
+    // slides around the sphere the same way in both layers.
+    assert!(w[0] < 980 && p[0] < 0.98, "bob swung in x: {w:?} vs {p:?}");
+    assert!(
+        w[1].abs() <= 5 && p[1].abs() <= 0.005,
+        "bob stays in the xz plane"
+    );
+    assert!(
+        w[2] > 300 && p[2] > 0.3,
+        "bob swung forward in both: {w:?} vs {p:?}"
+    );
+    let diff = ((w[0] as f64 / 1000.0 - p[0]).powi(2)
+        + (w[1] as f64 / 1000.0 - p[1]).powi(2)
+        + (w[2] as f64 / 1000.0 - p[2]).powi(2))
+    .sqrt();
+    println!("distance diff = {diff:.4} m");
+    assert!(diff < 0.1, "distance joint diverged: {diff:.4} m");
+}
+
+#[test]
+fn hinge_joint_keeps_anchor_coincident_in_both_layers() {
+    let mut world = World::new(2_000);
+    let anchor = world.spawn(ZONE, cube([0, 500, 0], 50), [0; 3], 0);
+    let bob = world.spawn_capsule_filtered(
+        ZONE,
+        [500, 500, 0],
+        Capsule::new(50, 0),
+        [0, 0, 300],
+        1,
+        LAYER_DEFAULT,
+        u16::MAX,
+    );
+    // Anchor on the fixed body at (-500, 0, 0) so the two anchors coincide at
+    // the origin; the bob's own anchor is at its local centre.
+    assert!(world
+        .add_joint(
+            ZONE,
+            anchor,
+            bob,
+            JointKind::Hinge {
+                anchor_a_mm: [-500, 0, 0],
+                anchor_b_mm: [0; 3],
+                axis_a_micro: [0, 0, 1_000_000],
+                axis_b_micro: [0, 0, 1_000_000],
+            },
+        )
+        .is_some());
+    let (mut physics, bodies) = mirror(&world);
+    let pbob = physics_body_id(&bodies, bob);
+    for _ in 0..40 {
+        world.tick(DT_NS);
+        physics.step(DT);
+    }
+    let w = body_center(&world, bob);
+    let p = physics_pos(&physics, pbob);
+    println!("hinge: world={w:?}; physics={:?}", p.map(|v| v * 1000.0));
+    // The fixed body's anchor sits at (-500, 500, 0); both layers pull the
+    // bob's centre onto it (millimetre projection in the world, f64 in
+    // physics).
+    let w_anchor_error = ((w[0] as f64 + 500.0).powi(2) + (w[1] as f64 - 500.0).powi(2)).sqrt();
+    assert!(
+        w_anchor_error <= 25.0,
+        "world anchor drifted {w_anchor_error} mm"
+    );
+    assert!(
+        (p[0] * 1000.0 + 500.0).abs() <= 30.0 && (p[1] * 1000.0 - 500.0).abs() <= 30.0,
+        "physics anchor {p:?}"
+    );
+    // World joint anchors are world-axis offsets from the centre, so the bob
+    // is pinned at the anchor point; the physics hinge pins the same point.
+    // Both layers converge to the anchor and remove the free velocity.
+    assert!(w[2].abs() <= 5, "world bob stayed pinned in z: {w:?}");
+    assert!(p[2].abs() <= 0.005, "physics bob stayed pinned in z: {p:?}");
+    let diff_mm = ((w[0] as f64 - p[0] * 1000.0).powi(2)
+        + (w[1] as f64 - p[1] * 1000.0).powi(2)
+        + (w[2] as f64 - p[2] * 1000.0).powi(2))
+    .sqrt();
+    println!("hinge diff = {diff_mm:.3} mm");
+    assert!(
+        diff_mm <= 10.0,
+        "hinge pinned positions diverge: {diff_mm} mm"
+    );
+}
+
+#[test]
+fn spring_oscillates_and_tracks_within_discrete_step_error() {
+    let mut world = World::new(2_000);
+    let anchor = world.spawn(ZONE, cube([0, 0, 0], 50), [0; 3], 0);
+    let bob = world.spawn(ZONE, cube([800, 0, 0], 50), [0; 3], 1);
+    assert!(world
+        .add_joint(
+            ZONE,
+            anchor,
+            bob,
+            JointKind::Spring {
+                anchor_a_mm: [0; 3],
+                anchor_b_mm: [0; 3],
+                rest_mm: 500,
+                stiffness_n_m: 60,
+                damping_ns_m: 4,
+            },
+        )
+        .is_some());
+    let (mut physics, bodies) = mirror(&world);
+    let pbob = physics_body_id(&bodies, bob);
+    let mut min_x = i64::MAX;
+    let mut max_x = i64::MIN;
+    for _ in 0..150 {
+        world.tick(DT_NS);
+        physics.step(DT);
+        let x = body_center(&world, bob)[0];
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+    }
+    let w = body_center(&world, bob);
+    let p = physics_pos(&physics, pbob);
+    println!(
+        "spring: world={w:?} range=[{min_x},{max_x}]; physics={:?}",
+        p.map(|v| v * 1000.0)
+    );
+    assert!(
+        min_x < 700 && max_x > 700,
+        "world spring must oscillate: [{min_x},{max_x}]"
+    );
+    assert!(
+        w[0] > 450 && w[0] < 1_100,
+        "world spring stays near rest: {w:?}"
+    );
+    assert!(
+        p[0] > 0.45 && p[0] < 1.1,
+        "physics spring stays near rest: {p:?}"
+    );
+    assert!(
+        w[1].abs() <= 10 && p[1].abs() <= 0.01,
+        "spring stays on its axis"
+    );
+    let diff_mm = (w[0] as f64 - p[0] * 1000.0).abs();
+    println!("spring x diff = {diff_mm:.2} mm");
+    assert!(diff_mm < 80.0, "spring trajectories diverged: {diff_mm} mm");
+}
+
+#[test]
+fn free_spin_orientation_matches_between_layers() {
+    let mut world = World::new(2_000);
+    let id = world.spawn(ZONE, cube([0, 0, 0], 100), [0; 3], 1);
+    assert!(world.set_body_spin(ZONE, id, [0, 0, 2_000]));
+    let (mut physics, bodies) = mirror(&world);
+    let pid = physics_body_id(&bodies, id);
+    for _ in 0..60 {
+        world.tick(DT_NS);
+        physics.step(DT);
+    }
+    let wq = world.zone(ZONE).unwrap().body(id).unwrap().orientation_q30;
+    let pq = physics.body(pid).rotation();
+    let w_angle = quat_from_q30(wq).rotate([1.0, 0.0, 0.0]);
+    let p_angle = pq.rotate([1.0, 0.0, 0.0]);
+    let dot = w_angle[0] * p_angle[0] + w_angle[1] * p_angle[1] + w_angle[2] * p_angle[2];
+    println!("spin: world x-axis={w_angle:?}; physics={p_angle:?} dot={dot}");
+    assert!(dot > 0.995, "spin orientations agree: dot={dot}");
+    assert_eq!(
+        world
+            .zone(ZONE)
+            .unwrap()
+            .body(id)
+            .unwrap()
+            .angular_velocity_mrad_s[2],
+        2_000
+    );
+    assert!((physics.body(pid).angular_velocity()[2] - 2.0).abs() < 1.0e-6);
+    // q30 round-trip still agrees with the physics quaternion.
+    let back = quat_to_q30(pq);
+    for (a, b) in back.iter().zip(wq.iter()) {
+        assert!((a - b).abs() <= 20_000, "q30 drift {back:?} vs {wq:?}");
+    }
+}
+
+#[test]
+fn sliding_box_loses_speed_and_gains_roll_in_both_layers() {
+    let mut world = World::new(2_000);
+    let floor = Aabb::new([-4_000, -500, -4_000], [4_000, 0, 4_000]);
+    world.add_static(ZONE, floor);
+    let id = world.spawn(ZONE, cube([0, 100, 0], 100), [500, 0, 0], 1);
+    // World static defaults to full rolling grip; mirror uses default
+    // friction 0.5 on both floor and box (BodyDesc from bridge).
+    let mut physics = PhysicsWorld::new([0.0, -10.0, 0.0]);
+    let imported = import_zone(&mut physics, &world, ZONE);
+    let pid = physics_body_id(&imported.bodies, id);
+    // World gravity is explicit in this layer.
+    world.add_field(ZONE, gravity_box());
+    for _ in 0..40 {
+        world.tick(DT_NS);
+        physics.step(DT);
+    }
+    let w = *world.zone(ZONE).unwrap().body(id).unwrap();
+    let rb = physics.body(pid);
+    println!(
+        "friction: world x={} v={:?} w={:?}; physics x={:.3} v={:?} w={:?}",
+        w.center_mm[0],
+        w.velocity_mm_s,
+        w.angular_velocity_mrad_s,
+        rb.position()[0] * 1000.0,
+        rb.linear_velocity().map(|v| v * 1000.0),
+        rb.angular_velocity()
+    );
+    // Both slow the box down and advance it; the integer layer's default
+    // rolling grip also turns slide into roll spin, while f64 Coulomb
+    // friction stops the box flat (documented model difference).
+    assert!(
+        w.velocity_mm_s[0].abs() < 400,
+        "world speed {:?}",
+        w.velocity_mm_s
+    );
+    assert!(
+        w.velocity_mm_s[0].abs() < 500,
+        "world speed must drop {:?}",
+        w.velocity_mm_s
+    );
+    assert!(
+        rb.linear_velocity()[0].abs() < 0.05,
+        "physics speed {:?}",
+        rb.linear_velocity()
+    );
+    assert!(w.center_mm[0] > 0, "world box advanced {}", w.center_mm[0]);
+    assert!(
+        rb.position()[0] > 0.0,
+        "physics box advanced {}",
+        rb.position()[0]
+    );
+    assert!(
+        w.angular_velocity_mrad_s[2].abs() > 0,
+        "world spin {:?}",
+        w.angular_velocity_mrad_s
+    );
+}
+
+#[test]
+fn export_zone_handoff_round_trips_state_into_world() {
+    let mut world = World::new(2_000);
+    world.add_static(ZONE, Aabb::new([-4_000, -500, -4_000], [4_000, 0, 4_000]));
+    let id = world.spawn(ZONE, cube([0, 800, 0], 100), [120, 0, 0], 1);
+    world.add_field(ZONE, gravity_box());
+    let mut physics = PhysicsWorld::new([0.0, -10.0, 0.0]);
+    let imported = import_zone(&mut physics, &world, ZONE);
+    let pid = physics_body_id(&imported.bodies, id);
+    for _ in 0..25 {
+        physics.step(DT);
+    }
+    let before = *physics.body(pid);
+    let written = export_zone(&mut world, ZONE, &imported.bodies, &physics);
+    assert_eq!(written, 1);
+    let w = *world.zone(ZONE).unwrap().body(id).unwrap();
+    let pos = before.position();
+    let vel = before.linear_velocity();
+    println!(
+        "handoff: world={:?} v={:?}; physics={:?} v={:?}",
+        w.center_mm,
+        w.velocity_mm_s,
+        pos.map(|v| v * 1000.0),
+        vel.map(|v| v * 1000.0)
+    );
+    for axis in 0..3 {
+        assert!(
+            (w.center_mm[axis] as f64 - pos[axis] * 1000.0).abs() <= 1.0,
+            "position axis {axis}"
+        );
+        assert!(
+            (w.velocity_mm_s[axis] as f64 - vel[axis] * 1000.0).abs() <= 2.0,
+            "velocity axis {axis}"
+        );
+    }
+    assert_eq!(w.angular_velocity_mrad_s, [0; 3]);
+    // A tick after the handoff continues smoothly from the exported state:
+    // the body keeps moving in +x and its new position is near the physics
+    // state advanced by one 10 ms tick.
+    let exported_x = w.center_mm[0];
+    world.tick(DT_NS);
+    let after = body_center(&world, id);
+    assert!(
+        after[0] >= exported_x,
+        "handoff kept +x motion: {exported_x} -> {}",
+        after[0]
+    );
+    assert!(
+        (after[0] - exported_x) <= 100,
+        "handoff step jumped {} mm",
+        after[0] - exported_x
+    );
+}

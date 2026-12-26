@@ -87,6 +87,7 @@ impl World {
             zones: Vec::new(),
             ticks: 0,
             grid_rebuilds: 0,
+            grid_updates: 0,
             next_body: 1,
             next_static: 1,
             last_stats: None,

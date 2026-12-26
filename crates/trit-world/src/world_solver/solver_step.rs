@@ -2,30 +2,9 @@
 
 use super::*;
 
-/// FNV-1a signature of every body's id and bounding box in a zone. Equal
-/// signatures mean the body grid would be filled with exactly the same cells.
-fn body_grid_signature(bodies: &[Body]) -> u64 {
-    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut hash = OFFSET;
-    let mut mix = |value: u64| {
-        hash ^= value;
-        hash = hash.wrapping_mul(PRIME);
-    };
-    mix(bodies.len() as u64);
-    for body in bodies {
-        mix(body.id);
-        let aabb = body.aabb();
-        for value in aabb.min.iter().chain(aabb.max.iter()) {
-            mix(*value as u64);
-        }
-    }
-    hash
-}
-
 impl World {
-    /// Advance every zone by `dt_ns`, then refresh its grid when the zone's
-    /// body bounds changed since the previous rebuild.
+    /// Advance every zone by `dt_ns`, then patch its grid for the bodies whose
+    /// bounds changed (or rebuild it fully when the body table changed).
     pub fn tick(&mut self, dt_ns: u64) -> WorldStats {
         // Platforms move first: a rider has to be carried before the solver
         // integrates it, or every lift starts with the body one delta inside the
@@ -53,6 +32,7 @@ impl World {
         self.contacts = current;
         self.ticks += 1;
         let mut rebuilds = 0u64;
+        let mut updates = 0u64;
         let mut bodies = 0u64;
         for zone in &mut self.zones {
             let Some(space) = self.sim.space(zone.id) else {
@@ -68,24 +48,39 @@ impl World {
                 body.stuck_ticks = mover.blocked_ticks();
                 bodies += 1;
             }
-            // Incremental broad phase: refill the body grid only when some
-            // body's bounds changed since the grid was last built. A tick that
-            // moved nothing (a resting scene) keeps the existing grid and
-            // counts no rebuild.
-            let signature = body_grid_signature(&zone.bodies);
-            if zone.grid_signature != Some(signature) {
+            // Incremental broad phase: when the body table kept the same ids
+            // in the same slots (the common case: nobody spawned or despawned
+            // this tick), patch only the boxes that moved. A spawn, despawn or
+            // reorder changes the slot -> id map and forces one full rebuild.
+            let same_slots = zone.grid_ids.len() == zone.bodies.len()
+                && zone
+                    .grid_ids
+                    .iter()
+                    .zip(&zone.bodies)
+                    .all(|(&id, body)| id == body.id);
+            if !same_slots {
                 zone.grid.clear();
                 for body in &zone.bodies {
                     zone.grid.insert(body.aabb());
                 }
-                zone.grid_signature = Some(signature);
+                zone.grid_ids = zone.bodies.iter().map(|body| body.id).collect();
                 rebuilds += 1;
+            } else {
+                for (index, body) in zone.bodies.iter().enumerate() {
+                    if zone.grid.update(index as u32, body.aabb()) {
+                        updates += 1;
+                    }
+                }
             }
         }
         self.grid_rebuilds += rebuilds;
+        self.grid_updates += updates;
         self.apply_static_contacts();
         self.apply_sphere_contacts();
         self.solve_joint_constraints();
+        if dt_ns > 0 {
+            self.resolve_obb_contacts();
+        }
         self.rebuild_support(support_before, dt_ns > 0);
         self.integrate_spins(dt_ns);
         self.observe_triggers();
@@ -93,6 +88,7 @@ impl World {
             ticks: self.ticks,
             bodies,
             grid_rebuilds: rebuilds,
+            grid_updates: updates,
             solver,
         };
         self.last_stats = Some(stats);

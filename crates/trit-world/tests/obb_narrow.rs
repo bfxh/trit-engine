@@ -1,0 +1,101 @@
+//! Integer OBB narrow phase: rotated boxes overlapping statics or each other
+//! are separated along the SAT normal, with normal and angular impulses.
+
+use trit_world::{Aabb, World, QUAT_ONE};
+
+fn floor() -> Aabb {
+    Aabb::new([-4_000, -500, -4_000], [4_000, 0, 4_000])
+}
+
+fn turn_z_45() -> [i32; 4] {
+    let scale = QUAT_ONE as f64;
+    let s = (std::f64::consts::FRAC_PI_8.sin() * scale).round() as i32;
+    let c = (std::f64::consts::FRAC_PI_8.cos() * scale).round() as i32;
+    [0, 0, s, c]
+}
+
+#[test]
+fn rotated_box_corner_into_floor_is_pushed_out_to_touch() {
+    let mut world = World::new(2_000);
+    world.add_static(1, floor());
+    // Upright envelope: half height 100, centre y = 150 -> bottom at y = 50,
+    // clear of the floor. Turned 45 degrees about z its true half height is
+    // (200 + 100) * sin(45) = 212 mm, so the corner reaches y = -62.
+    let id = world.spawn(1, Aabb::cube([0, 150, 0], 100), [0, 0, 0], 1);
+    // Raise the half extents while keeping the old feet, then place it back at
+    // centre y = 150 so the rotated corner reaches into the floor.
+    assert!(world.set_body_half_keep_feet(1, id, [200, 100, 100]));
+    assert!(world.set_body_orientation_q30(1, id, turn_z_45()));
+    assert!(world.teleport_body(1, id, [0, 150, 0]));
+    world.tick(16_666_666);
+    let body = *world.zone(1).unwrap().body(id).unwrap();
+    // Centre moves up to about y = 212 so the corner rests on the floor.
+    assert!(
+        (205..=220).contains(&body.center_mm[1]),
+        "rotated corner must rest on the floor: y={}",
+        body.center_mm[1]
+    );
+    // A second tick leaves it there: the SAT contact is flush, not jittering.
+    let before = body.center_mm;
+    world.tick(16_666_666);
+    let after = *world.zone(1).unwrap().body(id).unwrap();
+    assert!(
+        (after.center_mm[1] - before[1]).abs() <= 2,
+        "{:?} -> {:?}",
+        before,
+        after.center_mm
+    );
+}
+
+#[test]
+fn downward_velocity_into_rotated_corner_gains_spin() {
+    let mut world = World::new(2_000);
+    world.add_static(1, floor());
+    let id = world.spawn(1, Aabb::cube([0, 150, 0], 100), [0, -1_000, 0], 1);
+    assert!(world.set_body_half_keep_feet(1, id, [200, 100, 100]));
+    assert!(world.set_body_orientation_q30(1, id, turn_z_45()));
+    // Restore the overlap of the rotated corner (half_keep_feet kept the old
+    // half height's feet, so place the body explicitly).
+    assert!(world.teleport_body(1, id, [0, 150, 0]));
+    assert!(world.set_velocity(1, id, [0, -1_000, 0]));
+    world.tick(16_666_666);
+    let body = *world.zone(1).unwrap().body(id).unwrap();
+    assert!(
+        body.center_mm[1] >= 205,
+        "corner pushed clear of the floor: y={}",
+        body.center_mm[1]
+    );
+    assert!(
+        body.velocity_mm_s[1].abs() <= 20,
+        "normal impulse cancels downward speed: v={:?}",
+        body.velocity_mm_s
+    );
+    // The floor contact is off-centre for a 45-degree box, so the impulse
+    // torques it about z.
+    assert!(
+        body.angular_velocity_mrad_s[2].abs() > 100,
+        "off-centre normal impulse must spin the box: w={:?}",
+        body.angular_velocity_mrad_s
+    );
+}
+
+#[test]
+fn two_overlapping_boxes_separate_along_sat_normal() {
+    let mut world = World::new(2_000);
+    let a = world.spawn(1, Aabb::cube([-60, 0, 0], 100), [0, 0, 0], 1);
+    let b = world.spawn(1, Aabb::cube([60, 0, 0], 100), [0, 0, 0], 1);
+    assert!(world.set_body_orientation_q30(1, b, turn_z_45()));
+    // Rotated b has horizontal half extent 141 mm; A's face is at x = 40, so
+    // the boxes overlap by about 81 mm before the tick.
+    world.tick(16_666_666);
+    let pa = world.zone(1).unwrap().body(a).unwrap().center_mm;
+    let pb = world.zone(1).unwrap().body(b).unwrap().center_mm;
+    let separation = pb[0] - pa[0];
+    assert!(
+        separation >= 235,
+        "SAT normal must push the pair apart: separation={separation}, a={pa:?} b={pb:?}"
+    );
+    assert!(pa[0] < -60 && pb[0] > 60, "both see half of the correction");
+    assert_eq!(pa[1], 0);
+    assert_eq!(pb[1], 0);
+}

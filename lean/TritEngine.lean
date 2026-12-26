@@ -12,3 +12,4 @@ import TritEngine.FieldKernel
 import TritEngine.IntegerFields
 import TritEngine.JointKernel
 import TritEngine.ContactKernel
+import TritEngine.IntegerContactKernel

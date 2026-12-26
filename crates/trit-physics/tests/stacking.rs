@@ -83,6 +83,56 @@ fn ten_cube_stack_stays_standing_for_a_minute() {
 }
 
 #[test]
+fn twelve_cube_stack_stays_standing_for_a_minute() {
+    let (mut world, ids) = cube_stack(12);
+    let mut worst = 0.0_f64;
+    for _ in 0..3600 {
+        world.step(1.0 / 60.0);
+        track_lateral_drift(&world, &ids, &mut worst);
+    }
+    let top = world.body(*ids.last().expect("stack")).position();
+    assert!(
+        worst < 0.5,
+        "12-cube stack leaned {worst:.3} m sideways (toppled)"
+    );
+    assert!(
+        top[1] > 5.5,
+        "top cube fell: y={} (expected about 5.69)",
+        top[1]
+    );
+    assert!(
+        world.kinetic_energy() < 1.0e-3,
+        "stack never settled: E={}",
+        world.kinetic_energy()
+    );
+}
+
+#[test]
+fn fourteen_cube_stack_stays_standing_for_a_minute() {
+    let (mut world, ids) = cube_stack(14);
+    let mut worst = 0.0_f64;
+    for _ in 0..3600 {
+        world.step(1.0 / 60.0);
+        track_lateral_drift(&world, &ids, &mut worst);
+    }
+    let top = world.body(*ids.last().expect("stack")).position();
+    assert!(
+        worst < 0.6,
+        "14-cube stack leaned {worst:.3} m sideways (toppled)"
+    );
+    assert!(
+        top[1] > 6.5,
+        "top cube fell: y={} (expected about 6.68)",
+        top[1]
+    );
+    assert!(
+        world.kinetic_energy() < 1.0e-2,
+        "stack never settled: E={}",
+        world.kinetic_energy()
+    );
+}
+
+#[test]
 fn resting_contacts_hold_at_the_penetration_slop() {
     let (mut world, ids) = cube_stack(4);
     for _ in 0..600 {

@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod solver_obb;
 mod solver_platform;
 mod solver_sphere;
 mod solver_spin;

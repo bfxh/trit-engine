@@ -42,9 +42,10 @@ impl BodyId {
 /// Solver tuning parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SolverConfig {
-    /// Sequential impulse iterations per step (`>= 1`). Defaults to 16: with
-    /// warm starting and the nonlinear position pass below, 16 iterations hold
-    /// a 10-cube stack at rest; 8 iterations only hold about 6 cubes before
+    /// Sequential impulse iterations per step (`>= 1`). Defaults to 32: with
+    /// warm starting and the nonlinear position pass below, 32 iterations
+    /// hold 12-14 cube stacks at rest (16 held 10; 48 holds 16, 96 holds 18,
+    /// 20 layers still topple). 8 iterations only hold about 6 cubes before
     /// compression waves topple the column.
     pub velocity_iterations: usize,
     /// Position-correction iterations after integration (`0` disables the
@@ -77,6 +78,14 @@ pub struct SolverConfig {
     /// tunnel through a thin obstacle. A step where no body is that fast is
     /// not split, so ordinary scenes are bit-identical to CCD off.
     pub ccd: bool,
+    /// Speculative contacts (off by default). When enabled, the narrow phase
+    /// also creates a contact for a pair that is still separated by a gap this
+    /// step's closing motion would consume (`gap <= -v_normal * dt`), using a
+    /// GJK closest-point query and a velocity bias of `-gap / dt`. The solver
+    /// then allows the gap to close to exactly zero within the step instead
+    /// of letting a fast body tunnel through a thin obstacle, without
+    /// splitting the step. Slow resting scenes keep their ordinary contacts.
+    pub speculative_contacts: bool,
     /// Upper bound on sub-steps per [`PhysicsWorld::step`] (`>= 1`). Motion
     /// beyond `ccd_max_substeps * ccd_fraction * smallest_feature` per step
     /// is still under-sampled; the cap keeps the cost bounded.
@@ -105,13 +114,14 @@ pub struct SolverConfig {
 impl Default for SolverConfig {
     fn default() -> Self {
         Self {
-            velocity_iterations: 16,
+            velocity_iterations: 32,
             position_iterations: 2,
             position_correction: 0.4,
             penetration_slop: 0.005,
             warm_start: true,
             restitution_threshold: 1.0,
             ccd: false,
+            speculative_contacts: false,
             ccd_max_substeps: 8,
             ccd_fraction: 0.5,
             sleep: false,
@@ -684,7 +694,7 @@ impl PhysicsWorld {
 
         // 3. Broad phase (sweep-and-prune on X, ascending index pairs) +
         //    narrow phase.
-        let mut manifolds = detect_contacts(self);
+        let mut manifolds = detect_contacts(self, dt);
         // 3b. A sleeping island touched by an awake dynamic body wakes up
         //     before the solver runs, so the contact moves both sides.
         if self.config.sleep {

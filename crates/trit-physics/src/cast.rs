@@ -209,10 +209,27 @@ fn closest_on_simplex(simplex: &[MinkowskiPoint]) -> (Vec3, Vec<f64>) {
 struct GjkDistance {
     /// Distance between the shapes (metres); `0` when they touch or overlap.
     distance: f64,
+    /// Closest point on the first shape.
+    point_a: Vec3,
     /// Closest point on the second shape.
     point_b: Vec3,
     /// Unit direction from the first shape toward the second.
     direction: Vec3,
+}
+
+/// Closest-point query between two positioned convex shapes: `(distance,
+/// point_on_a, point_on_b, unit_normal_from_a_to_b)`. Used by speculative
+/// contacts to create a constraint for a gap the pair will close this step.
+pub(crate) fn closest_points(
+    shape_a: Shape,
+    pos_a: Vec3,
+    rot_a: Quat,
+    shape_b: Shape,
+    pos_b: Vec3,
+    rot_b: Quat,
+) -> (f64, Vec3, Vec3, Vec3) {
+    let gjk = gjk_distance(shape_a, pos_a, rot_a, shape_b, pos_b, rot_b);
+    (gjk.distance, gjk.point_a, gjk.point_b, gjk.direction)
 }
 
 fn gjk_distance(
@@ -234,6 +251,7 @@ fn gjk_distance(
             // The difference contains the origin: touching or overlapping.
             return GjkDistance {
                 distance: 0.0,
+                point_a: first.a,
                 point_b: first.b,
                 direction: normalize_or(neg(direction), [1.0, 0.0, 0.0]),
             };
@@ -292,6 +310,7 @@ fn gjk_distance(
     let delta = sub(point_b, point_a);
     GjkDistance {
         distance: length_sq(delta).sqrt().max(length_sq(v).sqrt()),
+        point_a,
         point_b,
         direction: normalize_or(delta, direction),
     }

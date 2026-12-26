@@ -32,6 +32,7 @@ mod events;
 mod fields;
 mod joints;
 mod level_pack;
+mod obb;
 mod platform;
 mod scene_file;
 mod set;
@@ -44,6 +45,7 @@ mod world_solver;
 mod world_statics;
 
 pub use level_pack::{Asset, LevelPack, PackError, PackMeta};
+pub use obb::{box_box_obb_contact, ObbContact};
 pub use scene_file::{SceneError, SCENE_VERSION};
 
 pub use trit_sim::{interacts, Contact, ContactOther, StaticBody, StaticBox, LAYER_DEFAULT};

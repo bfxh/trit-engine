@@ -244,3 +244,40 @@ fn yaw_rotates_what_is_visible() {
     assert!(!Frustum::at_origin(0.0, 0.0, 60.0, 1.0, 0.15, 200.0).visible(&diagonal));
     assert!(Frustum::at_origin(45.0, 0.0, 60.0, 1.0, 0.15, 200.0).visible(&diagonal));
 }
+
+#[test]
+fn grid_update_matches_a_fresh_rebuild_and_keeps_bounds_tight() {
+    let mut grid = Grid::new(500);
+    let mut boxes = vec![
+        Aabb::cube([0, 0, 0], 100),
+        Aabb::cube([900, 0, 0], 100),
+        Aabb::cube([4_000, 0, 0], 100),
+        Aabb::cube([0, 0, 0], 300),
+    ];
+    for &b in &boxes {
+        grid.insert(b);
+    }
+    // Move the far box right onto the first two: old cells must be vacated
+    // and the new cells must return it for queries.
+    boxes[2] = Aabb::cube([400, 0, 0], 100);
+    assert!(grid.update(2, boxes[2]));
+    assert!(!grid.update(2, boxes[2]), "identical box is a no-op");
+    assert!(!grid.update(99, boxes[2]), "unknown id is rejected");
+    assert_eq!(grid.query(Aabb::cube([400, 0, 0], 10)), vec![2]);
+    assert!(grid.query(Aabb::cube([4_000, 0, 0], 10)).is_empty());
+    let mut rebuilt = Grid::new(500);
+    for &b in &boxes {
+        rebuilt.insert(b);
+    }
+    assert_eq!(grid.pairs(), rebuilt.pairs());
+    assert_eq!(grid.overlapping_pairs(), rebuilt.overlapping_pairs());
+    assert_eq!(grid.bounds(), rebuilt.bounds());
+    // Shrinking the extreme box pulls the bounds back in.
+    boxes[2] = Aabb::cube([0, 0, 0], 50);
+    assert!(grid.update(2, boxes[2]));
+    let expected = boxes.iter().copied().reduce(|a, b| a.union(&b));
+    assert_eq!(grid.bounds(), expected);
+    // A raycast still works after the patch: box 3 is the widest at the origin.
+    let ray = Ray::new([-1_000, 0, 0], [1.0, 0.0, 0.0]);
+    assert_eq!(grid.raycast(&ray, 20_000.0).map(|(id, _)| id), Some(3));
+}

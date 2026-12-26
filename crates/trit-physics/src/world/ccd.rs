@@ -44,7 +44,7 @@ pub(super) fn ccd_substeps_for(world: &PhysicsWorld, dt: f64) -> usize {
 
 /// Largest distance from a shape's centre to any of its points: the radius of
 /// its bounding sphere. Used to turn angular speed into surface travel.
-fn shape_bounding_radius(shape: &Shape) -> f64 {
+pub(super) fn shape_bounding_radius(shape: &Shape) -> f64 {
     match *shape {
         Shape::Sphere { radius } => radius,
         Shape::Box { half_extents } => length(half_extents),

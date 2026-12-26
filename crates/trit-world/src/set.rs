@@ -63,8 +63,10 @@ pub struct SetStats {
     pub ticks: u64,
     /// Bodies across every scene.
     pub bodies: u64,
-    /// Zone grids rebuilt by this tick.
+    /// Zone grids fully rebuilt by this tick.
     pub grid_rebuilds: u64,
+    /// Body boxes patched into zone grids incrementally by this tick.
+    pub grid_updates: u64,
     /// The solver's counters, summed across scenes.
     pub solver: StepStats,
 }
@@ -187,6 +189,7 @@ impl WorldSet {
             stats.zones += world.zones().len() as u64;
             stats.bodies += scene.bodies;
             stats.grid_rebuilds += scene.grid_rebuilds;
+            stats.grid_updates += scene.grid_updates;
             stats.solver.spaces += scene.solver.spaces;
             stats.solver.bodies += scene.solver.bodies;
             stats.solver.slides += scene.solver.slides;

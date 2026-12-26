@@ -138,3 +138,63 @@ fn ccd_is_deterministic_and_keeps_joints_together() {
     );
     assert!(pos_a[1] > 0.2, "bob should have swung up: {pos_a:?}");
 }
+
+#[test]
+fn speculative_contacts_stop_a_fast_sphere_without_substeps() {
+    let mut world = PhysicsWorld::new([0.0, 0.0, 0.0]);
+    world.add_fixed(Shape::cuboid([0.05, 2.0, 2.0]), [0.0, 0.0, 0.0]);
+    let ball = world.add_body(
+        BodyDesc::dynamic(Shape::sphere(0.05))
+            .at([-0.2, 0.0, 0.0])
+            .with_linear_velocity([30.0, 0.0, 0.0])
+            .with_restitution(0.0),
+    );
+    world.config_mut().speculative_contacts = true;
+    // Speculation does the work inside one step: no sub-stepping needed.
+    let stats = world.step(1.0 / 60.0);
+    assert_eq!(stats.substeps, 1);
+    assert!(
+        world.body(ball).position()[0] <= -0.099,
+        "speculative bias must stop the sphere at the wall face: x = {}",
+        world.body(ball).position()[0]
+    );
+    for _ in 0..30 {
+        let stats = world.step(1.0 / 60.0);
+        assert_eq!(stats.substeps, 1);
+        let x = world.body(ball).position()[0];
+        assert!(x < 0.0, "speculative sphere crossed the wall: x = {x}");
+    }
+    let x = world.body(ball).position()[0];
+    assert!(
+        (x + 0.1).abs() < 0.02,
+        "resting against the near face: x = {x}"
+    );
+}
+
+#[test]
+fn speculative_contacts_stop_a_fast_box_against_a_thin_plate() {
+    let mut world = PhysicsWorld::new([0.0, 0.0, 0.0]);
+    world.add_fixed(Shape::cuboid([0.02, 2.0, 2.0]), [0.0, 0.0, 0.0]);
+    let boxed = world.add_body(
+        BodyDesc::dynamic(Shape::cuboid([0.05, 0.05, 0.05]))
+            .at([-0.25, 0.0, 0.0])
+            .with_linear_velocity([40.0, 0.0, 0.0])
+            .with_restitution(0.0),
+    );
+    world.config_mut().speculative_contacts = true;
+    world.config_mut().ccd = false;
+    let stats = world.step(1.0 / 60.0);
+    assert_eq!(stats.substeps, 1);
+    for _ in 0..30 {
+        world.step(1.0 / 60.0);
+        let x = world.body(boxed).position()[0];
+        assert!(x < 0.0, "speculative box crossed the plate: x = {x}");
+    }
+    let x = world.body(boxed).position()[0];
+    assert!((x + 0.07).abs() < 0.03, "box rests at plate face: x = {x}");
+}
+
+#[test]
+fn speculative_contacts_are_opt_in() {
+    assert!(!PhysicsWorld::earth().config().speculative_contacts);
+}

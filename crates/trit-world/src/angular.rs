@@ -7,11 +7,11 @@
 //! a single contact-point tangential impulse with the same tensor, so sliding
 //! boxes and capsules pick up roll spin and spinning ones slow down.
 //!
-//! The `trit-sim` collider stays an axis-aligned envelope: oriented box/box
-//! contact manifolds are not solved here. Orientation is integrated, renderable
-//! state with a matching inertia; contact response goes through the
-//! single-point grip impulse and [`World::apply_body_impulse_at_point`] /
-//! [`World::apply_body_angular_impulse`].
+//! The `trit-sim` collider stays an axis-aligned swept slider; oriented
+//! box-box and box-static overlap left after the sweep is resolved by the
+//! integer SAT narrow phase in `obb.rs` and `world_solver/solver_obb.rs`.
+//! Support distances and contact offsets below use the body's orientation, so
+//! the grip path also sees the rotated corner.
 
 use super::*;
 
@@ -114,14 +114,17 @@ pub(super) fn angular_delta_mrad(body: &Body, torque_impulse: [i128; 3]) -> [i12
 
 /// Support distance from the centre along `normal_millionths`, scaled by 1e6.
 ///
-/// A box returns `hx|nx| + hy|ny| + hz|nz|`; a vertical capsule returns
-/// `r·1e6 + half_height·|ny|`; a sphere returns `r·1e6`.
+/// A box uses its oriented half extents:
+/// `hx|n'x| + hy|n'y| + hz|n'z|` where `n'` is the normal in body space; a
+/// vertical capsule returns `r·1e6 + half_height·|ny|`; a sphere returns
+/// `r·1e6`.
 pub(super) fn support_millionths(body: &Body, normal_millionths: [i128; 3]) -> i128 {
     match body.shape {
         Shape::Box => {
-            body.half_mm[0].max(0) as i128 * normal_millionths[0].abs()
-                + body.half_mm[1].max(0) as i128 * normal_millionths[1].abs()
-                + body.half_mm[2].max(0) as i128 * normal_millionths[2].abs()
+            let local = quat_rotate_inverse(body.orientation_q30, normal_millionths);
+            body.half_mm[0].max(0) as i128 * local[0].abs()
+                + body.half_mm[1].max(0) as i128 * local[1].abs()
+                + body.half_mm[2].max(0) as i128 * local[2].abs()
         }
         Shape::Capsule(capsule) => {
             capsule.radius_mm.max(0) as i128 * MILLION
@@ -144,11 +147,15 @@ pub(super) fn support_offset(body: &Body, normal_millionths: [i128; 3]) -> [i128
         std::cmp::Ordering::Equal => 0,
     };
     match body.shape {
-        Shape::Box => [
-            -(body.half_mm[0].max(0) as i128) * sign(normal_millionths[0]),
-            -(body.half_mm[1].max(0) as i128) * sign(normal_millionths[1]),
-            -(body.half_mm[2].max(0) as i128) * sign(normal_millionths[2]),
-        ],
+        Shape::Box => {
+            let local = quat_rotate_inverse(body.orientation_q30, normal_millionths);
+            let local_offset = [
+                -(body.half_mm[0].max(0) as i128) * sign(local[0]),
+                -(body.half_mm[1].max(0) as i128) * sign(local[1]),
+                -(body.half_mm[2].max(0) as i128) * sign(local[2]),
+            ];
+            quat_rotate(body.orientation_q30, local_offset)
+        }
         Shape::Capsule(capsule) => {
             let radius = capsule.radius_mm.max(0) as i128;
             let half_height = capsule.half_height_mm.max(0) as i128;

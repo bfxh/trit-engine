@@ -324,6 +324,52 @@ fn box_support_radius(axes: &[Vec3; 3], half: Vec3, axis: Vec3) -> f64 {
         + half[2] * dot(axes[2], axis).abs()
 }
 
+/// Separating axis and gap between two oriented boxes, used by speculative
+/// contacts. The returned axis is unit length and points from A towards B;
+/// the gap is the largest signed separation over the 15 box SAT axes (zero
+/// when the boxes touch or overlap, so the caller treats that as touching).
+pub(crate) fn box_box_gap(
+    pos_a: Vec3,
+    rot_a: Quat,
+    ha: Vec3,
+    pos_b: Vec3,
+    rot_b: Quat,
+    hb: Vec3,
+) -> (f64, Vec3) {
+    let axes_a = box_axes(rot_a);
+    let axes_b = box_axes(rot_b);
+    let t = sub(pos_b, pos_a);
+    let mut best_gap = f64::NEG_INFINITY;
+    let mut best_normal = [0.0, 1.0, 0.0];
+    let mut consider = |axis: Vec3| {
+        let len_sq = length_sq(axis);
+        if len_sq < 1.0e-10 {
+            return;
+        }
+        let n = scale(axis, 1.0 / len_sq.sqrt());
+        let ra = box_support_radius(&axes_a, ha, n);
+        let rb = box_support_radius(&axes_b, hb, n);
+        let signed = dot(t, n);
+        let gap = signed.abs() - (ra + rb);
+        if gap > best_gap {
+            best_gap = gap;
+            best_normal = if signed < 0.0 { neg(n) } else { n };
+        }
+    };
+    for axis in axes_a {
+        consider(axis);
+    }
+    for axis in axes_b {
+        consider(axis);
+    }
+    for &ea in &axes_a {
+        for &eb in &axes_b {
+            consider(cross(ea, eb));
+        }
+    }
+    (best_gap.max(0.0), best_normal)
+}
+
 #[derive(Clone, Copy)]
 enum SatAxis {
     FaceA(usize),

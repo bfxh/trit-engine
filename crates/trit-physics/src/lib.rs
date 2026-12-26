@@ -19,9 +19,9 @@
 //!   anchors + last step's impulses, applied before the iteration loop), and a
 //!   split-impulse position pass (nonlinear Gauss-Seidel over the contact
 //!   anchors with the full linear + angular effective mass, leaving velocities
-//!   untouched). Defaults: 16 velocity iterations, 2 position iterations,
-//!   0.4 correction, 0.005 m slop; a resting column of up to ten 0.5 m cubes
-//!   stays standing. Optional CCD sub-stepping and sleeping islands are
+//!   untouched). Defaults: 32 velocity iterations, 2 position iterations,
+//!   0.4 correction, 0.005 m slop; a resting column of up to fourteen 0.5 m
+//!   cubes stays standing. Optional CCD sub-stepping and sleeping islands are
 //!   described under [`SolverConfig`].
 //! - **Force fields**: optional [`ForceField`]s (softened point gravity,
 //!   stratified buoyancy, a boundary-layer/tornado wind field with implicit
@@ -59,9 +59,10 @@
 //! ```
 //!
 //! Non-goals: soft bodies, cloth, fluid simulation, fracture, multithreaded
-//! solving, and block/soft contact solvers (stacks taller than about ten
-//! 0.5 m cubes still rock over with plain sequential impulses). Large time
-//! steps should be split by the caller (`step` clamps `dt` to 0.1 s).
+//! solving, and block/soft contact solvers (with plain sequential impulses a
+//! 20-cube stack still topples even at 96 iterations; 16-18 layers need
+//! non-default iteration counts). Large time steps should be split by the
+//! caller (`step` clamps `dt` to 0.1 s).
 
 #![forbid(unsafe_code)]
 

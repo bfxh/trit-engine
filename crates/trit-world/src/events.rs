@@ -91,8 +91,10 @@ pub struct WorldStats {
     pub ticks: u64,
     /// Bodies across all zones.
     pub bodies: u64,
-    /// Zones whose grid was rebuilt by this tick.
+    /// Zones whose grid was fully rebuilt by this tick.
     pub grid_rebuilds: u64,
+    /// Body boxes patched into zone grids incrementally by this tick.
+    pub grid_updates: u64,
     /// The solver's own counters for the step.
     pub solver: StepStats,
 }

@@ -72,6 +72,7 @@ pub struct World {
     pub(super) zones: Vec<Zone>,
     pub(super) ticks: u64,
     pub(super) grid_rebuilds: u64,
+    pub(super) grid_updates: u64,
     pub(super) next_body: u64,
     pub(super) next_static: u64,
     pub(super) last_stats: Option<WorldStats>,
@@ -130,10 +131,11 @@ pub struct Zone {
     /// Static boxes, for queries that must not wait for a tick. The solver has
     /// its own copy; this one only serves [`World::overlaps`] / [`World::raycast`].
     pub(super) static_grid: Grid,
-    /// Signature of the body bounds the body grid was last filled from.
-    /// `None` until the first rebuild; a tick whose bodies still produce the
-    /// same signature skips clearing and refilling the grid.
-    pub(super) grid_signature: Option<u64>,
+    /// Body ids in the order the body grid's slots were filled. When the
+    /// current body table matches (same length and ids), a tick patches only
+    /// the bodies whose box changed with [`Grid::update`]; otherwise the grid
+    /// is rebuilt once. Empty until the first build.
+    pub(super) grid_ids: Vec<u64>,
 }
 
 /// A body the world owns.

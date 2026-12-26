@@ -69,7 +69,14 @@ fn the_loop_ticks_the_world_once_per_step() {
     assert_eq!(world.ticks(), 120, "one tick per fixed step");
     assert_eq!(rt.tick_count(), 120);
     assert_eq!(world.body_count(), (ZONES * PER_ZONE) as usize);
-    assert_eq!(world.grid_rebuilds(), 120 * ZONES, "every zone, every tick");
+    assert_eq!(world.grid_rebuilds(), ZONES, "each zone grid builds once");
+    // Every body moves one millimetre per tick; after the first build all
+    // subsequent moves are patched in place instead of rebuilding.
+    assert_eq!(
+        world.grid_updates(),
+        (120 - 1) * ZONES * PER_ZONE,
+        "all sixty-four bodies patched per tick"
+    );
     let moved = world
         .zone(0)
         .unwrap()
