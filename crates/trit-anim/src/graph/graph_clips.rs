@@ -1,6 +1,4 @@
 //! `AnimationGraph`: construction, clips and parameters.
-//!
-//! Split out of `graph.rs` in round 107; same code, own module.
 
 use super::*;
 

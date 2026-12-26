@@ -1,6 +1,4 @@
 //! Small math helpers shared by the slide solver.
-//!
-//! Split out of `slide.rs` in round 107; same code, own module.
 
 use super::*;
 

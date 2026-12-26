@@ -75,6 +75,9 @@ use self::parser::*;
 
 mod build;
 mod commands;
+mod compiler;
+mod lexer;
+mod parser;
 mod script_impl;
 mod types;
 
@@ -83,10 +86,6 @@ pub use self::commands::{Command, CompileError, Op, RuntimeError};
 pub use self::script_impl::{Script, ScriptState};
 use self::types::*;
 pub use self::types::{Budgets, CommandKind, Hook, SceneCommandKind, Value};
-
-mod compiler;
-mod lexer;
-mod parser;
 
 #[cfg(test)]
 mod tests;

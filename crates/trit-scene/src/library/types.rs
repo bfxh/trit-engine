@@ -1,6 +1,4 @@
 //! Prefab library constants, override/nested prefab records, entries and `PrefabLibrary`.
-//!
-//! Split out of `library.rs` in round 107; same code, own module.
 
 use super::*;
 

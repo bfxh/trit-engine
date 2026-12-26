@@ -1,6 +1,4 @@
 //! `ReliableConnection`: construction, config and lifecycle accessors.
-//!
-//! Split out of `reliable.rs` in round 107; same code, own module.
 
 use super::*;
 

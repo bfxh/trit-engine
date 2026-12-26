@@ -1,6 +1,4 @@
 //! `SegmentJournal`, sync handles and journal store impls.
-//!
-//! Split out of `journal.rs` in round 107; same code, own module.
 
 use super::*;
 

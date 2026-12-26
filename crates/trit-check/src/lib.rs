@@ -65,9 +65,14 @@ use std::fmt;
 use trit_spatial::{sweep_toi, Aabb, Capsule, Grid, Shape};
 use trit_world::interacts;
 
+mod check;
+mod depth;
 mod inspector;
 mod owned;
+mod report;
 mod scene;
+mod sweep;
+mod types;
 pub use inspector::{FrameInspection, InspectionMode, Inspector};
 pub use owned::{
     bodies_of, bounds_of, check_world, statics_of, Checker, Gate, GateVerdict, SceneGate,
@@ -78,12 +83,6 @@ pub use scene::{Scene, World, WorldFinding, WorldKind, WorldReport};
 pub use trit_world::WorldSet;
 /// The solver counters a zone's verdict was judged against.
 pub use trit_world::ZoneSolve;
-
-mod check;
-mod depth;
-mod report;
-mod sweep;
-mod types;
 
 pub use self::check::{check, check_bounded, check_with};
 use self::depth::*;

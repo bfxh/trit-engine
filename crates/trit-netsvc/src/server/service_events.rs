@@ -1,6 +1,4 @@
 //! `ServerService`: event handling, connection teardown and reply delivery.
-//!
-//! Split out of `server.rs` in round 107; same code, own module.
 
 use super::*;
 

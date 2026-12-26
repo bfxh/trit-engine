@@ -1,6 +1,4 @@
 //! Move result, layer filter, slider state and the `move_and_slide` entry point.
-//!
-//! Split out of `slide.rs` in round 107; same code, own module.
 
 use super::*;
 

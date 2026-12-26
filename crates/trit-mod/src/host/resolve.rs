@@ -1,6 +1,4 @@
 //! Loaded-mod records, compatibility checks and stable load ordering.
-//!
-//! Split out of `host.rs` in round 107; same code, own module.
 
 use super::*;
 

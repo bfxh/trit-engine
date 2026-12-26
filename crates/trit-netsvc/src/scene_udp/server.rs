@@ -1,6 +1,4 @@
 //! Server-side UDP peer: peer/event structs, `ServerUdp` and its debug impl.
-//!
-//! Split out of `scene_udp.rs` in round 107; same code, own module.
 
 use super::*;
 

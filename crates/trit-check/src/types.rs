@@ -1,6 +1,4 @@
 //! Check input model: points, bodies, statics, bounds, camera and finding kinds.
-//!
-//! Split out of `lib.rs` in round 107; same code, own module.
 
 use super::*;
 

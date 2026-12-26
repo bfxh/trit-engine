@@ -1,6 +1,4 @@
 //! `Predictor`, its impl and fixed-point step helpers.
-//!
-//! Split out of `lib.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! `ExternalImporter`, its `Importer` impl, registration and validation helpers.
-//!
-//! Split out of `external.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! `AnimationStateMachine`: advancing, sampling and state snapshots.
-//!
-//! Split out of `state.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! Per-connection pipeline: connection ids, commands, events, worker and accept loops.
-//!
-//! Split out of `scene_server.rs` in round 107; same code, own module.
 
 use super::*;
 

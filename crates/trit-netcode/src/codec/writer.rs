@@ -1,6 +1,4 @@
 //! Writer primitive, zigzag helpers and value encoding.
-//!
-//! Split out of `codec.rs` in round 107; same code, own module.
 
 use super::*;
 

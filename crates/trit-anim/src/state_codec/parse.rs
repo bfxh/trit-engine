@@ -1,6 +1,4 @@
 //! State-machine text parsing: token helpers, clip blocks, parameters, states, conditions, transitions and body.
-//!
-//! Split out of `state_codec.rs` in round 107; same code, own module.
 
 use super::*;
 

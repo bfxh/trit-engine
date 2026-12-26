@@ -1,5 +1,4 @@
-//! `tests` for `layers.rs`, split out in round 106: same tests,
-//! same module path, the production file stays readable.
+//! Unit tests for `layers.rs`.
 
 use super::*;
 use crate::effects::{CropRect, EffectKind};

@@ -1,6 +1,4 @@
 //! `CameraPose`, drive state, smoothing and angle wrap helpers.
-//!
-//! Split out of `lib.rs` in round 107; same code, own module.
 
 use super::*;
 

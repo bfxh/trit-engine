@@ -1,6 +1,4 @@
 //! `SceneRuntimeCheckpoint`: text serialization (v1/v2) and size checks.
-//!
-//! Split out of `checkpoint.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! Minimal TOML reader used to parse mod manifests.
-//!
-//! Split out of `manifest.rs` in round 107; same code, own module.
 
 use super::*;
 

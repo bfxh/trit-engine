@@ -1,6 +1,4 @@
 //! `CasSnapshotStore`: mark-and-sweep of unreferenced chunks and manifests.
-//!
-//! Split out of `cas.rs` in round 107; same code, own module.
 
 use super::*;
 

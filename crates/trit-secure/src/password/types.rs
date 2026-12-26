@@ -1,6 +1,4 @@
 //! Password / Argon2 constants, `PasswordHasherConfig` and `PasswordPolicy`.
-//!
-//! Split out of `password.rs` in round 107; same code, own module.
 
 use super::*;
 

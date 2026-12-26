@@ -1,6 +1,4 @@
 //! External importer constants, error type, request and response records.
-//!
-//! Split out of `external.rs` in round 107; same code, own module.
 
 use super::*;
 

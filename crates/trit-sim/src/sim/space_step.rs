@@ -1,6 +1,4 @@
 //! `SpaceSim`: stepping, contact observation and the swept collision pass.
-//!
-//! Split out of `sim.rs` in round 107; same code, own module.
 
 use super::*;
 

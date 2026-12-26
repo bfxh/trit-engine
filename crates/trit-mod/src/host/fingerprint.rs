@@ -1,6 +1,4 @@
 //! FNV-128 fingerprint helpers for loaded mod packages.
-//!
-//! Split out of `host.rs` in round 107; same code, own module.
 
 use super::*;
 

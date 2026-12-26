@@ -1,6 +1,4 @@
 //! Scene-replay wire constants and encoded-size helpers.
-//!
-//! Split out of `scene_codec.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! Op text encoding / parsing and token validators.
-//!
-//! Split out of `diff.rs` in round 107; same code, own module.
 
 use super::*;
 

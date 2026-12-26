@@ -1,6 +1,4 @@
 //! Diff computation, patch application, op application and state validation.
-//!
-//! Split out of `diff.rs` in round 107; same code, own module.
 
 use super::*;
 

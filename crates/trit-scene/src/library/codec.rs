@@ -1,6 +1,4 @@
 //! Library text codec helpers: nested def encoding, parsing and validation.
-//!
-//! Split out of `library.rs` in round 107; same code, own module.
 
 use super::*;
 

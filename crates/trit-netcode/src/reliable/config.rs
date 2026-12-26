@@ -1,6 +1,4 @@
 //! Reliable-transport constants, config, error and message id.
-//!
-//! Split out of `reliable.rs` in round 107; same code, own module.
 
 use super::*;
 

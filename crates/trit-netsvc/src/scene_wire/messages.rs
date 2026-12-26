@@ -1,6 +1,4 @@
 //! Scene wire message enums and payload structs.
-//!
-//! Split out of `scene_wire.rs` in round 107; same code, own module.
 
 use super::*;
 

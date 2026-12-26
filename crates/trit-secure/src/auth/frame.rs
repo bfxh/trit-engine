@@ -1,6 +1,4 @@
 //! Auth wire constants, `AuthFrame` and its encode / parse / read / write helpers.
-//!
-//! Split out of `auth.rs` in round 107; same code, own module.
 
 use super::*;
 

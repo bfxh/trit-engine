@@ -1,6 +1,4 @@
 //! Frame checksum, kind checks, frame finishing/parsing and raw frame encoding.
-//!
-//! Split out of `scene_wire.rs` in round 107; same code, own module.
 
 use super::*;
 

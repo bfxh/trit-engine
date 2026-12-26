@@ -1,6 +1,4 @@
 //! `SceneRuntime`: fixed-step advance, step and parallel group execution.
-//!
-//! Split out of `runtime.rs` in round 107; same code, own module.
 
 use super::*;
 

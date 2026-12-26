@@ -1,6 +1,4 @@
 //! Auth context, MAC computation and verification helpers.
-//!
-//! Split out of `auth.rs` in round 107; same code, own module.
 
 use super::*;
 

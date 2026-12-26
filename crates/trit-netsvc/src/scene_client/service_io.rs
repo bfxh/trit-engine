@@ -1,6 +1,4 @@
 //! `SceneClientService`: poll, disconnect, join sending, transport open/loss and auto-reconnect.
-//!
-//! Split out of `scene_client.rs` in round 107; same code, own module.
 
 use super::*;
 

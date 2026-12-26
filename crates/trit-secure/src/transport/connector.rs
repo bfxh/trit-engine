@@ -1,6 +1,4 @@
 //! Client credentials and the `SecureConnector`.
-//!
-//! Split out of `transport.rs` in round 107; same code, own module.
 
 use super::*;
 

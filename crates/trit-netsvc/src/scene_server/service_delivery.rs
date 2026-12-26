@@ -1,6 +1,4 @@
 //! `SceneServerService`: connection teardown, lease expiry and outbound message delivery.
-//!
-//! Split out of `scene_server.rs` in round 107; same code, own module.
 
 use super::*;
 

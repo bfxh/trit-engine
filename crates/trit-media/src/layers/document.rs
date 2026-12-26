@@ -1,6 +1,4 @@
 //! Cache stats, composite cache and `CompositeDocument`.
-//!
-//! Split out of `layers.rs` in round 107; same code, own module.
 
 use super::*;
 

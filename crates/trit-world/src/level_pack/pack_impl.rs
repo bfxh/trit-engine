@@ -1,6 +1,4 @@
 //! `LevelPack` impl.
-//!
-//! Split out of `level_pack.rs` in round 107; same code, own module.
 
 use super::*;
 

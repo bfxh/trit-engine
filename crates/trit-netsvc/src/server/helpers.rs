@@ -1,6 +1,4 @@
 //! Reject reply helpers for the plain server service.
-//!
-//! Split out of `server.rs` in round 107; same code, own module.
 
 use super::*;
 

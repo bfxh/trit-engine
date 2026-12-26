@@ -1,6 +1,4 @@
 //! `SpaceSim`: construction and read-only accessors.
-//!
-//! Split out of `sim.rs` in round 107; same code, own module.
 
 use super::*;
 

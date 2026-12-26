@@ -1,6 +1,4 @@
 //! Script parsing entry, tokenizer and token parsers.
-//!
-//! Split out of `script.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! Payload decoding (`decode_payload`).
-//!
-//! Split out of `wire.rs` in round 107; same code, own module.
 
 use super::*;
 

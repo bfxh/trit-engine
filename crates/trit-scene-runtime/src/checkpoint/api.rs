@@ -1,6 +1,4 @@
 //! `SceneRuntimeCheckpoint`: accessors and builders.
-//!
-//! Split out of `checkpoint.rs` in round 107; same code, own module.
 
 use super::*;
 

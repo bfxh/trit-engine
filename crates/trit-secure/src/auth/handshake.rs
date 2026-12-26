@@ -1,6 +1,4 @@
 //! Client/server authenticate handshakes and auth rate-limit bookkeeping.
-//!
-//! Split out of `auth.rs` in round 107; same code, own module.
 
 use super::*;
 

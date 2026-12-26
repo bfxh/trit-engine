@@ -1,6 +1,4 @@
 //! `PrefabLibrary`: text serialization / parsing and file save / load.
-//!
-//! Split out of `library.rs` in round 107; same code, own module.
 
 use super::*;
 

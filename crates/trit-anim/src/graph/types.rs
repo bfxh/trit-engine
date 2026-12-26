@@ -1,6 +1,4 @@
 //! Graph constants, layer sources, graph layer records and the `AnimationGraph` struct.
-//!
-//! Split out of `graph.rs` in round 107; same code, own module.
 
 use super::*;
 

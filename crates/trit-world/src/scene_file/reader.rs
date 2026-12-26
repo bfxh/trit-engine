@@ -1,6 +1,4 @@
 //! Scene-file format constants, `SceneError`, `Reader` and primitive token readers.
-//!
-//! Split out of `scene_file.rs` in round 107; same code, own module.
 
 use super::*;
 

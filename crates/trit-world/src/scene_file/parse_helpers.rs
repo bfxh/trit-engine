@@ -1,6 +1,4 @@
 //! Shape/body/static parsing helpers: corners, spin, quat, shape, body push.
-//!
-//! Split out of `scene_file.rs` in round 107; same code, own module.
 
 use super::*;
 

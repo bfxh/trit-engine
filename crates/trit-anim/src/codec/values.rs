@@ -1,6 +1,4 @@
 //! Canonical integer / float parsing, tuples, keyframe values, properties and name checks.
-//!
-//! Split out of `codec.rs` in round 107; same code, own module.
 
 use super::*;
 

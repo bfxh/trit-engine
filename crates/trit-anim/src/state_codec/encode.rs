@@ -1,6 +1,4 @@
 //! State-machine text encoding: conditions, transitions, states, parameters and body.
-//!
-//! Split out of `state_codec.rs` in round 107; same code, own module.
 
 use super::*;
 

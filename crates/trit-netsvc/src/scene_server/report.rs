@@ -1,6 +1,4 @@
 //! Report / stats / lease / client-info records returned by the scene server.
-//!
-//! Split out of `scene_server.rs` in round 107; same code, own module.
 
 use super::*;
 

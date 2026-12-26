@@ -1,6 +1,4 @@
 //! `ClientService`: reconnect handshake and inbound server message handling.
-//!
-//! Split out of `client.rs` in round 107; same code, own module.
 
 use super::*;
 

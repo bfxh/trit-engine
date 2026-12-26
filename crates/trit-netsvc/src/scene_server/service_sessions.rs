@@ -1,6 +1,4 @@
 //! `SceneServerService`: session resume, input, ack, full-state request, leave.
-//!
-//! Split out of `scene_server.rs` in round 107; same code, own module.
 
 use super::*;
 

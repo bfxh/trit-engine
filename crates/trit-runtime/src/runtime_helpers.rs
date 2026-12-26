@@ -1,6 +1,4 @@
 //! Free helpers: pointer coalescing, world-position interpolation, pose paste, camera follow.
-//!
-//! Split out of `lib.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! Moving platforms: a static box with a velocity whose riders inherit its support velocity.
-//!
-//! Split out of `lib.rs` in round 106; `impl World` blocks merge, callers are unchanged.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! `SceneClientService`: UDP suspend/resume and input submission.
-//!
-//! Split out of `scene_client.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! World text parsing (`parse_world`).
-//!
-//! Split out of `scene_file.rs` in round 107; same code, own module.
 
 use super::*;
 

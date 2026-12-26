@@ -1,6 +1,4 @@
 //! Capsule collision helpers: box tests, TOI, slide and depenetration.
-//!
-//! Split out of `slide.rs` in round 107; same code, own module.
 
 use super::*;
 

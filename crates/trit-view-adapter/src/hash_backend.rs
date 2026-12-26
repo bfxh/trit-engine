@@ -1,6 +1,4 @@
 //! Deterministic `HashBackend` and mixing helpers.
-//!
-//! Split out of `lib.rs` in round 107; same code, own module.
 
 use super::*;
 

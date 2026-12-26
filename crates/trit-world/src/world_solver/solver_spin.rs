@@ -1,6 +1,4 @@
 //! `World`: rolling spin, support rebuild, spin integration and trigger observation.
-//!
-//! Split out of `world_solver.rs` in round 107; same code, own module.
 
 use super::*;
 

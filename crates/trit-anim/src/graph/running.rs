@@ -1,6 +1,4 @@
 //! Advance reports, running graph state and the `RunningAnimationGraph` impl.
-//!
-//! Split out of `graph.rs` in round 107; same code, own module.
 
 use super::*;
 

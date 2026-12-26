@@ -1,6 +1,4 @@
 //! `SecureServer`: credentials, PSK, password, TLS identity and config rotation.
-//!
-//! Split out of `transport.rs` in round 107; same code, own module.
 
 use super::*;
 

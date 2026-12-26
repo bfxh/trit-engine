@@ -1,6 +1,4 @@
 //! `SceneSource` trait and its `World` / `WorldSet` impls.
-//!
-//! Split out of `owned.rs` in round 107; same code, own module.
 
 use super::*;
 

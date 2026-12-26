@@ -1,5 +1,4 @@
-//! `tests` for `script.rs`, split out in round 106: same tests,
-//! same module path, the production file stays readable.
+//! Unit tests for `script.rs`.
 
 use super::*;
 

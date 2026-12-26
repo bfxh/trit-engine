@@ -1,6 +1,4 @@
 //! `Zone` impl, `WorldSet` and `SetStats`.
-//!
-//! Split out of `lib.rs` in round 107; same code, own module.
 
 use super::*;
 

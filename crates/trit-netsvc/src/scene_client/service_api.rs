@@ -1,6 +1,4 @@
 //! `SceneClientService`: connect and read-only accessors.
-//!
-//! Split out of `scene_client.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! `SampleFormat`, `DeviceInfo` and `DeviceError`.
-//!
-//! Split out of `lib.rs` in round 107; same code, own module.
 
 /// Sample encoding used by the device mix format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

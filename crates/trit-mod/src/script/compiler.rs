@@ -1,6 +1,4 @@
 //! Compiler: statements -> bytecode (`Op`) with the per-hook budgets checked.
-//!
-//! Split out of `script.rs` in round 106; same code, own module.
 
 use super::*;
 

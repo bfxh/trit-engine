@@ -1,6 +1,4 @@
 //! Present policy, percentiles and latency report records.
-//!
-//! Split out of `lib.rs` in round 107; same code, own module.
 
 use super::*;
 

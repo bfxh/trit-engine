@@ -1,6 +1,4 @@
 //! `SecureServer`: bind constructors and accessors.
-//!
-//! Split out of `transport.rs` in round 107; same code, own module.
 
 use super::*;
 

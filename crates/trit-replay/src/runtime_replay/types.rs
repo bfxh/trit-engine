@@ -1,6 +1,4 @@
 //! Runtime replay error, frame, divergence and report records plus digest / dt helpers.
-//!
-//! Split out of `runtime_replay.rs` in round 107; same code, own module.
 
 use super::*;
 

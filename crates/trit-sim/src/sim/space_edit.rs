@@ -1,6 +1,4 @@
 //! `SpaceSim`: adding, editing, filtering and removing statics and bodies.
-//!
-//! Split out of `sim.rs` in round 107; same code, own module.
 
 use super::*;
 

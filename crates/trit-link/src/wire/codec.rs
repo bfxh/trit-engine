@@ -1,6 +1,4 @@
 //! Payload encoders, primitive writers and `Reader`.
-//!
-//! Split out of `wire.rs` in round 107; same code, own module.
 
 use super::*;
 

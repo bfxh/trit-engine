@@ -1,6 +1,4 @@
 //! `Gate`: construction, observation and judging entry points.
-//!
-//! Split out of `owned.rs` in round 107; same code, own module.
 
 use super::*;
 

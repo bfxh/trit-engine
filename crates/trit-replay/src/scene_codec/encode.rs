@@ -1,6 +1,4 @@
 //! Primitive writers and value / command encoders.
-//!
-//! Split out of `scene_codec.rs` in round 107; same code, own module.
 
 use super::*;
 

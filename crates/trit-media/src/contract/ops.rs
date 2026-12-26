@@ -1,6 +1,4 @@
 //! `EditorOp`, op application, history and JSON op parsing.
-//!
-//! Split out of `contract.rs` in round 107; same code, own module.
 
 use super::*;
 

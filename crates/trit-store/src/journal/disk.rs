@@ -1,6 +1,4 @@
 //! Replay-from-disk, snapshot metadata, CRC and read-only segment scanning.
-//!
-//! Split out of `journal.rs` in round 107; same code, own module.
 
 use super::*;
 

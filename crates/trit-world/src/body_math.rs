@@ -1,6 +1,4 @@
 //! Quaternion helpers, orientation integration and `ZoneSolve`.
-//!
-//! Split out of `lib.rs` in round 107; same code, own module.
 
 use super::*;
 

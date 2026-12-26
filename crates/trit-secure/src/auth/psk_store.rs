@@ -1,6 +1,4 @@
 //! PSK key ids/info and the `AuthStore` credential store.
-//!
-//! Split out of `auth.rs` in round 107; same code, own module.
 
 use super::*;
 

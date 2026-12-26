@@ -1,6 +1,4 @@
 //! `WasmSceneModule`, `WasmSceneSandbox`, `WasmSceneInstance` and their impls.
-//!
-//! Split out of `scene.rs` in round 107; same code, own module.
 
 use super::*;
 

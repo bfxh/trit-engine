@@ -1,6 +1,4 @@
 //! Read-side queries: overlaps, raycasts, counters, body accessors.
-//!
-//! Split out of `lib.rs` in round 106; `impl World` blocks merge, callers are unchanged.
 
 use super::*;
 

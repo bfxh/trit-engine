@@ -1,6 +1,4 @@
 //! Server defaults, `IdlePolicy`, `ServerConfig` and `ConfigError`.
-//!
-//! Split out of `authority.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! Error type, save metadata, receipts and slot summary records.
-//!
-//! Split out of `scene_runtime_library.rs` in round 107; same code, own module.
 
 use super::*;
 

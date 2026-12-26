@@ -1,6 +1,4 @@
 //! `SnapshotHistory`: bounded history used to pick delta baselines.
-//!
-//! Split out of `codec.rs` in round 107; same code, own module.
 
 use super::*;
 

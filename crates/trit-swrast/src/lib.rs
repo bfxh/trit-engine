@@ -35,6 +35,8 @@
 
 #![forbid(unsafe_code)]
 
+mod geometry;
+mod render;
 mod thread;
 
 pub use thread::{now_ns, FrameSink, Handoff, RenderThread, RenderedFrame, ThreadStats};
@@ -45,9 +47,6 @@ use std::time::Instant;
 
 use trit_spatial::{AabbM, Frustum};
 use trit_view_adapter::{shape_hint, FrameOutput, SceneFrame, ShapeView, ViewBackend, ViewError};
-
-mod geometry;
-mod render;
 
 use self::geometry::*;
 pub use self::render::{RenderStats, Swrast, EYE_M, FAR_M, NEAR_M};

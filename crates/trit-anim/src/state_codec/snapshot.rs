@@ -1,6 +1,4 @@
 //! Layer snapshot encode / parse helpers.
-//!
-//! Split out of `state_codec.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! Text encoding/decoding of animation graphs.
-//!
-//! Split out of `graph.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! UDP stats/config records and NAT error-mapping helpers.
-//!
-//! Split out of `scene_udp.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! `StepReport`, `AdvanceReport`, `RuntimeSnapshot`, `SceneRuntime` and small slice helpers.
-//!
-//! Split out of `runtime.rs` in round 107; same code, own module.
 
 use super::*;
 

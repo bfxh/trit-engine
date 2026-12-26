@@ -1,6 +1,4 @@
 //! Transport constants and `SecureConfig`.
-//!
-//! Split out of `transport.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! Server-service constants, `ServerServiceConfig` and the public report records.
-//!
-//! Split out of `server.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! `Gate`: read-only queries over zones, scenes and verdict summaries.
-//!
-//! Split out of `owned.rs` in round 107; same code, own module.
 
 use super::*;
 

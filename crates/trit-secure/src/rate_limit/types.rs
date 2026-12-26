@@ -1,6 +1,4 @@
 //! Rate-limit constants, `RateLimitConfig`, `RateLimited`, `RateKey`, `Entry` and backoff helpers.
-//!
-//! Split out of `rate_limit.rs` in round 107; same code, own module.
 
 use super::*;
 

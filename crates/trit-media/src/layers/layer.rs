@@ -1,6 +1,4 @@
 //! Layer groups and the composite layer record.
-//!
-//! Split out of `layers.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! `SceneServerService`: poll loop, tick driving, worker reaping and event draining.
-//!
-//! Split out of `scene_server.rs` in round 107; same code, own module.
 
 use super::*;
 

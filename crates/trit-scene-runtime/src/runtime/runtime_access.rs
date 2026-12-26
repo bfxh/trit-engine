@@ -1,6 +1,4 @@
 //! `SceneRuntime`: constructors and accessors for scene, schedule, resources, events, timers, time and reports.
-//!
-//! Split out of `runtime.rs` in round 107; same code, own module.
 
 use super::*;
 

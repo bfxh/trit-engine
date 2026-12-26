@@ -1,6 +1,4 @@
 //! `SceneServerService`: snapshot encoding, UDP offer polling, recording step, client cleanup.
-//!
-//! Split out of `scene_server.rs` in round 107; same code, own module.
 
 use super::*;
 

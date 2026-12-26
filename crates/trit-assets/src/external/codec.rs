@@ -1,6 +1,4 @@
 //! Request / response encode and decode.
-//!
-//! Split out of `external.rs` in round 107; same code, own module.
 
 use super::*;
 

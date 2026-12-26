@@ -1,6 +1,4 @@
 //! Free geometry helpers: capsule distance/TOI, normal clamping and scaling.
-//!
-//! Split out of `sim.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! Client-side UDP transport: `ClientTransport` and `ClientUdp`.
-//!
-//! Split out of `scene_udp.rs` in round 107; same code, own module.
 
 use super::*;
 

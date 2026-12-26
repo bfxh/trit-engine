@@ -1,6 +1,4 @@
 //! Triggers and body lifecycle: spawn, despawn, filters, velocities, shape changes.
-//!
-//! Split out of `lib.rs` in round 106; `impl World` blocks merge, callers are unchanged.
 
 use super::*;
 

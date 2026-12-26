@@ -45,6 +45,15 @@ use trit_latency::{FrameClock, FrameTrace, LatencyReport, Marker, PresentPolicy,
 mod checkpoint;
 mod pacing;
 mod resources;
+mod runtime_access;
+mod runtime_camera;
+mod runtime_config;
+mod runtime_frame;
+mod runtime_helpers;
+mod runtime_owned;
+mod runtime_scenes;
+mod runtime_state;
+mod runtime_types;
 mod state;
 mod timers;
 
@@ -62,16 +71,6 @@ use trit_view_adapter::{
     shape_hint, CameraDrive, CameraPoll, CameraPose, FrameOutput, InputEvent, InstanceSpec,
     PointerSample, SceneFrame, ShapeSpec, ViewAdapter, ViewBackend,
 };
-
-mod runtime_access;
-mod runtime_camera;
-mod runtime_config;
-mod runtime_frame;
-mod runtime_helpers;
-mod runtime_owned;
-mod runtime_scenes;
-mod runtime_state;
-mod runtime_types;
 
 pub use self::runtime_helpers::coalesce_pointer;
 use self::runtime_helpers::*;

@@ -1,6 +1,4 @@
 //! Effect limits, parameter spec, effect kinds, their defaults and specs.
-//!
-//! Split out of `effects.rs` in round 107; same code, own module.
 
 use super::*;
 

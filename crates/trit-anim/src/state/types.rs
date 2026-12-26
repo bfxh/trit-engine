@@ -1,6 +1,4 @@
 //! State-machine constants, parameter/state/transition records and the `AnimationStateMachine` struct.
-//!
-//! Split out of `state.rs` in round 107; same code, own module.
 
 use super::*;
 

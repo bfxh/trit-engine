@@ -1,6 +1,4 @@
 //! `ClientService`: connect and read-only accessors.
-//!
-//! Split out of `client.rs` in round 107; same code, own module.
 
 use super::*;
 

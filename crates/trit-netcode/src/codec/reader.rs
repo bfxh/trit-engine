@@ -1,6 +1,4 @@
 //! Reader primitive, value budget and value decoding.
-//!
-//! Split out of `codec.rs` in round 107; same code, own module.
 
 use super::*;
 

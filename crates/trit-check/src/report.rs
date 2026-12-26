@@ -1,6 +1,4 @@
 //! Severity, findings, check config, report and health records.
-//!
-//! Split out of `lib.rs` in round 107; same code, own module.
 
 use super::*;
 

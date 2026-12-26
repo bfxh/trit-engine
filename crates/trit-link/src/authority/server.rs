@@ -1,6 +1,4 @@
 //! `AuthoritativeServer` record and impl.
-//!
-//! Split out of `authority.rs` in round 107; same code, own module.
 
 use super::*;
 

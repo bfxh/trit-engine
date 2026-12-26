@@ -1,6 +1,4 @@
 //! `Cursor`, limited readers, digest conversion and value budget.
-//!
-//! Split out of `scene_codec.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! Schema token parsing and codec error mapping helpers.
-//!
-//! Split out of `schema.rs` in round 107; same code, own module.
 
 use super::*;
 

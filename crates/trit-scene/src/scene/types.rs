@@ -1,6 +1,4 @@
 //! Scene component name constants, `SceneError`, `Entity`, `SceneMapping` and the `Scene` struct.
-//!
-//! Split out of `scene.rs` in round 107; same code, own module.
 
 use super::*;
 

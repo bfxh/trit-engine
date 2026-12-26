@@ -18,8 +18,6 @@ mod types;
 use self::composite::*;
 pub use self::document::{CacheStats, CompositeCache, CompositeDocument};
 pub use self::layer::{CompositeLayer, LayerGroup};
-#[allow(unused_imports)]
-use self::mask::*;
 pub use self::mask::{LayerMask, MaskKind, MaskStroke};
 use self::mask_raster::*;
 use self::types::*;

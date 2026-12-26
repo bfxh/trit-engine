@@ -26,8 +26,14 @@
 
 use std::collections::HashMap;
 
+mod body_math;
+mod events;
 mod level_pack;
+mod platform;
 mod scene_file;
+mod set;
+mod sweep;
+mod types;
 mod world_bodies;
 mod world_platforms;
 mod world_queries;
@@ -41,13 +47,6 @@ pub use trit_sim::{interacts, Contact, ContactOther, StaticBody, StaticBox, LAYE
 use trit_sim::{Sim, SpaceStats, StepStats};
 use trit_spatial::{sweep_toi, Grid};
 pub use trit_spatial::{Aabb, Capsule, Ray, Shape};
-
-mod body_math;
-mod events;
-mod platform;
-mod set;
-mod sweep;
-mod types;
 
 pub use self::body_math::ZoneSolve;
 use self::body_math::*;

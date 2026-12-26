@@ -1,6 +1,4 @@
 //! Gate verdicts, zone/scene gates, `Gate` struct and free verdict helpers.
-//!
-//! Split out of `owned.rs` in round 107; same code, own module.
 
 use super::*;
 

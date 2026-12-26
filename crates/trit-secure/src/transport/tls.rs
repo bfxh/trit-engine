@@ -1,6 +1,4 @@
 //! TLS plumbing: provider, PEM parsing, certificate digests and rustls config builders.
-//!
-//! Split out of `transport.rs` in round 107; same code, own module.
 
 use super::*;
 

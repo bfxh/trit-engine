@@ -1,6 +1,4 @@
 //! Field-level manifest parsing helpers.
-//!
-//! Split out of `manifest.rs` in round 107; same code, own module.
 
 use super::*;
 

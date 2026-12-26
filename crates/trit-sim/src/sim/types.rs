@@ -1,6 +1,4 @@
 //! Sim data types: movers, contacts, static bodies, step options and `SpaceSim` itself.
-//!
-//! Split out of `sim.rs` in round 107; same code, own module.
 
 use super::*;
 

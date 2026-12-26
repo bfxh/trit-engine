@@ -1,6 +1,4 @@
 //! Archive entry parsing and file reading.
-//!
-//! Split out of `registry.rs` in round 107; same code, own module.
 
 use super::*;
 

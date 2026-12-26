@@ -1,6 +1,4 @@
 //! `Aabb` and camera-relative `AabbM`.
-//!
-//! Split out of `lib.rs` in round 107; same code, own module.
 
 /// An axis-aligned box in integer millimetres, `min <= max` on every axis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

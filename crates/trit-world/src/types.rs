@@ -1,6 +1,4 @@
 //! World constants, hit targets, overlaps, ray hits and the core `World` / `Zone` / `Body` records.
-//!
-//! Split out of `lib.rs` in round 107; same code, own module.
 
 use super::*;
 

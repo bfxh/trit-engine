@@ -1,6 +1,4 @@
 //! Segment file helpers: paths, headers, record reading, recovery and cold-zone opening.
-//!
-//! Split out of `journal.rs` in round 107; same code, own module.
 
 use super::*;
 

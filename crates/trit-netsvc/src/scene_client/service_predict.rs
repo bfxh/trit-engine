@@ -1,6 +1,4 @@
 //! `SceneClientService`: local velocity / command prediction.
-//!
-//! Split out of `scene_client.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! `PrefabLibrary`: nested prefab definitions, flattening, embedding and instantiation.
-//!
-//! Split out of `library.rs` in round 107; same code, own module.
 
 use super::*;
 

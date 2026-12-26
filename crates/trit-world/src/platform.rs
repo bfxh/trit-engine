@@ -1,6 +1,4 @@
 //! Riding platforms: constants, stuck bodies, `Platform` and its `World` impl block.
-//!
-//! Split out of `lib.rs` in round 107; same code, own module.
 
 use super::*;
 

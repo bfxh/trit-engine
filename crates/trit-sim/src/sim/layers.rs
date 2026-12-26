@@ -1,5 +1,4 @@
-//! `layers` for `sim.rs`, split out in round 106: same tests,
-//! same module path, the production file stays readable.
+//! Collision-layer filter tests for `sim.rs`.
 
 use trit_spatial::Aabb;
 

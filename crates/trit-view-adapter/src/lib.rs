@@ -16,10 +16,14 @@
 
 #![forbid(unsafe_code)]
 
+mod adapter;
+mod camera;
 mod camera_feel;
+mod hash_backend;
 mod predict;
 mod predict_eval;
 pub mod shape_hint;
+mod types;
 mod warp;
 mod warp_cpu;
 
@@ -45,11 +49,6 @@ pub use warp::{DepthWarp, WarpPlan, WarpSource};
 pub use warp_cpu::{
     fill_holes, warp_frame, DepthFrame, FillStats, FrameError, Hole, HoleFill, WarpedFrame,
 };
-
-mod adapter;
-mod camera;
-mod hash_backend;
-mod types;
 
 pub use self::adapter::{CameraPoll, ViewAdapter};
 use self::camera::*;

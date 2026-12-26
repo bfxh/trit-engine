@@ -1,6 +1,4 @@
 //! Scene-server constants, `SceneServerConfig` and the input-handler hook types.
-//!
-//! Split out of `scene_server.rs` in round 107; same code, own module.
 
 use super::*;
 

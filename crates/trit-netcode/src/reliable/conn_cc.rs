@@ -1,6 +1,4 @@
 //! `ReliableConnection`: RTT / RTO, congestion window and ack packet building.
-//!
-//! Split out of `reliable.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! Box-shape slide / depenetration helpers, sliding passes and park flushing.
-//!
-//! Split out of `slide.rs` in round 107; same code, own module.
 
 use super::*;
 

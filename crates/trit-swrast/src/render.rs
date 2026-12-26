@@ -1,6 +1,4 @@
 //! Renderer constants, `RenderStats`, `Swrast` and its frame-sink / view-backend impls.
-//!
-//! Split out of `lib.rs` in round 107; same code, own module.
 
 use super::*;
 

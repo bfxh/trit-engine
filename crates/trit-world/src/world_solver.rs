@@ -1,6 +1,4 @@
 //! `tick(dt_ns)`: platform advance, contact solver, spin integration, trigger observation.
-//!
-//! Split out of `lib.rs` in round 106; `impl World` blocks merge, callers are unchanged.
 
 use super::*;
 

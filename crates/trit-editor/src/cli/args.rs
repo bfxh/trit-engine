@@ -1,6 +1,4 @@
 //! CLI outcome/error types, parsed args and flag / schema parsing.
-//!
-//! Split out of `cli.rs` in round 107; same code, own module.
 
 use super::*;
 

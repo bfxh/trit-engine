@@ -1,6 +1,4 @@
 //! World-level check: body/static/bounds extraction and the incremental `Checker`.
-//!
-//! Split out of `owned.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! Username validation, credentials, `ServerAuth` and auth methods.
-//!
-//! Split out of `auth.rs` in round 107; same code, own module.
 
 use super::*;
 

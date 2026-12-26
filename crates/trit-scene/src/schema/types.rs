@@ -1,6 +1,4 @@
 //! Schema error type, value kinds, component schema and registry structs.
-//!
-//! Split out of `schema.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! Diff format constants, `SceneOp`, `SceneDiffSummary` and `SceneDiff`.
-//!
-//! Split out of `diff.rs` in round 107; same code, own module.
 
 use super::*;
 

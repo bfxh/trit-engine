@@ -1,6 +1,4 @@
 //! `ServerService`: inbound request handling, join and session resume.
-//!
-//! Split out of `server.rs` in round 107; same code, own module.
 
 use super::*;
 

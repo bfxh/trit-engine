@@ -1,5 +1,4 @@
-//! `tests` for `auth.rs`, split out in round 106: same tests,
-//! same module path, the production file stays readable.
+//! Unit tests for `auth.rs`.
 use super::*;
 use crate::password::{PasswordHasherConfig, PasswordPolicy};
 use crate::rate_limit::RateLimitConfig;

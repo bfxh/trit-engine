@@ -1,6 +1,4 @@
 //! Level-pack constants, metadata, assets, errors and the `LevelPack` record.
-//!
-//! Split out of `level_pack.rs` in round 107; same code, own module.
 
 use super::*;
 

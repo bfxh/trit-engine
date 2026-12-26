@@ -1,6 +1,4 @@
 //! `World`: tick stepping, velocity and platform support velocity.
-//!
-//! Split out of `world_solver.rs` in round 107; same code, own module.
 
 use super::*;
 

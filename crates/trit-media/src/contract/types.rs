@@ -1,6 +1,4 @@
 //! Editor-state schema constants and doc records (brush, layer, group, editor state).
-//!
-//! Split out of `contract.rs` in round 107; same code, own module.
 
 use super::*;
 

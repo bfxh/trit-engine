@@ -1,6 +1,4 @@
 //! `Writer`, `Reader` and `ValueDecoder` primitives of the scene wire format.
-//!
-//! Split out of `scene_wire.rs` in round 107; same code, own module.
 
 use super::*;
 

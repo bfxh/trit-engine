@@ -1,6 +1,4 @@
 //! Prefab sub-commands and helpers.
-//!
-//! Split out of `cli.rs` in round 107; same code, own module.
 
 use super::*;
 

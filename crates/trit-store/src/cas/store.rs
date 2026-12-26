@@ -1,6 +1,4 @@
 //! `CasSnapshotStore` and its constructor / layout / lookup methods.
-//!
-//! Split out of `cas.rs` in round 107; same code, own module.
 
 use super::*;
 

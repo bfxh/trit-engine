@@ -1,6 +1,4 @@
 //! `Scene`: spawn/despawn, components, names, visibility and transforms.
-//!
-//! Split out of `scene.rs` in round 107; same code, own module.
 
 use super::*;
 

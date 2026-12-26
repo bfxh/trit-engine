@@ -1,6 +1,4 @@
 //! Effect clips, crop rects, image documents, presets and preset tables.
-//!
-//! Split out of `effects.rs` in round 107; same code, own module.
 
 use super::*;
 

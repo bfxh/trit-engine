@@ -1,6 +1,4 @@
 //! `AnimationClip` text serialization impl.
-//!
-//! Split out of `codec.rs` in round 107; same code, own module.
 
 use super::*;
 

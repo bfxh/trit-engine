@@ -1,6 +1,4 @@
 //! `SceneRuntimeReplayRecorder` record and impl.
-//!
-//! Split out of `runtime_replay.rs` in round 107; same code, own module.
 
 use super::*;
 

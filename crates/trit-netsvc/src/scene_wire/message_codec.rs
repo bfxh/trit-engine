@@ -1,6 +1,4 @@
 //! Encode/decode functions for client and server scene messages.
-//!
-//! Split out of `scene_wire.rs` in round 107; same code, own module.
 
 use super::*;
 

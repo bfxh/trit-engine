@@ -1,6 +1,4 @@
 //! Host config, diagnostics, load error and fingerprint records.
-//!
-//! Split out of `host.rs` in round 107; same code, own module.
 
 use super::*;
 

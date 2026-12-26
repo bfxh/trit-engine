@@ -1,6 +1,4 @@
 //! `ServerService`: poll loop, tick stepping, worker reaping and event draining.
-//!
-//! Split out of `server.rs` in round 107; same code, own module.
 
 use super::*;
 

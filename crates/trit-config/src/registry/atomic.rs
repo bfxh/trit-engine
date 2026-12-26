@@ -1,6 +1,4 @@
 //! Atomic file replacement and staging file guard.
-//!
-//! Split out of `registry.rs` in round 107; same code, own module.
 
 use super::*;
 

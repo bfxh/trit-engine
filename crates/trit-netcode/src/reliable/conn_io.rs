@@ -1,6 +1,4 @@
 //! `ReliableConnection`: send queue, transmit polling, tick and datagram intake.
-//!
-//! Split out of `reliable.rs` in round 107; same code, own module.
 
 use super::*;
 

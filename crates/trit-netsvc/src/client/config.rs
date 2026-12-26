@@ -1,6 +1,4 @@
 //! Client-service constants, auth modes, auto-reconnect config and report records.
-//!
-//! Split out of `client.rs` in round 107; same code, own module.
 
 use super::*;
 

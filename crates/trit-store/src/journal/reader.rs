@@ -1,6 +1,4 @@
 //! `JournalReader` impl.
-//!
-//! Split out of `journal.rs` in round 107; same code, own module.
 
 use super::*;
 

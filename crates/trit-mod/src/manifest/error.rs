@@ -1,6 +1,4 @@
 //! Manifest error codes and the `ManifestError` type.
-//!
-//! Split out of `manifest.rs` in round 107; same code, own module.
 
 use super::*;
 

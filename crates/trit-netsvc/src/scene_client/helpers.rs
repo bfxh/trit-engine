@@ -1,6 +1,4 @@
 //! Small free helpers: client-data sending, UDP offer start, correction decay, deadlines, error mapping.
-//!
-//! Split out of `scene_client.rs` in round 107; same code, own module.
 
 use super::*;
 

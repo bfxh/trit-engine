@@ -1,6 +1,4 @@
 //! IK constants and the `IkChain` descriptor.
-//!
-//! Split out of `ik.rs` in round 107; same code, own module.
 
 use super::*;
 

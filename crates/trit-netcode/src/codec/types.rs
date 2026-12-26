@@ -1,6 +1,4 @@
 //! Wire constants, snapshot kinds and the encoded/decoded snapshot records.
-//!
-//! Split out of `codec.rs` in round 107; same code, own module.
 
 use super::*;
 

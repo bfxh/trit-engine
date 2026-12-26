@@ -1,6 +1,4 @@
 //! Swept pair enumeration: distance TOI, swept pairs and candidate pair filtering.
-//!
-//! Split out of `lib.rs` in round 107; same code, own module.
 
 use super::*;
 

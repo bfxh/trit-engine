@@ -1,6 +1,4 @@
 //! `CvarRegistry` and its impl plus value validation.
-//!
-//! Split out of `registry.rs` in round 107; same code, own module.
 
 use super::atomic::replace_file_atomically;
 use super::*;

@@ -1,6 +1,4 @@
 //! `SceneClientService`: reconnect handshake and inbound server message handling.
-//!
-//! Split out of `scene_client.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! `SecureConnection`, stream enum, link frame I/O and its trait impls.
-//!
-//! Split out of `transport.rs` in round 107; same code, own module.
 
 use super::*;
 

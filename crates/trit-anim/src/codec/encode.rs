@@ -1,6 +1,4 @@
 //! Clip text encoding: errors, escaping, properties, values, tracks and document lines.
-//!
-//! Split out of `codec.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! Script value / command / op enums, budgets, hooks, dialects and their impls.
-//!
-//! Split out of `script.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! Asset lookup, package file resolution, manifest text and package saving helpers.
-//!
-//! Split out of `level_pack.rs` in round 107; same code, own module.
 
 use super::*;
 

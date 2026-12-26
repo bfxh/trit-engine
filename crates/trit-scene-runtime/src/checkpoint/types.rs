@@ -1,6 +1,4 @@
 //! Checkpoint constants, error helper and the `SceneRuntimeCheckpoint` record.
-//!
-//! Split out of `checkpoint.rs` in round 107; same code, own module.
 
 use super::*;
 

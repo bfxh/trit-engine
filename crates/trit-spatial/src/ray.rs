@@ -1,6 +1,4 @@
 //! `Ray` and swept-TOI helpers.
-//!
-//! Split out of `lib.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! `SceneServerService`: broadcast, inbound events and the join handshake.
-//!
-//! Split out of `scene_server.rs` in round 107; same code, own module.
 
 use super::*;
 

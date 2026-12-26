@@ -1,6 +1,4 @@
 //! Runtime save container migration.
-//!
-//! Split out of `scene_runtime_library.rs` in round 107; same code, own module.
 
 use super::*;
 

@@ -1,6 +1,4 @@
 //! Manifest parsing entry point and semantic validation.
-//!
-//! Split out of `manifest.rs` in round 107; same code, own module.
 
 use super::*;
 

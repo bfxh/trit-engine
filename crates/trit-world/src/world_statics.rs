@@ -1,6 +1,4 @@
 //! Static geometry: adding, removing, moving and filtering static boxes.
-//!
-//! Split out of `lib.rs` in round 106; `impl World` blocks merge, callers are unchanged.
 
 use super::*;
 

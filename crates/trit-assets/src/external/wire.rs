@@ -1,6 +1,4 @@
 //! Encoded-length helper, primitive writers and `Reader`.
-//!
-//! Split out of `external.rs` in round 107; same code, own module.
 
 use super::*;
 

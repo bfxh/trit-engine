@@ -1,6 +1,4 @@
 //! Free helpers: join-name validation, prediction resolution, deadlines, join sending, error mapping.
-//!
-//! Split out of `client.rs` in round 107; same code, own module.
 
 use super::*;
 

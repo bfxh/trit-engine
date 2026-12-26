@@ -1,6 +1,4 @@
 //! Wire constants and frame `Limits`.
-//!
-//! Split out of `wire.rs` in round 107; same code, own module.
 
 /// Frame magic, ASCII `TRLK`.
 pub const MAGIC: [u8; 4] = *b"TRLK";

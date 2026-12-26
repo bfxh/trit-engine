@@ -1,6 +1,4 @@
 //! Prediction limits, config, pending input, reconcile report and error type.
-//!
-//! Split out of `lib.rs` in round 107; same code, own module.
 
 use super::*;
 

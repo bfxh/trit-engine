@@ -1,6 +1,4 @@
 //! `SceneRuntimeSaveLibrary` record and impl.
-//!
-//! Split out of `scene_runtime_library.rs` in round 107; same code, own module.
 
 use super::*;
 

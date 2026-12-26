@@ -1,6 +1,4 @@
 //! Lexer: source text -> `(Token, line)` stream.
-//!
-//! Split out of `script.rs` in round 106; same code, own module.
 
 use super::*;
 

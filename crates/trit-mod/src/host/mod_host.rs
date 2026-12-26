@@ -1,6 +1,4 @@
 //! `ModHost` runtime state and its impl.
-//!
-//! Split out of `host.rs` in round 107; same code, own module.
 
 use super::*;
 

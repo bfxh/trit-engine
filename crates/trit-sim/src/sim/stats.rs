@@ -1,6 +1,4 @@
 //! Stats records and the high-level `Sim` facade.
-//!
-//! Split out of `sim.rs` in round 107; same code, own module.
 
 use super::*;
 

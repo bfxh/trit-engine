@@ -1,6 +1,4 @@
 //! `RateLimiter` and its impl.
-//!
-//! Split out of `rate_limit.rs` in round 107; same code, own module.
 
 use super::*;
 

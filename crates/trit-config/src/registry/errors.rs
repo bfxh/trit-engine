@@ -1,6 +1,4 @@
 //! Archive constants, `CvarError`, `ArchiveReport` and `ConfigIoError`.
-//!
-//! Split out of `registry.rs` in round 107; same code, own module.
 
 use super::*;
 

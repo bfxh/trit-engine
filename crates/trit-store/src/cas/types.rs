@@ -1,6 +1,4 @@
 //! CAS constants, chunk refs, manifest, GC records and path helpers.
-//!
-//! Split out of `cas.rs` in round 107; same code, own module.
 
 use super::*;
 

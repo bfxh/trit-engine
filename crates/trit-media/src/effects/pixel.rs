@@ -1,6 +1,4 @@
 //! Pixel-wise effect application: color adjust, hue rotate, vignette, grain and blur.
-//!
-//! Split out of `effects.rs` in round 107; same code, own module.
 
 use super::*;
 

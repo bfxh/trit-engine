@@ -1,6 +1,4 @@
 //! `ClientCore`: the transport-independent client state machine and its vector helpers.
-//!
-//! Split out of `scene_client.rs` in round 107; same code, own module.
 
 use super::*;
 

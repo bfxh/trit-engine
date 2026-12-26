@@ -1,6 +1,4 @@
 //! `AnimationStateMachine`: construction, clips, states, transitions and their validation.
-//!
-//! Split out of `state.rs` in round 107; same code, own module.
 
 use super::*;
 

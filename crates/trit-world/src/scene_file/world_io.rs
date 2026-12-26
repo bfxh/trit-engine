@@ -1,6 +1,4 @@
 //! `World` and `WorldSet` text serialization impl blocks.
-//!
-//! Split out of `scene_file.rs` in round 107; same code, own module.
 
 use super::*;
 
