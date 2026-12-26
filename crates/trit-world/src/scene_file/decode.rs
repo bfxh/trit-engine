@@ -33,13 +33,23 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
         .next()
         .ok_or_else(|| parse_error(line, "missing `next`"))?;
     fields = tokens(text);
-    expect(&fields, 4, line)?;
+    if fields.len() != 4 && fields.len() != 5 {
+        return Err(parse_error(
+            line,
+            format!("expected 4 or 5 fields on `next`, found {}", fields.len()),
+        ));
+    }
     if fields[0] != "next" {
         return Err(parse_error(line, "expected `next`"));
     }
     let next_body = u64_at(&fields, 1, line, "next body")?;
     let next_static = u64_at(&fields, 2, line, "next static")?;
     let next_trigger = u64_at(&fields, 3, line, "next trigger")?;
+    let next_field = if fields.len() == 5 {
+        u64_at(&fields, 4, line, "next field")?
+    } else {
+        1
+    };
 
     let mut world = World::new(cell_mm);
     world.ticks = ticks;
@@ -47,6 +57,8 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
     let mut static_ids = HashSet::new();
     let mut trigger_ids = HashSet::new();
     let mut platform_ids = HashSet::new();
+    let mut field_ids = HashSet::new();
+    let mut world_fields: Vec<WorldField> = Vec::new();
     let mut platforms: Vec<(usize, Platform)> = Vec::new();
 
     loop {
@@ -312,6 +324,97 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
                 });
                 world.trigger_inside.insert(id, Vec::new());
             }
+            "field" => {
+                if fields.len() < 5 {
+                    return Err(parse_error(
+                        line,
+                        format!(
+                            "expected at least 5 fields on `field`, found {}",
+                            fields.len()
+                        ),
+                    ));
+                }
+                let id = u64_at(&fields, 1, line, "field id")?;
+                let zone = u64_at(&fields, 2, line, "zone")?;
+                if zone == 0 || id == 0 {
+                    return Err(parse_error(line, "zone and field id start at 1"));
+                }
+                if !field_ids.insert(id) {
+                    return Err(parse_error(line, format!("duplicate field id {id}")));
+                }
+                let enabled = match fields[3] {
+                    "0" => false,
+                    "1" => true,
+                    other => {
+                        return Err(parse_error(
+                            line,
+                            format!("field enabled flag must be 0 or 1, found `{other}`"),
+                        ))
+                    }
+                };
+                let kind = match fields[4] {
+                    "gravity" => {
+                        expect(&fields, 11, line)?;
+                        FieldKind::PointGravity {
+                            center_mm: [
+                                i64_at(&fields, 5, line, "center x")?,
+                                i64_at(&fields, 6, line, "center y")?,
+                                i64_at(&fields, 7, line, "center z")?,
+                            ],
+                            gm_mm3_s2: i64_at(&fields, 8, line, "gm")?,
+                            softening_mm: i64_at(&fields, 9, line, "softening")?,
+                            max_accel_mm_s2: i64_at(&fields, 10, line, "max accel")?,
+                        }
+                    }
+                    "buoyancy" => {
+                        expect(&fields, 8, line)?;
+                        FieldKind::Buoyancy {
+                            reference_y_mm: i64_at(&fields, 5, line, "reference y")?,
+                            brunt_n2_micro_s2: i64_at(&fields, 6, line, "brunt n2")?,
+                            max_accel_mm_s2: i64_at(&fields, 7, line, "max accel")?,
+                        }
+                    }
+                    "box" => {
+                        expect(&fields, 14, line)?;
+                        FieldKind::BoxAccel {
+                            min_mm: [
+                                i64_at(&fields, 5, line, "min x")?,
+                                i64_at(&fields, 6, line, "min y")?,
+                                i64_at(&fields, 7, line, "min z")?,
+                            ],
+                            max_mm: [
+                                i64_at(&fields, 8, line, "max x")?,
+                                i64_at(&fields, 9, line, "max y")?,
+                                i64_at(&fields, 10, line, "max z")?,
+                            ],
+                            accel_mm_s2: [
+                                i64_at(&fields, 11, line, "accel x")?,
+                                i64_at(&fields, 12, line, "accel y")?,
+                                i64_at(&fields, 13, line, "accel z")?,
+                            ],
+                        }
+                    }
+                    "wind" => {
+                        expect(&fields, 9, line)?;
+                        FieldKind::WindDrag {
+                            velocity_mm_s: [
+                                i64_at(&fields, 5, line, "wind x")?,
+                                i64_at(&fields, 6, line, "wind y")?,
+                                i64_at(&fields, 7, line, "wind z")?,
+                            ],
+                            drag_micro_s: i64_at(&fields, 8, line, "drag")?,
+                        }
+                    }
+                    other => {
+                        return Err(parse_error(line, format!("unknown field kind `{other}`")))
+                    }
+                };
+                world_fields.push(WorldField {
+                    id,
+                    zone,
+                    spec: FieldSpec { enabled, kind },
+                });
+            }
             "bounds" => {
                 expect(&fields, 8, line)?;
                 let zone = u64_at(&fields, 1, line, "zone")?;
@@ -349,9 +452,18 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
             "`next trigger` does not exceed the largest trigger id",
         ));
     }
+    if next_field <= field_ids.iter().copied().max().unwrap_or(0) {
+        return Err(parse_error(
+            start,
+            "`next field` does not exceed the largest field id",
+        ));
+    }
     world.next_body = next_body;
     world.next_static = next_static;
     world.next_trigger = next_trigger;
+    world.next_field = next_field;
+    world_fields.sort_unstable_by_key(|field| field.id);
+    world.fields = world_fields;
 
     for (line, platform) in platforms {
         let Some(zone) = world.zone(platform.zone) else {

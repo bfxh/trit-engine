@@ -7,8 +7,8 @@ pub(super) fn write_world_lines(world: &World, out: &mut String) {
     let _ = writeln!(out, "ticks {}", world.ticks);
     let _ = writeln!(
         out,
-        "next {} {} {}",
-        world.next_body, world.next_static, world.next_trigger
+        "next {} {} {} {}",
+        world.next_body, world.next_static, world.next_trigger, world.next_field
     );
 
     let mut zone_ids: Vec<u64> = world.zones().iter().map(|zone| zone.id()).collect();
@@ -132,6 +132,80 @@ pub(super) fn write_world_lines(world: &World, out: &mut String) {
             trigger.aabb.max[1],
             trigger.aabb.max[2]
         );
+    }
+
+    let mut fields: Vec<&WorldField> = world.fields().iter().collect();
+    fields.sort_unstable_by_key(|field| field.id);
+    for field in fields {
+        let enabled = u8::from(field.spec.enabled);
+        match field.spec.kind {
+            FieldKind::PointGravity {
+                center_mm,
+                gm_mm3_s2,
+                softening_mm,
+                max_accel_mm_s2,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "field {} {} {enabled} gravity {} {} {} {} {} {}",
+                    field.id,
+                    field.zone,
+                    center_mm[0],
+                    center_mm[1],
+                    center_mm[2],
+                    gm_mm3_s2,
+                    softening_mm,
+                    max_accel_mm_s2
+                );
+            }
+            FieldKind::Buoyancy {
+                reference_y_mm,
+                brunt_n2_micro_s2,
+                max_accel_mm_s2,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "field {} {} {enabled} buoyancy {} {} {}",
+                    field.id, field.zone, reference_y_mm, brunt_n2_micro_s2, max_accel_mm_s2
+                );
+            }
+            FieldKind::BoxAccel {
+                min_mm,
+                max_mm,
+                accel_mm_s2,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "field {} {} {enabled} box {} {} {} {} {} {} {} {} {}",
+                    field.id,
+                    field.zone,
+                    min_mm[0],
+                    min_mm[1],
+                    min_mm[2],
+                    max_mm[0],
+                    max_mm[1],
+                    max_mm[2],
+                    accel_mm_s2[0],
+                    accel_mm_s2[1],
+                    accel_mm_s2[2]
+                );
+            }
+            FieldKind::WindDrag {
+                velocity_mm_s,
+                drag_micro_s,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "field {} {} {enabled} wind {} {} {} {}",
+                    field.id,
+                    field.zone,
+                    velocity_mm_s[0],
+                    velocity_mm_s[1],
+                    velocity_mm_s[2],
+                    drag_micro_s
+                );
+            }
+        }
     }
 
     for (zone, aabb) in world.bounds_all() {

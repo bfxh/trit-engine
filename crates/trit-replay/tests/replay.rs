@@ -833,3 +833,75 @@ fn new_validates_dt_and_rejects_worlds_whose_text_cannot_be_reloaded() {
     let replay = ReplayRecorder::new(&restored, DT).unwrap().finish();
     assert_eq!(replay.initial_digest(), digest_world(&world));
 }
+
+#[test]
+fn replay_seed_carries_force_fields_through_recording_and_playback() {
+    use trit_world::{Aabb, FieldKind, FieldSpec};
+
+    let mut world = World::new(2_000);
+    world.spawn(1, Aabb::new([-50, 950, -50], [50, 1_050, 50]), [0; 3], 1);
+    let wind = FieldSpec::new(FieldKind::WindDrag {
+        velocity_mm_s: [300, 0, -100],
+        drag_micro_s: 500_000,
+    });
+    let buoyancy = FieldSpec::new(FieldKind::Buoyancy {
+        reference_y_mm: 1_000,
+        brunt_n2_micro_s2: 40_000,
+        max_accel_mm_s2: 500,
+    });
+    assert_eq!(world.add_field(1, wind), 1);
+    assert_eq!(world.add_field(1, buoyancy), 2);
+    let fields = world.fields().to_vec();
+
+    let mut recorder = ReplayRecorder::new(&world, DT).unwrap();
+    let digest0 = recorder.step(&mut world, &[]).unwrap();
+    let text0 = world.to_scene_text();
+    let digest1 = recorder.step(&mut world, &[]).unwrap();
+    let text1 = world.to_scene_text();
+    assert_ne!(text0, text1, "the fields actually move the body");
+    let replay = recorder.finish();
+
+    assert!(replay.initial_text().starts_with("trit-world 11\n"));
+    assert!(
+        replay
+            .initial_text()
+            .contains("field 1 1 1 wind 300 0 -100 500000\n"),
+        "{}",
+        replay.initial_text()
+    );
+    assert!(
+        replay
+            .initial_text()
+            .contains("field 2 1 1 buoyancy 1000 40000 500\n"),
+        "{}",
+        replay.initial_text()
+    );
+    assert_eq!(
+        replay.initial_digest(),
+        digest_world(&World::from_scene_text(replay.initial_text()).unwrap())
+    );
+
+    // The binary replay file also keeps the field records in its seed text.
+    let bytes = replay.to_bytes();
+    let decoded = Replay::from_bytes(&bytes).unwrap();
+    assert_eq!(decoded.initial_text(), replay.initial_text());
+
+    let mut played = decoded;
+    let mut seen = Vec::new();
+    let report = played
+        .play_with(|_, replayed_world| {
+            seen.push((
+                replayed_world.fields().to_vec(),
+                replayed_world.to_scene_text(),
+            ));
+        })
+        .unwrap();
+    assert!(report.is_clean(), "{report:?}");
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].0, fields, "playback keeps both fields");
+    assert_eq!(seen[0].1, text0);
+    assert_eq!(seen[1].1, text1);
+    assert_eq!(report.initial_digest, replay.initial_digest());
+    assert_eq!(report.final_digest, digest1);
+    assert_eq!(digest0, replay.frames()[0].digest());
+}

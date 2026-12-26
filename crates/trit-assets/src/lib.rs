@@ -20,7 +20,7 @@
 //! | --- | --- | --- | --- |
 //! | `text` | none | `text` | Validates UTF-8; normalizes CRLF and lone CR to LF; empty text allowed. |
 //! | `json` | none | `json` | Strict JSON parse (surrogate pairs, duplicate keys rejected, depth/string/number/node/input limits) and canonical compact re-encoding with sorted keys and preserved number tokens (`-0` stays `-0`). |
-//! | `level` | optional `format` = `auto` (default) / `scene` / `world` | `level` | `auto` detects `trit-scene 1` or `trit-world 10` on the first line; normalizes via the scene or world text codec. |
+//! | `level` | optional `format` = `auto` (default) / `scene` / `world` | `level` | `auto` detects `trit-scene 1` or `trit-world <n>` (current `trit-world 11`) on the first line; normalizes via the scene or world text codec. |
 //! | `anim-clip` | none | `clip` | Parses `trit-anim-clip 1` via `trit_anim::AnimationClip::from_text` and writes canonical clip text. |
 //! | `material-manifest` | none | `manifest` | Parses JSON, validates the material manifest schema (textures/models/materials, ranges, references, safe relative paths) and writes canonical JSON. |
 //!

@@ -17,8 +17,8 @@ use std::path::Path;
 use trit_spatial::{Aabb, Capsule, Shape};
 
 use crate::{
-    Body, Platform, StaticBody, StaticBox, Trigger, World, WorldSet,
-    DEFAULT_STATIC_ROLLING_GRIP_PERMILLE,
+    Body, FieldKind, FieldSpec, Platform, StaticBody, StaticBox, Trigger, World, WorldField,
+    WorldSet, DEFAULT_STATIC_ROLLING_GRIP_PERMILLE,
 };
 
 mod decode;

@@ -233,3 +233,65 @@ fn labels_are_trimmed_unicode_and_bounded_at_the_limits() {
     assert_eq!(loaded.meta.next_frame, checkpoint.next_frame());
     assert_eq!(loaded.meta.scenes, 0);
 }
+
+#[test]
+fn save_load_and_load_into_keep_world_force_fields() {
+    use trit_world::{FieldKind, FieldSpec};
+
+    let dir = TempDir::new("fields");
+    let library = SaveLibrary::new(dir.path(), 2).unwrap();
+    let wind = FieldSpec::new(FieldKind::WindDrag {
+        velocity_mm_s: [400, 0, -100],
+        drag_micro_s: 500_000,
+    });
+    let gravity = FieldSpec::new(FieldKind::PointGravity {
+        center_mm: [0, -1_000, 0],
+        gm_mm3_s2: 1_000_000_000_000,
+        softening_mm: 500,
+        max_accel_mm_s2: 2_000,
+    });
+    let mut world = sample_world();
+    assert_eq!(world.add_field(1, wind), 1);
+    assert_eq!(world.add_field(1, gravity), 2);
+    let fields = world.fields().to_vec();
+    let mut source = runtime_with(false).with_world(world);
+    advance(&mut source, 2, false);
+    let checkpoint = source.checkpoint();
+    assert!(
+        checkpoint
+            .to_text()
+            .contains("field 1 1 1 wind 400 0 -100 500000"),
+        "{}",
+        checkpoint.to_text()
+    );
+    assert!(
+        checkpoint
+            .to_text()
+            .contains("field 2 1 1 gravity 0 -1000 0 1000000000000 500 2000"),
+        "{}",
+        checkpoint.to_text()
+    );
+
+    let receipt = library.save("fields", &checkpoint, "fields").unwrap();
+    let loaded = library.load("fields").unwrap();
+    assert_eq!(loaded.checkpoint.to_text(), checkpoint.to_text());
+    assert_eq!(loaded.meta.bytes, receipt.bytes);
+
+    let mut destination = runtime_with(false);
+    library.load_into("fields", &mut destination).unwrap();
+    let restored_world = destination.world().expect("active world restored");
+    assert_eq!(restored_world.fields(), fields.as_slice());
+    assert_eq!(destination.checkpoint().to_text(), checkpoint.to_text());
+
+    // Both runtimes keep moving the body under the same fields after the restore.
+    advance(&mut source, 2, false);
+    advance(&mut destination, 2, false);
+    assert_eq!(
+        destination.scenes().to_scenes_text(),
+        source.scenes().to_scenes_text()
+    );
+    assert_eq!(
+        destination.world().expect("world").to_scene_text(),
+        source.world().expect("world").to_scene_text()
+    );
+}

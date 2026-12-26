@@ -1,7 +1,7 @@
 //! Integer force fields in `trit-world`: gravity, buoyancy, box accel and wind drag.
 
 use trit_spatial::Aabb;
-use trit_world::{FieldKind, FieldSpec, World};
+use trit_world::{FieldKind, FieldSpec, World, WorldSet, SCENE_VERSION};
 
 const DT: u64 = 1_000_000_000 / 120;
 
@@ -379,4 +379,215 @@ fn field_management_set_remove_clear() {
         }),
     );
     assert_eq!(third, 3, "ids keep increasing after clear_fields");
+}
+
+#[test]
+fn scene_text_round_trips_every_field_kind_and_next_field() {
+    assert_eq!(SCENE_VERSION, 11);
+    let gravity_spec = FieldSpec::new(FieldKind::PointGravity {
+        center_mm: [10, -20, 30],
+        gm_mm3_s2: 1_000_000_000_000,
+        softening_mm: 1_000,
+        max_accel_mm_s2: 50_000,
+    });
+    let buoyancy_spec = FieldSpec::new(FieldKind::Buoyancy {
+        reference_y_mm: 900,
+        brunt_n2_micro_s2: 20_000,
+        max_accel_mm_s2: 300,
+    });
+    let box_spec = FieldSpec::new(FieldKind::BoxAccel {
+        min_mm: [-100, 0, -100],
+        max_mm: [100, 200, 100],
+        accel_mm_s2: [60, 120, -30],
+    })
+    .with_enabled(false);
+    let wind_spec = FieldSpec::new(FieldKind::WindDrag {
+        velocity_mm_s: [500, 0, -250],
+        drag_micro_s: 750_000,
+    });
+    let build_world = || {
+        let mut world = World::new(2_000);
+        world.spawn(1, cube([0, 1_000, 0], 100), [40, 0, -20], 1);
+        world.add_static(1, Aabb::new([-500, -10, -500], [500, 0, 500]));
+        let ids = [
+            world.add_field(1, gravity_spec),
+            world.add_field(1, buoyancy_spec),
+            world.add_field(2, box_spec),
+            world.add_field(1, wind_spec),
+            world.add_field(1, box_spec),
+        ];
+        assert_eq!(ids, [1, 2, 3, 4, 5]);
+        assert!(world.remove_field(5));
+        world
+    };
+    let world = build_world();
+    let body = 1;
+
+    let text = world.to_scene_text();
+    assert!(text.starts_with("trit-world 11\n"), "{text}");
+    assert!(text.contains("next 2 2 1 6\n"), "{text}");
+    assert!(
+        text.contains("field 1 1 1 gravity 10 -20 30 1000000000000 1000 50000\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("field 2 1 1 buoyancy 900 20000 300\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("field 3 2 0 box -100 0 -100 100 200 100 60 120 -30\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("field 4 1 1 wind 500 0 -250 750000\n"),
+        "{text}"
+    );
+    assert!(!text.contains("field 5 "), "{text}");
+
+    let mut loaded = World::from_scene_text(&text).expect("v11 loads");
+    assert_eq!(loaded.fields(), world.fields());
+    assert_eq!(loaded.field(3).map(|field| field.spec), Some(box_spec));
+    assert!(!loaded.field(3).is_some_and(|field| field.spec.enabled));
+    assert_eq!(loaded.to_scene_text(), text, "byte-stable round trip");
+
+    // A field added after a load never reuses the removed id 5.
+    assert_eq!(loaded.add_field(1, wind_spec), 6);
+
+    // Ticking across a save point is identical to ticking straight through.
+    let mut straight = build_world();
+    for _ in 0..10 {
+        straight.tick(100_000_000);
+    }
+    let mut split = World::from_scene_text(&text).expect("reload at save point");
+    for _ in 0..5 {
+        split.tick(100_000_000);
+    }
+    let midpoint = split.to_scene_text();
+    let mut resumed = World::from_scene_text(&midpoint).expect("resume from midpoint");
+    for _ in 0..5 {
+        resumed.tick(100_000_000);
+    }
+    assert_eq!(resumed.to_scene_text(), straight.to_scene_text());
+    assert_eq!(body_of(&resumed, 1, body).2, body_of(&straight, 1, body).2);
+}
+
+#[test]
+fn version_ten_scene_text_without_fields_loads_and_upgrades() {
+    let text = "trit-world 10\ncell_mm 2000\nticks 5\nnext 2 1 1\nzone 1\n\
+body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0 0 box spin:0:0:0 quat:0:0:0:1073741824\nend\n";
+    let mut world = World::from_scene_text(text).expect("v10 still loads");
+    assert!(world.fields().is_empty());
+    let upgraded = world.to_scene_text();
+    assert!(upgraded.starts_with("trit-world 11\n"), "{upgraded}");
+    assert!(upgraded.contains("next 2 1 1 1\n"), "{upgraded}");
+    assert!(!upgraded.contains("field "), "{upgraded}");
+    let spec = FieldSpec::new(FieldKind::WindDrag {
+        velocity_mm_s: [100, 0, 0],
+        drag_micro_s: 250_000,
+    });
+    assert_eq!(
+        world.add_field(1, spec),
+        1,
+        "missing next field starts at 1"
+    );
+    let reloaded = World::from_scene_text(&world.to_scene_text()).expect("v11 loads");
+    assert_eq!(reloaded.fields(), world.fields());
+
+    // A malformed field version number is still rejected with the range error.
+    let bad = text.replacen("trit-world 10", "trit-world 12", 1);
+    let error = World::from_scene_text(&bad).expect_err("future version rejected");
+    assert!(format!("{error}").contains("trit-world 1"), "{error}");
+}
+
+#[test]
+fn scene_text_keeps_next_field_after_clear_fields() {
+    let spec = FieldSpec::new(FieldKind::Buoyancy {
+        reference_y_mm: 0,
+        brunt_n2_micro_s2: 1_000,
+        max_accel_mm_s2: 0,
+    });
+    let mut world = World::new(2_000);
+    assert_eq!(world.add_field(1, spec), 1);
+    assert_eq!(world.add_field(1, spec), 2);
+    world.clear_fields();
+    let text = world.to_scene_text();
+    assert!(text.contains("next 1 1 1 3\n"), "{text}");
+    assert!(!text.contains("field "), "{text}");
+    let mut loaded = World::from_scene_text(&text).expect("empty field table loads");
+    assert!(loaded.fields().is_empty());
+    assert_eq!(loaded.add_field(1, spec), 3, "cleared ids are not reused");
+}
+
+#[test]
+fn scene_set_text_keeps_fields() {
+    let spec = FieldSpec::new(FieldKind::WindDrag {
+        velocity_mm_s: [100, 0, -50],
+        drag_micro_s: 250_000,
+    });
+    let mut world = World::new(2_000);
+    assert_eq!(world.add_field(1, spec), 1);
+    let mut set = WorldSet::new();
+    set.add(world);
+    let text = set.to_scenes_text();
+    assert!(text.starts_with("trit-scenes 1\n"), "{text}");
+    let loaded = WorldSet::from_scenes_text(&text).expect("scene set loads");
+    let worlds = loaded.worlds();
+    assert_eq!(worlds.len(), 1);
+    assert_eq!(worlds[0].fields().len(), 1);
+    assert_eq!(worlds[0].fields()[0].spec, spec);
+    assert_eq!(loaded.to_scenes_text(), text);
+}
+
+#[test]
+fn scene_text_rejects_malformed_field_records() {
+    let base = |fields: &str, next: &str| {
+        format!("trit-world 11\ncell_mm 2000\nticks 0\nnext {next}\nzone 1\n{fields}end\n")
+    };
+    let cases: [(&str, &str); 8] = [
+        (
+            "field 1 1 1 box -10 -10 -10 10 10 10 60 0 0\nfield 1 1 1 wind 0 0 0 100\n",
+            "duplicate field id",
+        ),
+        ("field 0 1 1 wind 0 0 0 100\n", "start at 1"),
+        ("field 1 0 1 wind 0 0 0 100\n", "start at 1"),
+        ("field 1 1 2 wind 0 0 0 100\n", "enabled flag"),
+        ("field 1 1 1 gravity 0 0 0 1 1\n", "expected 11 fields"),
+        ("field 1 1 1 bogus 1 2 3\n", "unknown field kind"),
+        ("field 1 1 1 wind 0 0 0\n", "expected 9 fields"),
+        (
+            "field 1 1 1 wind 0 0 0 100\n",
+            "`next field` does not exceed",
+        ),
+    ];
+    for (fields, needle) in cases {
+        let next = if needle.contains("next field") {
+            "1 1 1 1"
+        } else {
+            "1 1 1 2"
+        };
+        let text = base(fields, next);
+        let error = World::from_scene_text(&text).expect_err("malformed field record");
+        assert!(
+            format!("{error}").contains(needle),
+            "expected `{needle}` for {text:?}, got {error}"
+        );
+    }
+
+    // Records may arrive out of id order and still load in ascending id order;
+    // domain-invalid parameters load too (they are inert, not a parse error).
+    let text = base(
+        "field 2 1 1 wind 10 0 0 100\n\
+         field 1 1 1 gravity 0 0 0 1 0 0\n",
+        "1 1 1 3",
+    );
+    let loaded = World::from_scene_text(&text).expect("out-of-order fields load");
+    let ids: Vec<u64> = loaded.fields().iter().map(|field| field.id).collect();
+    assert_eq!(ids, [1, 2]);
+    assert!(
+        !loaded.fields()[0].spec.is_active(),
+        "zero softening is parsed but inert"
+    );
+    let canonical = loaded.to_scene_text();
+    let rewritten = World::from_scene_text(&canonical).expect("canonical reloads");
+    assert_eq!(rewritten.fields(), loaded.fields());
 }

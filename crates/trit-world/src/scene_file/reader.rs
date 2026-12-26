@@ -22,6 +22,8 @@ pub(super) const WORLD_HEADER_V9: &str = "trit-world 9";
 
 pub(super) const WORLD_HEADER_V10: &str = "trit-world 10";
 
+pub(super) const WORLD_HEADER_V11: &str = "trit-world 11";
+
 /// Current world scene-text version written by [`World::to_scene_text`].
 ///
 /// Version 2 adds explicit `zone` records, so an empty zone (one with only a
@@ -38,8 +40,11 @@ pub(super) const WORLD_HEADER_V10: &str = "trit-world 10";
 /// identity orientation. Version 9 appends a per-platform rolling grip token,
 /// `grip:<permille>`, after `friction:`. Version 10 appends a per-static rolling
 /// grip token, `grip:<permille>`, after the static shape; a missing grip reads
-/// as `1000`. Versions 1-9 still load; the next save writes version 10.
-pub const SCENE_VERSION: u32 = 10;
+/// as `1000`. Version 11 adds a fourth number to the `next` line (`next field`)
+/// and `field` records (`field <id> <zone> <enabled> <kind> ...`) for the
+/// integer force fields; a version 1-10 file loads with no fields and
+/// `next field = 1`. Versions 1-10 still load; the next save writes version 11.
+pub const SCENE_VERSION: u32 = 11;
 
 pub(super) const SET_HEADER: &str = "trit-scenes 1";
 

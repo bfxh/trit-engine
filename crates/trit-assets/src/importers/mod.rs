@@ -7,7 +7,7 @@
 //! | --- | --- | --- | --- |
 //! | `text` | none | `text` | Validates UTF-8 and normalizes `CRLF` and lone `CR` line endings to `LF`. Empty text is allowed. |
 //! | `json` | none | `json` | Parses strict JSON with [`crate::json::parse_json`] and emits canonical compact JSON with sorted keys and preserved number tokens. |
-//! | `level` | optional `format`: `auto` (default), `scene`, `world` | `level` | Normalizes a generic scene (`trit-scene 1`) or world level (`trit-world 10`) through the respective library parser and writer. |
+//! | `level` | optional `format`: `auto` (default), `scene`, `world` | `level` | Normalizes a generic scene (`trit-scene 1`) or world level (`trit-world 11`, older versions 1-10 accepted) through the respective library parser and writer. |
 //! | `anim-clip` | none | `clip` | Parses `trit-anim-clip 1` text with `trit_anim::AnimationClip::from_text` and emits canonical clip text. |
 //! | `material-manifest` | none | `manifest` | Validates a material manifest JSON document and emits its canonical JSON. |
 //!

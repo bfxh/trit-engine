@@ -17,8 +17,11 @@
 //! - [`FieldKind::WindDrag`] — implicit drag toward a wind velocity, the integer
 //!   counterpart of `dragStep` in `FieldKernel.lean`.
 //!
-//! Fields are runtime state: scene text (`to_scene_text`) does not serialize
-//! them, so a saved scene reloads without fields and callers re-add them.
+//! Fields are part of the world state: scene text (`to_scene_text`) writes one
+//! `field <id> <zone> <enabled> <kind> ...` record per field and a fourth
+//! `next field` number on the `next` line (version 11), so a saved scene,
+//! replay seed or checkpoint reloads with the same fields and never reuses a
+//! live id. Older version 1-10 text loads with no fields.
 
 use crate::types::World;
 
