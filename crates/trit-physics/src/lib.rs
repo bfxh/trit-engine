@@ -15,7 +15,14 @@
 //!   edge-edge contacts).
 //! - **Solver**: semi-implicit Euler integration with sequential impulses,
 //!   accumulated normal impulses, Coulomb friction on two tangents, restitution
-//!   above a threshold and Baumgarte position correction with penetration slop.
+//!   above a threshold, warm starting from a persistent contact cache (local
+//!   anchors + last step's impulses, applied before the iteration loop), and a
+//!   split-impulse position pass (nonlinear Gauss-Seidel over the contact
+//!   anchors with the full linear + angular effective mass, leaving velocities
+//!   untouched). Defaults: 16 velocity iterations, 2 position iterations,
+//!   0.4 correction, 0.005 m slop; a resting column of up to ten 0.5 m cubes
+//!   stays standing. Optional CCD sub-stepping and sleeping islands are
+//!   described under [`SolverConfig`].
 //! - **Force fields**: optional [`ForceField`]s (softened point gravity,
 //!   stratified buoyancy, a boundary-layer/tornado wind field with implicit
 //!   drag, and box-shaped intervention volumes) are sampled once per dynamic
@@ -51,8 +58,9 @@
 //! assert!(ground.index() == 0);
 //! ```
 //!
-//! Non-goals: continuous collision detection (TOI), soft bodies, cloth, fluid
-//! simulation, fracture, sleeping islands and multithreaded solving. Large time
+//! Non-goals: soft bodies, cloth, fluid simulation, fracture, multithreaded
+//! solving, and block/soft contact solvers (stacks taller than about ten
+//! 0.5 m cubes still rock over with plain sequential impulses). Large time
 //! steps should be split by the caller (`step` clamps `dt` to 0.1 s).
 
 #![forbid(unsafe_code)]

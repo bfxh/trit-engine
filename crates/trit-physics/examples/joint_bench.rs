@@ -8,10 +8,11 @@
 //! 1. **chain** — a fixed anchor with 12 sphere links hanging from distance
 //!    joints under Earth gravity: per-step cost and rod-length drift.
 //! 2. **stack** — 8 stacked cubes on a fixed floor: per-step cost and how
-//!    far the stack slides or jitters after settling. Known limitation: the
-//!    sequential-impulse contacts have no warm starting / persistent
-//!    manifolds, so stacks taller than two cubes topple; the number reports
-//!    that honestly rather than hiding it.
+//!    far the stack slides or jitters after settling. Warm starting from the
+//!    persistent contact cache plus the nonlinear split-impulse position pass
+//!    (defaults: 16 velocity iterations) hold the 8-cube column standing; the
+//!    sequential-impulse solver still topples columns taller than about ten
+//!    0.5 m cubes, which is reported honestly rather than hidden.
 //! 3. **chain + fields** — the same chain inside a `BoxAccel` field plus a
 //!    tornado `Wind` field: the cost of sampling fields together with joints,
 //!    and whether the rods hold while the fields push the links around.

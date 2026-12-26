@@ -8,7 +8,9 @@ use crate::joint::{
     hinge_angle_of, solve_hinge_actuators, solve_joint_positions, solve_joint_velocities,
     solve_springs, Joint, JointId, JointKind, JointSettings, JointSolveState,
 };
-use crate::math::{add, cross, dot, is_finite3, length, length_sq, normalize_or, scale, sub, Vec3};
+use crate::math::{
+    add, cross, dot, is_finite3, length, length_sq, normalize_or, scale, sub, Quat, Vec3,
+};
 use crate::shape::Shape;
 
 /// Handle to a body inside a [`PhysicsWorld`]. Indices are stable; bodies are
@@ -26,7 +28,10 @@ impl BodyId {
 /// Solver tuning parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SolverConfig {
-    /// Sequential impulse iterations per step (`>= 1`).
+    /// Sequential impulse iterations per step (`>= 1`). Defaults to 16: with
+    /// warm starting and the nonlinear position pass below, 16 iterations hold
+    /// a 10-cube stack at rest; 8 iterations only hold about 6 cubes before
+    /// compression waves topple the column.
     pub velocity_iterations: usize,
     /// Position-correction iterations after integration (`0` disables the
     /// split-impulse overlap push-out).
@@ -36,6 +41,16 @@ pub struct SolverConfig {
     pub position_correction: f64,
     /// Penetration tolerated before position correction pushes bodies apart.
     pub penetration_slop: f64,
+    /// Contact warm starting (on by default). The solver caches every contact
+    /// point's accumulated normal and friction impulses in body-local space
+    /// and, when the same pair touches again at (nearly) the same local
+    /// anchors on the next step, re-applies those impulses before the
+    /// iteration loop so the iterative solver starts from last step's answer.
+    /// Without it resting stacks only converge to a roughly correct contact
+    /// force, jitter between steps and topple once they are more than two
+    /// cubes tall. Set to `false` to rebuild every contact's impulse from
+    /// zero each step (the pre-warm-start behaviour).
+    pub warm_start: bool,
     /// Approach speed (m/s) below which restitution is ignored.
     pub restitution_threshold: f64,
     /// Continuous collision detection (CCD) by adaptive temporal
@@ -76,10 +91,11 @@ pub struct SolverConfig {
 impl Default for SolverConfig {
     fn default() -> Self {
         Self {
-            velocity_iterations: 8,
+            velocity_iterations: 16,
             position_iterations: 2,
             position_correction: 0.4,
             penetration_slop: 0.005,
+            warm_start: true,
             restitution_threshold: 1.0,
             ccd: false,
             ccd_max_substeps: 8,
@@ -144,6 +160,12 @@ struct SolverPoint {
     tangent: [Vec3; 2],
     r_a: Vec3,
     r_b: Vec3,
+    /// Position-solver anchors in each body's local frame. A's anchor is the
+    /// contact point; B's anchor is shifted `penetration` along -normal so the
+    /// anchor separation starts at exactly -penetration. The position solver
+    /// re-derives world anchors from the current poses each iteration.
+    local_a: Vec3,
+    local_b: Vec3,
     normal_impulse: f64,
     tangent_impulse: [f64; 2],
     restitution_bias: f64,
@@ -154,6 +176,26 @@ struct SolverManifold {
     b: usize,
     friction: f64,
     points: Vec<SolverPoint>,
+}
+
+/// One contact point's accumulated impulses from the previous step, stored as
+/// body-local anchors so it can be matched again after the bodies moved and
+/// rotated.
+#[derive(Clone, Copy, Debug)]
+struct CachedContactPoint {
+    local_a: Vec3,
+    local_b: Vec3,
+    normal_impulse: f64,
+    tangent_impulse: [f64; 2],
+}
+
+/// Cached impulses for one body pair's contact manifold (ascending pair order,
+/// rebuilt every step from the solved manifolds).
+#[derive(Clone, Debug)]
+struct CachedManifold {
+    a: usize,
+    b: usize,
+    points: Vec<CachedContactPoint>,
 }
 
 /// Deterministic 3D rigid-body world.
@@ -175,6 +217,9 @@ pub struct PhysicsWorld {
     broken: Vec<Joint>,
     config: SolverConfig,
     contacts: Vec<ContactManifold>,
+    /// Contact impulses of the previous step, used to warm-start the solver
+    /// when [`SolverConfig::warm_start`] is on.
+    contact_cache: Vec<CachedManifold>,
     step_index: u64,
 }
 
@@ -193,6 +238,7 @@ impl PhysicsWorld {
             broken: Vec::new(),
             config: SolverConfig::default(),
             contacts: Vec::new(),
+            contact_cache: Vec::new(),
             step_index: 0,
         }
     }
@@ -666,6 +712,12 @@ impl PhysicsWorld {
         if self.config.sleep {
             self.wake_contact_islands(&manifolds);
         }
+        // 3c. Warm start: re-apply the impulses cached for the same local
+        //     contact anchors on the previous step, so the iteration loop
+        //     starts from last step's answer instead of from zero.
+        if self.config.warm_start {
+            warm_start_manifolds(&mut self.bodies, &mut manifolds, &self.contact_cache);
+        }
 
         // 4. Sequential impulse solver: contacts first, then joints in
         //    insertion order, repeated for every velocity iteration.
@@ -704,56 +756,46 @@ impl PhysicsWorld {
             })
             .collect();
 
+        // 5b. Cache this step's solved impulses for the next step's warm
+        //     start (body-local anchors were stored at contact detection).
+        if self.config.warm_start {
+            self.contact_cache = manifolds
+                .iter()
+                .map(|manifold| CachedManifold {
+                    a: manifold.a,
+                    b: manifold.b,
+                    points: manifold
+                        .points
+                        .iter()
+                        .map(|point| CachedContactPoint {
+                            local_a: point.local_a,
+                            local_b: point.local_b,
+                            normal_impulse: point.normal_impulse,
+                            tangent_impulse: point.tangent_impulse,
+                        })
+                        .collect(),
+                })
+                .collect();
+        } else {
+            self.contact_cache.clear();
+        }
+
         // 6. Integrate positions and orientations with solved velocities.
         for body in &mut self.bodies {
             body.integrate_position(dt);
         }
 
         // 7. Split-impulse position correction: push remaining overlap out
-        //    without injecting energy into linear/angular velocities.
+        //    without touching linear/angular velocities. Contact points are
+        //    re-measured from the current poses each iteration (nonlinear
+        //    Gauss-Seidel) and pushed with the full linear + angular effective
+        //    mass, like the joint position pass below.
         let position_iterations = self.config.position_iterations;
         let correction = self.config.position_correction.clamp(0.0, 1.0);
         let slop = self.config.penetration_slop.max(0.0);
         if correction > 0.0 {
             for _ in 0..position_iterations {
-                for manifold in &mut manifolds {
-                    let mut a = self.bodies[manifold.a];
-                    let mut b = self.bodies[manifold.b];
-                    let inv_sum = a.inv_mass + b.inv_mass;
-                    if inv_sum <= 0.0 {
-                        continue;
-                    }
-                    // One push per manifold per iteration: moving the pair
-                    // for every contact point in turn overshoots a face
-                    // contact by its point count and shakes resting stacks
-                    // apart. Use the deepest point and relax all penetrations
-                    // by the same amount.
-                    let deepest = manifold
-                        .points
-                        .iter()
-                        .map(|point| (point.penetration, point.normal))
-                        .max_by(|left, right| left.0.total_cmp(&right.0));
-                    let Some((penetration, normal)) = deepest else {
-                        continue;
-                    };
-                    let excess = penetration - slop;
-                    if excess <= 0.0 {
-                        continue;
-                    }
-                    let push = excess * correction / inv_sum;
-                    if a.is_dynamic() {
-                        a.position = sub(a.position, scale(normal, push * a.inv_mass));
-                    }
-                    if b.is_dynamic() {
-                        b.position = add(b.position, scale(normal, push * b.inv_mass));
-                    }
-                    let applied = excess * correction;
-                    for point in &mut manifold.points {
-                        point.penetration = (point.penetration - applied).max(0.0);
-                    }
-                    self.bodies[manifold.a] = a;
-                    self.bodies[manifold.b] = b;
-                }
+                solve_contact_positions(&mut self.bodies, &manifolds, correction, slop);
                 if !self.joints.is_empty() {
                     solve_joint_positions(
                         &mut self.bodies,
@@ -854,12 +896,22 @@ impl PhysicsWorld {
                 let friction = (a.friction * b.friction).sqrt();
                 let restitution = a.restitution.max(b.restitution);
                 let threshold = self.config.restitution_threshold;
+                let inv_a = a.rotation.conjugate();
+                let inv_b = b.rotation.conjugate();
                 let points: Vec<SolverPoint> = candidates
                     .into_iter()
                     .map(|candidate| {
                         let normal = normalize_or(candidate.normal, [0.0, 1.0, 0.0]);
                         let r_a = sub(candidate.point, a.position);
                         let r_b = sub(candidate.point, b.position);
+                        let penetration = candidate.penetration.max(0.0);
+                        // Position-solver anchors: A's anchor is the contact point
+                        // itself, B's anchor sits `penetration` along -normal from
+                        // it, so the anchor separation at detection is exactly
+                        // -penetration (a single shared point would make it zero
+                        // and the position pass would have nothing to push out).
+                        let b_anchor = sub(candidate.point, scale(normal, penetration));
+                        let r_b_anchor = sub(b_anchor, b.position);
                         let tangent = tangent_basis(normal);
                         let vn0 = dot(relative_velocity(a, b, r_a, r_b), normal);
                         let restitution_bias = if vn0 < -threshold {
@@ -869,11 +921,13 @@ impl PhysicsWorld {
                         };
                         SolverPoint {
                             position: candidate.point,
-                            penetration: candidate.penetration.max(0.0),
+                            penetration,
                             normal,
                             tangent,
                             r_a,
                             r_b,
+                            local_a: inv_a.rotate(r_a),
+                            local_b: inv_b.rotate(r_b_anchor),
                             normal_impulse: 0.0,
                             tangent_impulse: [0.0; 2],
                             restitution_bias,
@@ -998,6 +1052,159 @@ fn apply_impulse_pair(a: &mut RigidBody, b: &mut RigidBody, r_a: Vec3, r_b: Vec3
         b.linear_velocity = add(b.linear_velocity, scale(impulse, b.inv_mass));
         let torque = cross(r_b, impulse);
         b.angular_velocity = add(b.angular_velocity, b.inv_inertia_world(torque));
+    }
+}
+
+/// Local-anchor distance (metres) within which a regenerated contact point
+/// counts as the same contact as a cached point from the previous step.
+/// Face manifolds regenerate at the same local corners (so the match is exact
+/// to rounding); 2 cm tolerates small clipping changes without letting
+/// distinct corners of a small box borrow each other's impulse.
+const CONTACT_MATCH_DISTANCE: f64 = 0.02;
+
+/// Warm-start every manifold whose body pair also touched on the previous
+/// step: match each new point to the cached point with the nearest
+/// body-local anchors on both bodies, seed its accumulated impulses from the
+/// cache and apply them to the bodies. The iteration loop then adds its
+/// corrections on top, so the solver starts from last step's answer. Points
+/// without a match start at zero as before.
+fn warm_start_manifolds(
+    bodies: &mut [RigidBody],
+    manifolds: &mut [SolverManifold],
+    cache: &[CachedManifold],
+) {
+    if cache.is_empty() {
+        return;
+    }
+    let limit_sq = CONTACT_MATCH_DISTANCE * CONTACT_MATCH_DISTANCE;
+    for manifold in manifolds.iter_mut() {
+        let Some(cached) = cache
+            .iter()
+            .find(|entry| entry.a == manifold.a && entry.b == manifold.b)
+        else {
+            continue;
+        };
+        // Each new point already carries its body-local anchors; match it to
+        // the cached point nearest in local space (first minimum wins, so the
+        // result does not depend on iteration order).
+        let matches: Vec<Option<(f64, [f64; 2])>> = manifold
+            .points
+            .iter()
+            .map(|point| {
+                let local_a = point.local_a;
+                let local_b = point.local_b;
+                let mut best: Option<(f64, &CachedContactPoint)> = None;
+                for old in &cached.points {
+                    let da = sub(local_a, old.local_a);
+                    let db = sub(local_b, old.local_b);
+                    if dot(da, da) >= limit_sq || dot(db, db) >= limit_sq {
+                        continue;
+                    }
+                    let d2 = dot(da, da) + dot(db, db);
+                    if best.is_none_or(|(best_d2, _)| d2 < best_d2) {
+                        best = Some((d2, old));
+                    }
+                }
+                best.map(|(_, old)| (old.normal_impulse.max(0.0), old.tangent_impulse))
+            })
+            .collect();
+        for (point, matched) in manifold.points.iter_mut().zip(matches) {
+            let Some((normal_impulse, tangent_impulse)) = matched else {
+                continue;
+            };
+            if !normal_impulse.is_finite() {
+                continue;
+            }
+            let max_friction = manifold.friction * normal_impulse;
+            let mut clamped = [0.0; 2];
+            for (index, value) in tangent_impulse.into_iter().enumerate() {
+                if value.is_finite() {
+                    clamped[index] = value.clamp(-max_friction, max_friction);
+                }
+            }
+            point.normal_impulse = normal_impulse;
+            point.tangent_impulse = clamped;
+            let mut impulse = scale(point.normal, normal_impulse);
+            for (index, tangent) in point.tangent.into_iter().enumerate() {
+                impulse = add(impulse, scale(tangent, clamped[index]));
+            }
+            // `a < b` for every manifold (ascending pair order), so the two
+            // bodies come from disjoint halves of the slice.
+            let (left, right) = bodies.split_at_mut(manifold.b);
+            apply_impulse_pair(
+                &mut left[manifold.a],
+                &mut right[0],
+                point.r_a,
+                point.r_b,
+                impulse,
+            );
+        }
+    }
+}
+
+/// Position-only impulse at a contact arm: shifts the centre and rotates the
+/// body to close penetration, never touching velocities (split impulse).
+fn apply_position_impulse(body: &mut RigidBody, r: Vec3, impulse: Vec3, sign: f64) {
+    if !body.is_dynamic() {
+        return;
+    }
+    let scaled = scale(impulse, sign);
+    body.position = add(body.position, scale(scaled, body.inv_mass));
+    let delta_angle = body.inv_inertia_world(cross(r, scaled));
+    let angle = length(delta_angle);
+    if angle.is_finite() && angle >= 1.0e-12 {
+        let axis = scale(delta_angle, 1.0 / angle);
+        body.rotation = Quat::from_axis_angle(axis, angle)
+            .compose(body.rotation)
+            .normalized();
+    }
+}
+
+/// Nonlinear Gauss-Seidel position pass over the contact manifolds.
+///
+/// Each point's penetration is re-derived from the bodies' current poses
+/// (local anchors rotated by the current orientations), so rotations produced
+/// by earlier pushes are accounted for instead of re-using the detection-time
+/// depth. The push uses the full point effective mass along the normal (linear
+/// plus angular response) scaled by `correction`, leaving `slop` untouched.
+/// Velocities are not modified.
+fn solve_contact_positions(
+    bodies: &mut [RigidBody],
+    manifolds: &[SolverManifold],
+    correction: f64,
+    slop: f64,
+) {
+    for manifold in manifolds {
+        // `a < b` for every manifold (ascending pair order).
+        let (left, right) = bodies.split_at_mut(manifold.b);
+        let a = &mut left[manifold.a];
+        let b = &mut right[0];
+        if !a.is_dynamic() && !b.is_dynamic() {
+            continue;
+        }
+        for point in &manifold.points {
+            let r_a = a.rotation.rotate(point.local_a);
+            let r_b = b.rotation.rotate(point.local_b);
+            let separation = dot(
+                sub(add(b.position, r_b), add(a.position, r_a)),
+                point.normal,
+            );
+            let excess = -separation - slop;
+            if excess <= 0.0 {
+                continue;
+            }
+            let k = effective_mass(a, b, r_a, r_b, point.normal);
+            if !k.is_finite() || k <= 0.0 {
+                continue;
+            }
+            let lambda = excess * correction / k;
+            if !lambda.is_finite() {
+                continue;
+            }
+            let impulse = scale(point.normal, lambda);
+            apply_position_impulse(a, r_a, impulse, -1.0);
+            apply_position_impulse(b, r_b, impulse, 1.0);
+        }
     }
 }
 
