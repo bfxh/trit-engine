@@ -1,0 +1,412 @@
+//! Triggers and body lifecycle: spawn, despawn, filters, velocities, shape changes.
+//!
+//! Split out of `lib.rs` in round 106; `impl World` blocks merge, callers are unchanged.
+
+use super::*;
+
+impl World {
+    /// Add a non-solid trigger volume to `zone` (created on demand).
+    ///
+    /// The volume never blocks anything; it only makes [`World::tick`] compare
+    /// the bodies inside it against the previous tick and emit
+    /// [`TriggerEvent`]s for the difference.
+    pub fn add_trigger(&mut self, zone: u64, aabb: Aabb) -> u64 {
+        self.zone_mut(zone);
+        let id = self.next_trigger;
+        self.next_trigger += 1;
+        self.triggers.push(Trigger { id, zone, aabb });
+        self.trigger_inside.insert(id, Vec::new());
+        id
+    }
+
+    /// Remove a trigger. It reports no exits; the caller asked for it to be gone.
+    pub fn remove_trigger(&mut self, id: u64) -> bool {
+        let Some(index) = self.triggers.iter().position(|trigger| trigger.id == id) else {
+            return false;
+        };
+        self.triggers.remove(index);
+        self.trigger_inside.remove(&id);
+        true
+    }
+
+    /// Every trigger, in creation order.
+    pub fn triggers(&self) -> &[Trigger] {
+        &self.triggers
+    }
+
+    /// The trigger with `id`, if it exists.
+    pub fn trigger(&self, id: u64) -> Option<&Trigger> {
+        self.triggers.iter().find(|trigger| trigger.id == id)
+    }
+
+    /// Bodies inside `id` after the last tick, sorted by id.
+    ///
+    /// `None` means no such trigger. This is the state *after* the events of the
+    /// last tick were computed, so an `Enter` event's body is already in here.
+    pub fn trigger_bodies(&self, id: u64) -> Option<&[u64]> {
+        self.trigger_inside.get(&id).map(Vec::as_slice)
+    }
+
+    /// Crossings produced by the most recent [`World::tick`].
+    ///
+    /// Events are not drained by reading them: a frame that runs no tick keeps
+    /// the previous tick's events, and a caller that reads twice sees the same
+    /// slice. Order is trigger creation order, then body id.
+    pub fn trigger_events(&self) -> &[TriggerEvent] {
+        &self.trigger_events
+    }
+
+    /// Spawn a body in `zone` and get its id. Reacts to every layer.
+    pub fn spawn(&mut self, zone: u64, body: Aabb, velocity_mm_s: [i64; 3], mass: u32) -> u64 {
+        self.spawn_filtered(zone, body, velocity_mm_s, mass, LAYER_DEFAULT, u16::MAX)
+    }
+
+    /// Spawn a body on an explicit layer and mask.
+    ///
+    /// A pair reacts only when each side's mask contains the other's layer, so a
+    /// bullet that should pass a wall still has to be on a layer the wall has in
+    /// its mask — otherwise the wall's answer alone decides.
+    pub fn spawn_filtered(
+        &mut self,
+        zone: u64,
+        body: Aabb,
+        velocity_mm_s: [i64; 3],
+        mass: u32,
+        layer: u16,
+        mask: u16,
+    ) -> u64 {
+        self.spawn_filtered_asset(zone, body, velocity_mm_s, mass, layer, mask, 0)
+    }
+
+    /// [`World::spawn_filtered`] with an asset id for the renderer.
+    ///
+    /// `0` means "no package asset"; the frame's default is used. The world does
+    /// not resolve the id: [`crate::LevelPack`] owns the id -> path table.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_filtered_asset(
+        &mut self,
+        zone: u64,
+        body: Aabb,
+        velocity_mm_s: [i64; 3],
+        mass: u32,
+        layer: u16,
+        mask: u16,
+        asset: u64,
+    ) -> u64 {
+        // Ids are world-wide, not per zone: two zones both holding "body 1" would
+        // collide the moment a frame draws both.
+        let id = self.next_body;
+        self.next_body += 1;
+        {
+            let zone = self.zone_mut(zone);
+            let center = body.center();
+            let half = [body.half(0), body.half(1), body.half(2)];
+            zone.bodies.push(Body {
+                id,
+                half_mm: half,
+                center_mm: center,
+                prev_center_mm: center,
+                velocity_mm_s,
+                orientation_q30: IDENTITY_ORIENTATION_Q30,
+                prev_orientation_q30: IDENTITY_ORIENTATION_Q30,
+                angular_velocity_mrad_s: [0; 3],
+                support_velocity_mm_s: [0; 3],
+                mass,
+                layer,
+                mask,
+                stuck_ticks: 0,
+                shape: Shape::Box,
+                asset,
+            });
+            zone.grid.insert(body);
+            id
+        };
+        self.sim
+            .space_mut(zone)
+            .add_body_mass(id, body, velocity_mm_s, mass);
+        self.sim.space_mut(zone).set_body_filter(id, layer, mask);
+        id
+    }
+
+    /// Spawn a vertical capsule in `zone`.
+    ///
+    /// `center` is the capsule's centre (not its feet); `capsule.half_extents()`
+    /// becomes `Body::half_mm`, so every existing AABB consumer still sees a
+    /// correct bounding box while the solver uses the rounded shape.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_capsule_filtered_asset(
+        &mut self,
+        zone: u64,
+        center: [i64; 3],
+        capsule: Capsule,
+        velocity_mm_s: [i64; 3],
+        mass: u32,
+        layer: u16,
+        mask: u16,
+        asset: u64,
+    ) -> u64 {
+        let id = self.next_body;
+        self.next_body += 1;
+        let aabb = capsule.aabb(center);
+        {
+            let zone = self.zone_mut(zone);
+            zone.bodies.push(Body {
+                id,
+                half_mm: capsule.half_extents(),
+                center_mm: center,
+                prev_center_mm: center,
+                velocity_mm_s,
+                orientation_q30: IDENTITY_ORIENTATION_Q30,
+                prev_orientation_q30: IDENTITY_ORIENTATION_Q30,
+                angular_velocity_mrad_s: [0; 3],
+                support_velocity_mm_s: [0; 3],
+                mass,
+                layer,
+                mask,
+                stuck_ticks: 0,
+                shape: Shape::Capsule(capsule),
+                asset,
+            });
+            zone.grid.insert(aabb);
+        }
+        self.sim
+            .space_mut(zone)
+            .add_capsule_mass(id, center, capsule, velocity_mm_s, mass);
+        self.sim.space_mut(zone).set_body_filter(id, layer, mask);
+        id
+    }
+
+    /// [`World::spawn_capsule_filtered_asset`] with no package asset.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_capsule_filtered(
+        &mut self,
+        zone: u64,
+        center: [i64; 3],
+        capsule: Capsule,
+        velocity_mm_s: [i64; 3],
+        mass: u32,
+        layer: u16,
+        mask: u16,
+    ) -> u64 {
+        self.spawn_capsule_filtered_asset(
+            zone,
+            center,
+            capsule,
+            velocity_mm_s,
+            mass,
+            layer,
+            mask,
+            0,
+        )
+    }
+
+    /// Remove a body from a zone.
+    pub fn despawn(&mut self, zone: u64, id: u64) -> bool {
+        let removed = {
+            let Some(zone) = self.zones.iter_mut().find(|z| z.id == zone) else {
+                return false;
+            };
+            let before = zone.bodies.len();
+            zone.bodies.retain(|body| body.id != id);
+            zone.bodies.len() != before
+        };
+        if !removed {
+            return false;
+        }
+        self.sim.space_mut(zone).remove_body(id);
+        // Queries read the body grid; leaving the dead box there would hand out
+        // an index that no longer exists until the next tick rebuild.
+        self.rebuild_body_grid(zone);
+        true
+    }
+
+    fn rebuild_body_grid(&mut self, zone: u64) {
+        if let Some(zone) = self.zones.iter_mut().find(|z| z.id == zone) {
+            zone.grid.clear();
+            for body in &zone.bodies {
+                zone.grid.insert(body.aabb());
+            }
+        }
+    }
+
+    /// Change which layers a body is and reacts to; next tick onwards.
+    pub fn set_body_filter(&mut self, zone: u64, id: u64, layer: u16, mask: u16) -> bool {
+        let found = {
+            let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == zone) else {
+                return false;
+            };
+            let Some(body) = zone_ref.bodies.iter_mut().find(|body| body.id == id) else {
+                return false;
+            };
+            body.layer = layer;
+            body.mask = mask;
+            true
+        };
+        if found {
+            self.sim.space_mut(zone).set_body_filter(id, layer, mask);
+        }
+        found
+    }
+
+    /// Change which package asset a body draws with (`0` = frame default).
+    pub fn set_body_asset(&mut self, zone: u64, id: u64, asset: u64) -> bool {
+        let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == zone) else {
+            return false;
+        };
+        let Some(body) = zone_ref.bodies.iter_mut().find(|body| body.id == id) else {
+            return false;
+        };
+        body.asset = asset;
+        true
+    }
+
+    /// Change which layers a static box is and reacts to; next tick onwards.
+    pub fn set_static_filter(&mut self, zone: u64, id: u64, layer: u16, mask: u16) -> bool {
+        let found = {
+            let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == zone) else {
+                return false;
+            };
+            let Some(index) = zone_ref.statics.iter().position(|wall| wall.id() == id) else {
+                return false;
+            };
+            let previous = zone_ref.statics[index];
+            zone_ref.statics[index] = previous.with_filter(layer, mask);
+            true
+        };
+        if found {
+            self.sim.space_mut(zone).set_static_filter(id, layer, mask);
+        }
+        found
+    }
+
+    /// Set a body's velocity by id.
+    pub fn set_velocity(&mut self, zone: u64, id: u64, velocity_mm_s: [i64; 3]) -> bool {
+        let found = {
+            let Some(zone) = self.zones.iter_mut().find(|z| z.id == zone) else {
+                return false;
+            };
+            match zone.bodies.iter_mut().find(|body| body.id == id) {
+                Some(body) => {
+                    body.velocity_mm_s = velocity_mm_s;
+                    true
+                }
+                None => false,
+            }
+        };
+        found && self.sim.space_mut(zone).set_velocity(id, velocity_mm_s)
+    }
+
+    /// Set a sphere's angular velocity, milliradians per second, world axes.
+    ///
+    /// Returns `false` for a missing body or a shape whose collider would
+    /// change under rotation (a box or a capsule with a non-zero segment).
+    /// Values are clamped to [`MAX_BODY_SPIN_MRAD_S`] per component. While the
+    /// sphere is supported, the kinematic rolling rule overwrites this on the
+    /// next tick; in free flight the value persists.
+    pub fn set_body_spin(&mut self, zone: u64, id: u64, spin_mrad_s: [i64; 3]) -> bool {
+        let spin =
+            spin_mrad_s.map(|value| value.clamp(-MAX_BODY_SPIN_MRAD_S, MAX_BODY_SPIN_MRAD_S));
+        let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == zone) else {
+            return false;
+        };
+        let Some(body) = zone_ref.bodies.iter_mut().find(|body| body.id == id) else {
+            return false;
+        };
+        if !body.is_sphere() {
+            return false;
+        }
+        body.angular_velocity_mrad_s = spin;
+        true
+    }
+
+    /// A sphere's current spin, or `None` for a non-sphere or missing body.
+    pub fn body_spin(&self, zone: u64, id: u64) -> Option<[i64; 3]> {
+        self.zone(zone)
+            .and_then(|zone| zone.body(id))
+            .filter(|body| body.is_sphere())
+            .map(|body| body.angular_velocity_mrad_s)
+    }
+
+    /// Move a body to a new centre and forget the old one.
+    ///
+    /// This is a teleport, not a velocity: the next [`World::tick`] starts the
+    /// body's sweep from the new box. A character controller uses it for a
+    /// step-up, where the body really has climbed onto the step.
+    pub fn teleport_body(&mut self, zone: u64, id: u64, center_mm: [i64; 3]) -> bool {
+        let (aabb, shape) = {
+            let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == zone) else {
+                return false;
+            };
+            let Some(body) = zone_ref.bodies.iter_mut().find(|body| body.id == id) else {
+                return false;
+            };
+            body.center_mm = center_mm;
+            body.prev_center_mm = center_mm;
+            body.support_velocity_mm_s = [0; 3];
+            (body.aabb(), body.shape)
+        };
+        match shape {
+            Shape::Capsule(capsule) => self
+                .sim
+                .space_mut(zone)
+                .teleport_capsule(id, center_mm, capsule),
+            Shape::Box => self.sim.space_mut(zone).teleport_body(id, aabb),
+        }
+    }
+
+    /// Change a body's half extents while keeping its feet at the same height.
+    ///
+    /// Used by crouch / stand: the centre moves down or up by the change in
+    /// height, so the contact with the floor is preserved. Returns `false` for a
+    /// missing body or a negative extent.
+    pub fn set_body_half_keep_feet(&mut self, zone: u64, id: u64, half_mm: [i64; 3]) -> bool {
+        if half_mm.iter().any(|extent| *extent < 0) {
+            return false;
+        }
+        self.set_body_shape_keep_feet(zone, id, Shape::Box, half_mm)
+    }
+
+    /// Change a body's capsule while keeping its feet at the same height.
+    pub fn set_body_capsule_keep_feet(&mut self, zone: u64, id: u64, capsule: Capsule) -> bool {
+        self.set_body_shape_keep_feet(zone, id, Shape::Capsule(capsule), capsule.half_extents())
+    }
+
+    fn set_body_shape_keep_feet(
+        &mut self,
+        zone: u64,
+        id: u64,
+        shape: Shape,
+        half_mm: [i64; 3],
+    ) -> bool {
+        if half_mm.iter().any(|extent| *extent < 0) {
+            return false;
+        }
+        let (aabb, center) = {
+            let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == zone) else {
+                return false;
+            };
+            let Some(body) = zone_ref.bodies.iter_mut().find(|body| body.id == id) else {
+                return false;
+            };
+            let feet = body.center_mm[1] - body.half_mm[1];
+            body.shape = shape;
+            body.half_mm = half_mm;
+            body.center_mm[1] = feet + half_mm[1];
+            body.prev_center_mm = body.center_mm;
+            body.support_velocity_mm_s = [0; 3];
+            if !matches!(shape, Shape::Capsule(capsule) if capsule.half_height_mm == 0) {
+                body.orientation_q30 = IDENTITY_ORIENTATION_Q30;
+                body.prev_orientation_q30 = IDENTITY_ORIENTATION_Q30;
+                body.angular_velocity_mrad_s = [0; 3];
+            }
+            (body.aabb(), body.center_mm)
+        };
+        match shape {
+            Shape::Capsule(capsule) => self
+                .sim
+                .space_mut(zone)
+                .teleport_capsule(id, center, capsule),
+            Shape::Box => self.sim.space_mut(zone).teleport_body(id, aabb),
+        }
+    }
+}
