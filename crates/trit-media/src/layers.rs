@@ -22,10 +22,11 @@ const MAX_MASK_CACHE: usize = 16;
 const MAX_GROUP_CACHE: usize = 8;
 
 /// Layer blend mode applied when compositing onto the layers below.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlendMode {
     /// Standard source-over blending.
+    #[default]
     Normal,
     /// Multiply backdrop and source (`Cb * Cs`).
     Multiply,
@@ -39,12 +40,6 @@ pub enum BlendMode {
     Lighten,
     /// Additive blend clamped to 1 (linear dodge).
     Add,
-}
-
-impl Default for BlendMode {
-    fn default() -> Self {
-        Self::Normal
-    }
 }
 
 impl BlendMode {
@@ -195,10 +190,11 @@ impl MaskStroke {
 
 /// Shape of a per-layer mask. Mask coordinates are normalized canvas
 /// coordinates: `(0, 0)` top-left, `(1, 1)` bottom-right.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MaskKind {
     /// No mask (full visibility).
+    #[default]
     None,
     /// Linear gradient along `angle_deg` (`0` = left to right, `90` = top to
     /// bottom). `start` / `end` are normalized positions along the axis; a
@@ -267,12 +263,6 @@ fn default_feather() -> f32 {
 }
 fn default_lasso_feather() -> f32 {
     0.15
-}
-
-impl Default for MaskKind {
-    fn default() -> Self {
-        Self::None
-    }
 }
 
 impl MaskKind {

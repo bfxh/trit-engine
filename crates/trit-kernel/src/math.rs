@@ -78,7 +78,11 @@ fn round_to_i64(value: f64) -> Option<i64> {
         return None;
     }
     let rounded = value.round();
-    if !(i64::MIN as f64..=i64::MAX as f64).contains(&rounded) {
+    // `i64::MAX as f64` rounds *up* to 2^63, so the range `..=i64::MAX as f64`
+    // admits 2^63 itself and `as i64` would silently saturate it to `i64::MAX`.
+    // Use the exact half-open interval [-2^63, 2^63) instead.
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    if !(-LIMIT..LIMIT).contains(&rounded) {
         return None;
     }
     Some(rounded as i64)
@@ -100,22 +104,39 @@ impl Quat {
         w: 1.0,
     };
 
+    /// Build a rotation from an axis and angle. Invalid input (zero-length or
+    /// non-finite axis, non-finite angle) collapses to [`Quat::IDENTITY`] for
+    /// ergonomics; call [`Quat::try_from_axis_angle`] when the caller must
+    /// reject bad data explicitly.
     pub fn from_axis_angle(axis: [f64; 3], angle: f64) -> Self {
-        let [x, y, z] = axis;
-        let axis_len = (x * x + y * y + z * z).sqrt();
-        if !axis_len.is_finite() || axis_len <= f64::EPSILON || !angle.is_finite() {
-            return Self::IDENTITY;
-        }
+        Self::try_from_axis_angle(axis, angle).unwrap_or(Self::IDENTITY)
+    }
 
+    /// Fallible constructor: `None` when the axis has no usable direction or
+    /// the angle is not finite.
+    pub fn try_from_axis_angle(axis: [f64; 3], angle: f64) -> Option<Self> {
+        let [x, y, z] = axis;
+        let axis_len_sq = x * x + y * y + z * z;
+        if !axis_len_sq.is_finite() || !angle.is_finite() {
+            return None;
+        }
+        let axis_len = axis_len_sq.sqrt();
+        // Same threshold the infallible constructor always used: sub-epsilon
+        // axes have no usable direction.
+        if axis_len <= f64::EPSILON {
+            return None;
+        }
         let (sin_half, cos_half) = (angle * 0.5).sin_cos();
         let scale = sin_half / axis_len;
-        Self {
-            x: x * scale,
-            y: y * scale,
-            z: z * scale,
-            w: cos_half,
-        }
-        .normalize()
+        Some(
+            Self {
+                x: x * scale,
+                y: y * scale,
+                z: z * scale,
+                w: cos_half,
+            }
+            .normalize(),
+        )
     }
 
     pub fn norm_sq(self) -> f64 {
@@ -325,5 +346,41 @@ mod tests {
         let transform = FrameTransform::new(Vec3Mm::ZERO, rotation);
         assert!(!transform.is_finite());
         assert_eq!(transform.compose(FrameTransform::IDENTITY), None);
+    }
+
+    #[test]
+    fn from_f64_rounded_rejects_two_to_the_sixty_three() {
+        // `i64::MAX as f64` rounds up to 2^63, which is one past the largest
+        // representable millimetre value. It must be rejected, not saturated.
+        const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+        assert_eq!(Vec3Mm::from_f64_rounded([TWO_POW_63, 0.0, 0.0]), None);
+        assert_eq!(Vec3Mm::from_f64_rounded([i64::MAX as f64, 0.0, 0.0]), None);
+        assert_eq!(Vec3Mm::from_f64_rounded([f64::INFINITY, 0.0, 0.0]), None);
+
+        // The largest f64 strictly below 2^63 is representable as an i64.
+        let below = TWO_POW_63 - 1024.0;
+        assert_eq!(
+            Vec3Mm::from_f64_rounded([below, 0.0, 0.0]),
+            Some(Vec3Mm::new(below as i64, 0, 0))
+        );
+        // -2^63 itself is exactly i64::MIN and stays valid.
+        assert_eq!(
+            Vec3Mm::from_f64_rounded([-TWO_POW_63, 0.0, 0.0]),
+            Some(Vec3Mm::new(i64::MIN, 0, 0))
+        );
+    }
+
+    #[test]
+    fn fallible_axis_angle_reports_bad_input() {
+        assert!(Quat::try_from_axis_angle([0.0, 0.0, 0.0], 1.0).is_none());
+        assert!(Quat::try_from_axis_angle([0.0, 0.0, 1.0], f64::NAN).is_none());
+        assert!(Quat::try_from_axis_angle([f64::NAN, 0.0, 1.0], 1.0).is_none());
+        assert_eq!(Quat::from_axis_angle([0.0, 0.0, 0.0], 1.0), Quat::IDENTITY);
+        let quarter_turn =
+            Quat::try_from_axis_angle([0.0, 0.0, 2.0], std::f64::consts::FRAC_PI_2).unwrap();
+        let rotated = quarter_turn.rotate_vec3([1.0, 0.0, 0.0]);
+        assert_close(rotated[0], 0.0);
+        assert_close(rotated[1], 1.0);
+        assert_close(rotated[2], 0.0);
     }
 }
