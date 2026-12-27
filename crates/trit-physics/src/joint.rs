@@ -596,7 +596,11 @@ pub(crate) fn solve_joint_velocities(
                     if !k.is_finite() || k < MIN_K {
                         continue;
                     }
-                    let bias = clamp_scalar(-bias_factor * row, MAX_BIAS_SPEED);
+                    // `error = axis_a × axis_b ≈ θ` (B relative to A). With
+                    // `row = error·tangent` and `row_speed = Δω·tangent`, a
+                    // positive impulse along `tangent` raises `row_speed` and
+                    // therefore `row`, so the Baumgarte target is `+β·row`.
+                    let bias = clamp_scalar(bias_factor * row, MAX_BIAS_SPEED);
                     let lambda = -(row_speed + bias) / k;
                     if !lambda.is_finite() {
                         continue;

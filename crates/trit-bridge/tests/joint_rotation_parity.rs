@@ -172,6 +172,71 @@ fn hinge_joint_keeps_anchor_coincident_in_both_layers() {
 }
 
 #[test]
+fn hinge_axis_alignment_matches_between_layers() {
+    let mut world = World::new(2_000);
+    let anchor = world.spawn(ZONE, cube([0, 0, 0], 50), [0; 3], 0);
+    let bob = world.spawn(ZONE, cube([0, 0, 0], 100), [0; 3], 2);
+    assert!(world
+        .add_joint(
+            ZONE,
+            anchor,
+            bob,
+            JointKind::Hinge {
+                anchor_a_mm: [0; 3],
+                anchor_b_mm: [0; 3],
+                axis_a_micro: [0, 1_000_000, 0],
+                axis_b_micro: [0, 1_000_000, 0],
+            },
+        )
+        .is_some());
+    let half = 0.1_f64;
+    let tilt = [
+        (half.sin() * 1_073_741_824.0).round() as i32,
+        0,
+        0,
+        (half.cos() * 1_073_741_824.0).round() as i32,
+    ];
+    assert!(world.set_body_orientation_q30(ZONE, bob, tilt));
+    assert!(world.set_body_spin(ZONE, bob, [1_200, 0, -600]));
+
+    let (mut physics, bodies) = mirror(&world);
+    let pbob = physics_body_id(&bodies, bob);
+    physics.body_mut(pbob).set_rotation(quat_from_q30(tilt));
+    for _ in 0..15 {
+        world.tick(DT_NS);
+        physics.step(DT);
+    }
+
+    let wb = world.zone(ZONE).unwrap().body(bob).unwrap();
+    let pb = physics.body(pbob);
+    let w_axis = quat_from_q30(wb.orientation_q30).rotate([0.0, 1.0, 0.0]);
+    let p_axis = pb.rotation().rotate([0.0, 1.0, 0.0]);
+    let axis_dot = w_axis[0] * p_axis[0] + w_axis[1] * p_axis[1] + w_axis[2] * p_axis[2];
+    let w_spin = wb.angular_velocity_mrad_s.map(|v| v as f64 / 1_000.0);
+    let p_spin = pb.angular_velocity();
+    println!("hinge axis: world={w_axis:?} spin={w_spin:?}; physics={p_axis:?} spin={p_spin:?}");
+    assert!(
+        w_axis[1] > 0.999_9 && p_axis[1] > 0.999_9,
+        "axes did not realign: world={w_axis:?} physics={p_axis:?}"
+    );
+    assert!(
+        axis_dot > 0.999_9,
+        "layers disagree on hinge axis: dot={axis_dot}"
+    );
+    for axis in [0usize, 2] {
+        assert!(
+            w_spin[axis].abs() < 0.05 && p_spin[axis].abs() < 0.05,
+            "off-axis spin survived: world={w_spin:?} physics={p_spin:?}"
+        );
+    }
+    assert!(
+        wb.center_mm.iter().all(|value| value.abs() <= 2),
+        "world hinge centre drifted: {:?}",
+        wb.center_mm
+    );
+}
+
+#[test]
 fn spring_oscillates_and_tracks_within_discrete_step_error() {
     let mut world = World::new(2_000);
     let anchor = world.spawn(ZONE, cube([0, 0, 0], 50), [0; 3], 0);

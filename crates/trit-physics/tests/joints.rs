@@ -114,6 +114,56 @@ fn hinge_keeps_anchor_and_axis_while_allowing_spin() {
 }
 
 #[test]
+fn hinge_axis_tilt_is_corrected_without_injecting_energy() {
+    let mut world = PhysicsWorld::new([0.0; 3]);
+    let post = world.add_fixed(Shape::cube(0.05), [0.0; 3]);
+    let body = world.add_body(
+        BodyDesc::dynamic(Shape::cuboid([0.1, 0.1, 0.1]))
+            .at([0.0; 3])
+            .with_mass(2.0),
+    );
+    world
+        .add_joint(
+            post,
+            body,
+            JointKind::hinge([0.0; 3], [0.0; 3], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]),
+        )
+        .expect("hinge");
+    world
+        .body_mut(body)
+        .set_rotation(Quat::from_axis_angle([1.0, 0.0, 0.0], 0.2));
+
+    // The velocity bias must ask for the spin that reduces the measured tilt
+    // (`-X` for `+X` tilt), not the one that grows it.
+    world.step(1.0 / 60.0);
+    assert!(
+        world.body(body).angular_velocity()[0] < 0.0,
+        "axis correction spins the wrong way: {:?}",
+        world.body(body).angular_velocity()
+    );
+
+    for _ in 0..30 {
+        world.step(1.0 / 60.0);
+    }
+    let body_now = world.body(body);
+    let axis = body_now.rotation().rotate([0.0, 1.0, 0.0]);
+    let spin = body_now.angular_velocity();
+    assert!(
+        axis[1] > 0.999_999,
+        "hinge axis never recovered: axis={axis:?} spin={spin:?}"
+    );
+    assert!(
+        spin[0].abs() < 0.02 && spin[2].abs() < 0.02,
+        "off-axis spin survived: {spin:?}"
+    );
+    assert!(
+        distance(body_now.position(), [0.0; 3]) < 1.0e-6,
+        "axis correction moved the common centre: {:?}",
+        body_now.position()
+    );
+}
+
+#[test]
 fn spring_relaxes_to_rest_length() {
     let mut world = PhysicsWorld::new([0.0; 3]);
     let wall = world.add_fixed(Shape::cube(0.1), [0.0, 2.0, 0.0]);

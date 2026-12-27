@@ -45,6 +45,17 @@ rational identities the integer code approximates (one truncation per division).
   - `pairOrdered` is the canonical `(min, max)` body-pair key;
     `pair_ordered_symmetric` shows the ignored-pair lookup is independent of
     argument order.
+* **Hinge axis alignment** (round 123): `error = axis_a × axis_b ≈ θ` and
+  each tangent row solves `λ = -(row_speed + β·row)·Q30/k`; the bias is
+  `+β·row`, so a positive tilt produces a restoring impulse. Split position
+  correction rotates the bodies by `+row·ka/(ka+kb)` and
+  `-row·kb/(ka+kb)`.
+  - `alignment_bias_nonneg_of_row_nonneg`: a positive tilt row asks for a
+    non-negative bias;
+  - `alignment_impulse_cancels_row_speed`: the impulse drives the post-solve
+    row speed to `-bias`, the restoring direction;
+  - `hinge_alignment_split_zeroes_row`: the inverse-inertia weighted shares
+    remove the row error exactly in the rational model.
 
 `isqrt` exactness, `i128` truncation and saturation are not modelled here; the
 Rust tests assert the integer bounds around these identities.
@@ -406,6 +417,80 @@ theorem angular_budget_positive_remaining {budget load : Rat}
   unfold angularBudgetRemaining maxQ
   simp [h]
 
+/-- Symmetric clamp to `[-maxAbs, maxAbs]`. -/
+def clampSymmetric (value maxAbs : Rat) : Rat :=
+  minQ (maxQ value (-maxAbs)) maxAbs
+
+/-- Hinge alignment Baumgarte bias for one tangent row: `clamp(factor·row)`
+with the positive sign fixed in round 123 so a positive tilt row yields a
+restoring bias. -/
+def alignmentBias (row factor maxBias : Rat) : Rat :=
+  clampSymmetric (row * factor) maxBias
+
+/-- Velocity impulse for one hinge axis-alignment row:
+`-(rowSpeed + bias)·Q30/k`. -/
+def alignmentImpulse (rowSpeed row factor q30 k maxBias : Rat) : Rat :=
+  -(rowSpeed + alignmentBias row factor maxBias) * q30 / k
+
+/-- Post-impulse row speed: `rowSpeed + impulse·k/Q30`. -/
+def applyAlignmentImpulse (rowSpeed impulse k q30 : Rat) : Rat :=
+  rowSpeed + impulse * k / q30
+
+/-- Rotation share applied to body `a` during split position correction:
+`+row·ka/(ka+kb)`. -/
+def splitShareA (row ka kb : Rat) : Rat := row * ka / (ka + kb)
+
+/-- Rotation share applied to body `b` during split position correction:
+`-row·kb/(ka+kb)`. -/
+def splitShareB (row ka kb : Rat) : Rat := -row * kb / (ka + kb)
+
+/-- A non-negative tilt row with non-negative bias factor and cap produces a
+non-negative alignment bias (hence a positive, restoring impulse direction). -/
+theorem alignment_bias_nonneg_of_row_nonneg {row factor maxBias : Rat}
+    (hrow : 0 ≤ row) (hfactor : 0 ≤ factor) (hmax : 0 ≤ maxBias) :
+    0 ≤ alignmentBias row factor maxBias := by
+  have hx_nonneg : 0 ≤ row * factor := by
+    have h := Rat.mul_nonneg hfactor hrow
+    grind
+  have hneg_nonpos : -maxBias ≤ 0 :=
+    TritEngine.Gravity.neg_nonpos_of_nonneg hmax
+  have hmaxQ : maxQ (row * factor) (-maxBias) = row * factor := by
+    unfold maxQ
+    by_cases hle : row * factor ≤ -maxBias
+    · have hge : -maxBias ≤ row * factor := Rat.le_trans hneg_nonpos hx_nonneg
+      have heq : row * factor = -maxBias := Rat.le_antisymm hle hge
+      simp [heq]
+    · simp [hle]
+  unfold alignmentBias clampSymmetric
+  rw [hmaxQ]
+  unfold minQ
+  by_cases hhi : row * factor ≤ maxBias
+  · simp [hhi, hx_nonneg]
+  · simp [hhi, hmax]
+
+/-- After an uncapped alignment impulse the row speed equals `-bias`, i.e. the
+solver asks for the spin that removes the measured tilt. -/
+theorem alignment_impulse_cancels_row_speed {rowSpeed row factor q30 k maxBias : Rat}
+    (hq : q30 ≠ 0) (hk : k ≠ 0) :
+    applyAlignmentImpulse rowSpeed
+        (alignmentImpulse rowSpeed row factor q30 k maxBias) k q30
+      = -alignmentBias row factor maxBias := by
+  unfold applyAlignmentImpulse alignmentImpulse
+  rw [Rat.div_def, Rat.div_def]
+  have hqinv : q30 * q30⁻¹ = 1 := Rat.mul_inv_cancel _ hq
+  have hkinv : k * k⁻¹ = 1 := Rat.mul_inv_cancel _ hk
+  grind
+
+/-- Split position correction with inverse-inertia shares removes the row
+error exactly: `row + share_b − share_a = 0`. -/
+theorem hinge_alignment_split_zeroes_row {row ka kb : Rat}
+    (hsum : ka + kb ≠ 0) :
+    row + splitShareB row ka kb - splitShareA row ka kb = 0 := by
+  unfold splitShareA splitShareB
+  rw [Rat.div_def, Rat.div_def]
+  have hinv : (ka + kb) * (ka + kb)⁻¹ = 1 := Rat.mul_inv_cancel _ hsum
+  grind
+
 #print axioms joint_projection_closes_gap
 #print axioms joint_projection_com
 #print axioms joint_hinge_closes_gap
@@ -435,5 +520,8 @@ theorem angular_budget_positive_remaining {budget load : Rat}
 #print axioms limit_bias_nonneg
 #print axioms angular_budget_zero_when_exhausted
 #print axioms angular_budget_positive_remaining
+#print axioms alignment_bias_nonneg_of_row_nonneg
+#print axioms alignment_impulse_cancels_row_speed
+#print axioms hinge_alignment_split_zeroes_row
 
 end TritEngine.JointKernel

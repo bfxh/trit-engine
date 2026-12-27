@@ -1184,6 +1184,134 @@ fn hinge_angle_urad_tracks_oriented_relative_rotation() {
     assert_eq!(rod.hinge_angle_urad(99), None);
 }
 
+fn rotated_body_y(q: [i32; 4]) -> [f64; 3] {
+    let scale = 1 << 30;
+    let q = q.map(|value| value as f64 / scale as f64);
+    let norm = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    let [x, y, z, w] = q.map(|value| value / norm);
+    [
+        2.0 * (x * y - w * z),
+        1.0 - 2.0 * (x * x + z * z),
+        2.0 * (w * x + y * z),
+    ]
+}
+
+#[test]
+fn hinge_axes_stay_parallel_after_tilt_and_off_axis_spin() {
+    let mut world = World::new(4_000);
+    let post = spawn_sphere(&mut world, 1, [0, 0, 0], 0);
+    let boxy = world.spawn(
+        1,
+        Aabb::new([-100, -100, -100], [100, 100, 100]),
+        [0, 0, 0],
+        2,
+    );
+    world
+        .add_joint(
+            1,
+            post,
+            boxy,
+            JointKind::Hinge {
+                anchor_a_mm: [0; 3],
+                anchor_b_mm: [0; 3],
+                axis_a_micro: [0, 1_000_000, 0],
+                axis_b_micro: [0, 1_000_000, 0],
+            },
+        )
+        .expect("hinge");
+
+    // Tilt B by 0.2 rad about X and give it spin about both off-axis
+    // directions; the hinge must remove both and leave the Y axis parallel.
+    let half = 0.1_f64;
+    let q = [
+        (half.sin() * 1_073_741_824.0).round() as i32,
+        0,
+        0,
+        (half.cos() * 1_073_741_824.0).round() as i32,
+    ];
+    assert!(world.set_body_orientation_q30(1, boxy, q));
+    assert!(world.set_body_spin(1, boxy, [1_500, 0, -800]));
+
+    // The split orientation pass removes most of the tilt in the first tick;
+    // a velocity-only Baumgarte pass would leave ~0.16 rad (cos ~0.987).
+    world.tick(DT);
+    let after_one = rotated_body_y(world.zone(1).unwrap().body(boxy).unwrap().orientation_q30);
+    assert!(
+        after_one[1] > 0.998,
+        "split orientation correction did not run: axis={after_one:?}"
+    );
+    for _ in 0..11 {
+        world.tick(DT);
+    }
+    let body = world.zone(1).unwrap().body(boxy).unwrap();
+    let axis = rotated_body_y(body.orientation_q30);
+    assert!(
+        axis[1] > 0.999_95,
+        "hinge axes stayed tilted: axis={axis:?} spin={:?} pose={:?}",
+        body.angular_velocity_mrad_s,
+        body.orientation_q30
+    );
+    assert!(
+        body.angular_velocity_mrad_s[0].abs() < 20 && body.angular_velocity_mrad_s[2].abs() < 20,
+        "off-axis spin survived: {:?}",
+        body.angular_velocity_mrad_s
+    );
+    assert!(
+        body.center_mm.iter().all(|value| value.abs() <= 2),
+        "coincident hinge centres drifted: {:?}",
+        body.center_mm
+    );
+}
+
+#[test]
+fn hinge_alignment_impulse_counts_toward_break_budget() {
+    let mut world = World::new(4_000);
+    let post = spawn_sphere(&mut world, 1, [0, 0, 0], 0);
+    let boxy = world.spawn(
+        1,
+        Aabb::new([-100, -100, -100], [100, 100, 100]),
+        [0, 0, 0],
+        2,
+    );
+    // Ix = 2·(100²+100²)/3 = 13333 kg·mm²; cancelling 1500 mrad/s about X
+    // needs ~20000 kg·mm²/s, which is above this 5 kg·mm/s budget (5000).
+    let id = world
+        .add_joint_with_settings(
+            1,
+            post,
+            boxy,
+            JointKind::Hinge {
+                anchor_a_mm: [0; 3],
+                anchor_b_mm: [0; 3],
+                axis_a_micro: [0, 1_000_000, 0],
+                axis_b_micro: [0, 1_000_000, 0],
+            },
+            WorldJointSettings {
+                limits_urad: None,
+                motor: None,
+                break_impulse: Some(5),
+                collide_connected: false,
+            },
+        )
+        .expect("hinge");
+    assert!(world.set_body_spin(1, boxy, [1_500, 0, 0]));
+    world.tick(DT);
+    assert!(
+        world.joint(id).is_none(),
+        "alignment impulse over budget must break the hinge"
+    );
+    let spin_x = world
+        .zone(1)
+        .unwrap()
+        .body(boxy)
+        .unwrap()
+        .angular_velocity_mrad_s[0];
+    assert!(
+        spin_x > 800 && spin_x < 1_400,
+        "only the remaining budget may be applied, got spin_x={spin_x}"
+    );
+}
+
 #[test]
 fn hinge_motor_drives_relative_spin_and_respects_torque_cap() {
     // 1 N·m cap can reach the 1000 mrad/s target in one 60 Hz tick.

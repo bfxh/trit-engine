@@ -76,6 +76,11 @@
   - 局部盒距离：`localDistSq_nonneg`（`ObbQueryKernel.localDistSq` 非负；零值当且仅当在盒内由已有 `localDistSq_eq_zero_iff_inside` 给出）。
   - 未建模：胶囊/OBB 距离函数的欧氏几何与平移凸性证明、f64 三分/二分迭代次数（由 Rust 单测与跨层 parity 覆盖）。
 
+- 铰链轴对齐内核（第 123 轮，`TritEngine/JointKernel.lean`，对应 `crates/trit-world/src/joints.rs` 的 `solve_hinge_alignment_velocity` / `correct_hinge_alignment_position` 与 `crates/trit-physics/src/joint.rs` 的符号修复）：
+  - 偏置与速度冲量：`clampSymmetric` / `alignmentBias`（`clampSymmetric (row * factor) maxBias`，正号与 Rust 一致）、`alignmentImpulse`（`-(rowSpeed + bias)·Q30/k`）、`applyAlignmentImpulse`（`rowSpeed + impulse·k/Q30`）；`alignment_bias_nonneg_of_row_nonneg` 证明非负行误差、非负系数与非负上限给出非负偏置；`alignment_impulse_cancels_row_speed` 证明未限幅时一步后该行速度精确等于 `-bias`；
+  - split 位置修正：`splitShareA`（`row·ka/(ka+kb)`）、`splitShareB`（`-row·kb/(ka+kb)`）；`hinge_alignment_split_zeroes_row` 证明 `row + splitShareB − splitShareA = 0`，即位置修正一步抹平该行误差。
+  - 未建模：Q30 四元数旋转与朝向更新、两切线基构造、整数除法截断、`MAX_ANGULAR_BIAS_MRAD_S` 上限与断裂预算/移除语义（由 Rust 单测与跨层 parity 覆盖）。
+
 以上定理都在各自文件末尾 `#print axioms` 自检，只依赖 `propext` / `Classical.choice` / `Quot.sound`（或零公理），没有 `sorry`。
 
 ## 未验证

@@ -121,6 +121,53 @@ pub(super) fn integrate_orientation(
     orientation
 }
 
+/// Rotates a Q30 orientation by a world-axis angular displacement in
+/// microradians, splitting into chunks of at most `50 mrad` so each small-angle
+/// delta quaternion stays accurate. Pure integer, canonicalised like
+/// [`normalize_quat`].
+pub(super) fn rotate_orientation_urad(
+    mut orientation: [i32; 4],
+    mut delta_urad: [i128; 3],
+) -> [i32; 4] {
+    const MAX_STEP_URAD: i128 = 50_000;
+    const HALF_URAD: i128 = 2_000_000;
+    while delta_urad != [0; 3] {
+        let max_abs = delta_urad
+            .iter()
+            .map(|value| value.abs())
+            .max()
+            .unwrap_or(0);
+        if max_abs == 0 {
+            break;
+        }
+        let chunk = if max_abs > MAX_STEP_URAD {
+            [
+                delta_urad[0] * MAX_STEP_URAD / max_abs,
+                delta_urad[1] * MAX_STEP_URAD / max_abs,
+                delta_urad[2] * MAX_STEP_URAD / max_abs,
+            ]
+        } else {
+            delta_urad
+        };
+        let delta = normalize_quat([
+            chunk[0] * QUAT_ONE as i128 / HALF_URAD,
+            chunk[1] * QUAT_ONE as i128 / HALF_URAD,
+            chunk[2] * QUAT_ONE as i128 / HALF_URAD,
+            QUAT_ONE as i128,
+        ]);
+        orientation = quat_mul(delta, orientation);
+        if chunk == delta_urad {
+            break;
+        }
+        delta_urad = [
+            delta_urad[0] - chunk[0],
+            delta_urad[1] - chunk[1],
+            delta_urad[2] - chunk[2],
+        ];
+    }
+    orientation
+}
+
 /// The solver's counters for one zone's last step.
 ///
 /// [`WorldStats::solver`] sums every zone, so it can say *that* something was
