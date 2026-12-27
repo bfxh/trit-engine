@@ -282,3 +282,196 @@ fn invalid_inputs_and_filters_are_rejected() {
         Some(HitTarget::Static(wall))
     );
 }
+
+/// Small deterministic xorshift so the randomized sweep test is reproducible.
+struct Rng(u64);
+
+impl Rng {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn range(&mut self, lo: f64, hi: f64) -> f64 {
+        let unit = (self.next_u64() >> 11) as f64 / (1_u64 << 53) as f64;
+        lo + unit * (hi - lo)
+    }
+}
+
+/// Earliest root of `f(t) = 0` on `[0, limit]` by dense scanning then
+/// bisection. `f(0)` must be negative.
+fn first_root(limit: f64, f: impl Fn(f64) -> f64) -> Option<f64> {
+    let steps = 4_000;
+    let mut previous = 0.0;
+    assert!(f(previous) < 0.0, "oracle starts clear");
+    for index in 1..=steps {
+        let t = limit * index as f64 / steps as f64;
+        let value = f(t);
+        if value >= 0.0 {
+            let (mut lo, mut hi) = (previous, t);
+            for _ in 0..70 {
+                let mid = 0.5 * (lo + hi);
+                if f(mid) >= 0.0 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            return Some(0.5 * (lo + hi));
+        }
+        previous = t;
+    }
+    None
+}
+
+#[test]
+fn randomized_rotating_casts_never_report_late_or_miss_a_contact() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut hits = 0;
+    let mut checked = 0;
+    for _ in 0..40 {
+        let mut world = World::new(2_000);
+        let hx = rng.range(60.0, 240.0).round();
+        let hy = rng.range(60.0, 240.0).round();
+        let hz = rng.range(60.0, 240.0).round();
+        let half = [hx as i64, hy as i64, hz as i64];
+        let angle = rng.range(0.25, 1.35_f64);
+        let limit = rng.range(600.0, 1_200.0);
+        let dir_x = rng.range(0.3, 1.3);
+        let start_x = -300.0;
+        let u = rng.range(0.15, 0.85);
+        let reach_at = |t: f64| {
+            let theta = angle * t / limit;
+            hx * theta.cos() + hy * theta.sin()
+        };
+        let wall_left_f = start_x + dir_x * u * limit + reach_at(u * limit);
+        let wall_left_i = wall_left_f.round() as i64;
+        let wall_left = wall_left_i as f64;
+        let f0 = start_x + reach_at(0.0) - wall_left;
+        if f0 >= 0.0 {
+            continue;
+        }
+        let wall = world.add_static(
+            1,
+            Aabb::new(
+                [wall_left_i, -2_000, -2_000],
+                [wall_left_i + 200, 2_000, 2_000],
+            ),
+        );
+        let ray = Ray::new([start_x as i64, 0, 0], [dir_x as f32, 0.0, 0.0]);
+        let start = [0, 0, 0, QUAT_ONE];
+        let end = turn_z(angle);
+        let tolerance = 0.5_f64;
+        let oracle = first_root(limit, |t| start_x + dir_x * t + reach_at(t) - wall_left)
+            .expect("constructed path crosses the wall");
+        let hit = world
+            .cast_rotating_box(1, half, start, end, &ray, limit as f32, tolerance as f32)
+            .unwrap_or_else(|| panic!("missed a real contact at t={oracle}"));
+        assert_eq!(hit.target, HitTarget::Static(wall));
+        assert!(
+            (hit.t as f64) <= oracle + 0.05,
+            "rotating cast reported late: hit={} oracle={oracle} half={half:?} angle={angle} limit={limit} dir_x={dir_x} wall_left={wall_left}",
+            hit.t
+        );
+        assert!(
+            (hit.t as f64) >= oracle - tolerance - 2.0,
+            "rotating cast reported absurdly early: hit={} oracle={oracle}",
+            hit.t
+        );
+        hits += 1;
+
+        // A wall beyond the rotation radius envelope and the full travel must
+        // be pruned to None (no false positive).
+        let radius = (hx * hx + hy * hy + hz * hz).sqrt();
+        let far_left = (start_x + dir_x * limit + radius + 100.0).ceil() as i64;
+        let mut far_world = World::new(2_000);
+        far_world.add_static(
+            1,
+            Aabb::new([far_left, -2_000, -2_000], [far_left + 200, 2_000, 2_000]),
+        );
+        let far_ray = Ray::new([start_x as i64, 0, 0], [dir_x as f32, 0.0, 0.0]);
+        assert_eq!(
+            far_world.cast_rotating_box(
+                1,
+                half,
+                start,
+                end,
+                &far_ray,
+                limit as f32,
+                tolerance as f32,
+            ),
+            None,
+            "far wall must be pruned"
+        );
+        checked += 1;
+    }
+    // Random inputs should produce plenty of hit cases.
+    assert!(checked >= 35 && hits >= 30, "checked={checked} hits={hits}");
+}
+
+#[test]
+fn body_motion_sweep_handles_translation_pure_spin_and_self_exclusion() {
+    let mut world = World::new(2_000);
+    let wall = world.add_static(1, Aabb::new([-80, -2_000, -2_000], [20, 2_000, 2_000]));
+
+    // Translation: 1000 mm/s over 0.5 s = 500 mm; the gap is 20 mm, so contact
+    // is at about 20 / 500 = 0.04 of the tick.
+    let id = world.spawn(
+        1,
+        Aabb::new([-500, -100, -100], [-100, 100, 100]),
+        [1_000, 0, 0],
+        1,
+    );
+    let hit = world
+        .cast_body_motion(1, id, 500_000_000, 0.001)
+        .expect("translating body hits wall");
+    assert_eq!(hit.target, HitTarget::Static(wall));
+    assert!((hit.t - 0.04).abs() < 0.005, "contact fraction {}", hit.t);
+
+    // Pure spin: the box overlaps itself at t=0, so the body must be excluded.
+    let spinner = world.spawn(1, Aabb::cube([0, 0, 0], 100), [0, 0, 0], 1);
+    assert!(world.set_body_half_keep_feet(1, spinner, [200, 100, 100]));
+    assert!(world.teleport_body(1, spinner, [-300, 800, 0]));
+    assert!(world.set_body_spin(1, spinner, [0, 0, 1_000]));
+    let before_center = world.zone(1).unwrap().body(spinner).unwrap().center_mm;
+    let before_q = world
+        .zone(1)
+        .unwrap()
+        .body(spinner)
+        .unwrap()
+        .orientation_q30;
+    let spin_hit = world
+        .cast_body_motion(1, spinner, 1_000_000_000, 0.01)
+        .expect("pure spin drives a corner into the wall");
+    assert_eq!(spin_hit.target, HitTarget::Static(wall));
+    assert!(
+        spin_hit.t > 0.0 && spin_hit.t < 1.0,
+        "fraction {}",
+        spin_hit.t
+    );
+    // Pure query: no state was mutated.
+    let after = world.zone(1).unwrap().body(spinner).unwrap();
+    assert_eq!(after.center_mm, before_center);
+    assert_eq!(after.orientation_q30, before_q);
+
+    // Capsule bodies are not box colliders for this query.
+    let capsule = world.spawn_capsule_filtered(
+        1,
+        [500, 0, 0],
+        trit_world::Capsule::new(50, 100),
+        [0, 0, 0],
+        1,
+        1,
+        u16::MAX,
+    );
+    assert!(world
+        .cast_body_motion(1, capsule, 1_000_000_000, 0.01)
+        .is_none());
+    assert!(world
+        .cast_body_motion(1, 999_999, 1_000_000_000, 0.01)
+        .is_none());
+}

@@ -300,3 +300,103 @@ fn export_refreshes_orientation_and_world_queries_before_next_tick() {
         vec![id]
     );
 }
+
+fn turn_z_at(radians: f64) -> [i32; 4] {
+    let scale = QUAT_ONE as f64;
+    let half = 0.5 * radians;
+    [
+        0,
+        0,
+        (half.sin() * scale).round() as i32,
+        (half.cos() * scale).round() as i32,
+    ]
+}
+
+#[test]
+fn rotating_cast_is_never_later_than_dense_physics_sampling() {
+    let mut world = World::new(2_000);
+    world.add_static(ZONE, Aabb::new([550, -1_000, -1_000], [750, 1_000, 1_000]));
+    let mut physics = PhysicsWorld::new([0.0; 3]);
+    let imported = import_zone(&mut physics, &world, ZONE);
+    assert_eq!(imported.statics.len(), 1);
+
+    let half_mm = [200, 100, 100];
+    let ray = Ray::new([-300, 0, 0], [1.0, 0.0, 0.0]);
+    let angle = std::f64::consts::FRAC_PI_2;
+    let limit_mm = 1_000.0_f64;
+    let world_hit = world
+        .cast_rotating_box(
+            ZONE,
+            half_mm,
+            [0, 0, 0, QUAT_ONE],
+            turn_z_at(angle),
+            &ray,
+            limit_mm as f32,
+            0.25,
+        )
+        .expect("world rotating cast hits");
+
+    // Sample the same rotating motion in the f64 physics world: each slice
+    // keeps the midpoint orientation fixed and casts over that slice. This is
+    // an independent numerical oracle, not a copy of the interval pruning.
+    const SLICES: usize = 512;
+    let slice_mm = limit_mm / SLICES as f64;
+    let mut physics_first_mm = None;
+    for slice in 0..SLICES {
+        let t0 = slice as f64 * slice_mm;
+        let mid_angle = angle * (slice as f64 + 0.5) / SLICES as f64;
+        let origin_m = [(-300.0 + t0) / 1_000.0, 0.0, 0.0];
+        if let Some(hit) = physics.cast_shape(
+            Shape::cuboid([0.2, 0.1, 0.1]),
+            quat_from_q30(turn_z_at(mid_angle)),
+            origin_m,
+            [1.0, 0.0, 0.0],
+            slice_mm / 1_000.0,
+        ) {
+            physics_first_mm = Some(t0 + hit.distance * 1_000.0);
+            break;
+        }
+    }
+    let physics_t = physics_first_mm.expect("dense physics sampling finds the wall");
+    assert_eq!(world_hit.target, HitTarget::Static(imported.statics[0].0));
+    assert!(
+        (world_hit.t as f64) <= physics_t + slice_mm * 1.5 + 0.5,
+        "world reported later than physics: world={} physics={physics_t}",
+        world_hit.t
+    );
+
+    // A wall beyond the envelope and full travel is a miss in both layers.
+    let mut far_world = World::new(2_000);
+    far_world.add_static(
+        ZONE,
+        Aabb::new([2_000, -1_000, -1_000], [2_200, 1_000, 1_000]),
+    );
+    let mut far_physics = PhysicsWorld::new([0.0; 3]);
+    let far_imported = import_zone(&mut far_physics, &far_world, ZONE);
+    assert_eq!(far_imported.statics.len(), 1);
+    assert_eq!(
+        far_world.cast_rotating_box(
+            ZONE,
+            half_mm,
+            [0, 0, 0, QUAT_ONE],
+            turn_z_at(angle),
+            &ray,
+            limit_mm as f32,
+            0.25,
+        ),
+        None
+    );
+    for slice in 0..SLICES {
+        let t0 = slice as f64 * slice_mm;
+        let mid_angle = angle * (slice as f64 + 0.5) / SLICES as f64;
+        assert!(far_physics
+            .cast_shape(
+                Shape::cuboid([0.2, 0.1, 0.1]),
+                quat_from_q30(turn_z_at(mid_angle)),
+                [(-300.0 + t0) / 1_000.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                slice_mm / 1_000.0,
+            )
+            .is_none());
+    }
+}

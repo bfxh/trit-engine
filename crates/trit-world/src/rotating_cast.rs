@@ -10,16 +10,22 @@
 //! `t = max_t`. The midpoint quaternion `q_mid` is at most
 //! `angle * (t1 - t0) / (2 * max_t)` radians away from every orientation in the
 //! interval (slerp moves at constant angular speed). Any point `p` of the box
-//! has `|p| <= R = sqrt(hx^2 + hy^2 + hz^2)`, so rotating it from `q_mid` to
-//! any orientation in the interval moves it by at most `R * delta` (the chord
-//! `2 |p| sin(delta/2)` is bounded by `|p| delta`). Inflating each half extent
-//! by that bound therefore produces a fixed-orientation OBB at `q_mid` that
-//! contains the real rotating box at every instant of the interval.
+//! has `|p| <= R = sqrt(hx^2 + hy^2 + hz^2)`, so rotating it by an angle
+//! `delta <= angular` from `q_mid` moves it by the chord
+//! `2 |p| sin(delta/2) <= 2 R sin(angular/2)`, which is tighter than the
+//! arc-length bound `R * angular` for large intervals. Inflating each half
+//! extent by that chord bound (plus a small Q30/f64 slack) therefore produces
+//! a fixed-orientation OBB at `q_mid` that contains the real rotating box at
+//! every instant of the interval.
 //!
 //! The existing exact `SweepShape::OrientedBox` sweeps are then reused on the
 //! inflated box. If the inflated sweep misses, no real contact can occur in
 //! that interval, so the interval is pruned; otherwise it is bisected in time
-//! order until its width is at most `tolerance_mm`. The result is a
+//! order until its width is at most `tolerance_mm`. The recursion is an
+//! explicit left-first stack with a probe budget: if the budget is exhausted
+//! the query falls back to the root interval's earliest inflated hit at
+//! `t = 0`, which is still never later than a real contact (conservative, just
+//! coarser) instead of silently returning a miss. The result is a
 //! **conservative** bracket: the reported `t` is at most the true first
 //! contact (never late), within `tolerance_mm` of it for a clean hit, and an
 //! inflated grazing pass can report `Some` where the exact shapes only pass
@@ -33,6 +39,11 @@ use crate::sweep_math::SweepShape;
 const TOLERANCE_FLOOR_MM: f64 = 1.0e-3;
 /// Quantisation of the midpoint Q30 orientation and f64 swept SAT test margin.
 const INFLATION_SLACK_MM: f64 = 1.0e-3;
+/// Upper bound on swept-SAT probes per query. A query usually needs about
+/// `log2(max_t / tolerance)` probes along the first hit path; grazing paths
+/// that keep hitting the inflated shell are cut off here and fall back to the
+/// root interval's conservative hit at `t = 0`.
+const MAX_PROBES: usize = 4_096;
 
 fn normalize_f64(mut q: [f64; 4]) -> [f64; 4] {
     let norm = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
@@ -107,6 +118,7 @@ fn overlap_target(
     orientation_q30: [i32; 4],
     origin: [f64; 3],
     filter: Option<(u16, u16)>,
+    exclude: Option<u64>,
 ) -> Option<HitTarget> {
     let shape = SweepShape::OrientedBox {
         half: half_mm.map(|half| half as f64),
@@ -126,6 +138,9 @@ fn overlap_target(
         }
     }
     for body in &zone.bodies {
+        if exclude == Some(body.id) {
+            continue;
+        }
         if let Some((layer, mask)) = filter {
             if !interacts(body.layer, body.mask, layer, mask) {
                 continue;
@@ -150,12 +165,17 @@ struct RotatingQuery<'a> {
     limit: f64,
     tolerance: f64,
     filter: Option<(u16, u16)>,
+    exclude: Option<u64>,
+    max_probes: usize,
 }
 
 impl RotatingQuery<'_> {
     fn inflated_half(&self, t0: f64, t1: f64) -> [f64; 3] {
+        // `angular` is the maximum angle from the interval midpoint to any
+        // orientation in the interval. A point at radius `R` rotates along a
+        // chord `2 R sin(angular / 2)`, never farther.
         let angular = self.angle * (t1 - t0) / (2.0 * self.limit);
-        let bound = self.radius * angular + INFLATION_SLACK_MM;
+        let bound = 2.0 * self.radius * (0.5 * angular).sin() + INFLATION_SLACK_MM;
         self.half_mm.map(|half| half.max(0) as f64 + bound)
     }
 
@@ -177,11 +197,9 @@ impl RotatingQuery<'_> {
             self.origin[1] + self.dir[1] * t0,
             self.origin[2] + self.dir[2] * t0,
         ];
-        let dir = [
-            self.dir[0] * duration,
-            self.dir[1] * duration,
-            self.dir[2] * duration,
-        ];
+        // `self.dir` is displacement per unit `t`, so sweeping over `duration`
+        // units of `t` must pass `self.dir` unscaled with `limit = duration`.
+        let dir = self.dir;
         let mut best: Option<(HitTarget, f64)> = None;
         let mut consider = |target: HitTarget, local_t: f64| {
             if local_t > duration {
@@ -207,6 +225,9 @@ impl RotatingQuery<'_> {
             }
         }
         for body in &self.zone.bodies {
+            if self.exclude == Some(body.id) {
+                continue;
+            }
             if let Some((layer, mask)) = self.filter {
                 if !interacts(body.layer, body.mask, layer, mask) {
                     continue;
@@ -219,16 +240,50 @@ impl RotatingQuery<'_> {
         best
     }
 
+    /// Left-first depth-first search over dyadic time intervals using an
+    /// explicit stack. Returns the first interval narrow enough (at most
+    /// `tolerance`) whose conservative probe hit, with the interval start as
+    /// the reported time. If `max_probes` is exhausted, returns the root
+    /// interval's hit at `t = 0` so the result stays conservative.
     fn search(&self, t0: f64, t1: f64) -> Option<(HitTarget, f64)> {
-        let probe = self.probe(t0, t1)?;
-        if t1 - t0 <= self.tolerance {
-            return Some((probe.0, t0));
+        let root = self.probe(t0, t1)?;
+        let root_target = root.0;
+        let mut probes = 1usize;
+        // Stack items: (interval start, interval end, known probe target).
+        // A `None` target means the entry still has to be probed when popped;
+        // this lets only the left child be tested eagerly and avoids probing
+        // right siblings that a left hit will never visit.
+        let mut stack: Vec<(f64, f64, Option<HitTarget>)> = Vec::with_capacity(64);
+        stack.push((t0, t1, Some(root_target)));
+        while let Some((start, end, known)) = stack.pop() {
+            let target = match known {
+                Some(target) => target,
+                None => {
+                    if probes >= self.max_probes {
+                        return Some((root_target, t0));
+                    }
+                    let Some((probe, _)) = self.probe(start, end) else {
+                        continue;
+                    };
+                    probes += 1;
+                    probe
+                }
+            };
+            if end - start <= self.tolerance {
+                return Some((target, start));
+            }
+            if probes >= self.max_probes {
+                return Some((root_target, t0));
+            }
+            let mid = 0.5 * (start + end);
+            let left = self.probe(start, mid);
+            probes += 1;
+            stack.push((mid, end, None));
+            if let Some((left_target, _)) = left {
+                stack.push((start, mid, Some(left_target)));
+            }
         }
-        let mid = 0.5 * (t0 + t1);
-        if let Some(hit) = self.search(t0, mid) {
-            return Some(hit);
-        }
-        self.search(mid, t1)
+        None
     }
 }
 
@@ -298,6 +353,58 @@ impl World {
         )
     }
 
+    /// Conservative swept cast of a box body's own collider over the next
+    /// `dt_ns` of its current linear and angular velocity.
+    ///
+    /// The body's collider is swept from its current centre/orientation to the
+    /// centre shifted by `velocity_mm_s · dt` and the orientation advanced by
+    /// `angular_velocity_mrad_s · dt` (the same integer orientation
+    /// integrator used by [`World::tick`]). The body itself is excluded; every
+    /// other body and static box is a target. `t` in the returned [`RayHit`]
+    /// is the fraction of the tick in `[0, 1]` at which the conservative first
+    /// contact lies, and `tolerance_fraction` (> 0; values below `0.001` are
+    /// clamped) bounds the time subdivision. This is a pure deterministic CCD
+    /// query: it does not advance or mutate the world. Missing zone/body or a
+    /// non-box body returns `None`; touching at the start reports `0`.
+    pub fn cast_body_motion(
+        &self,
+        zone: u64,
+        body_id: u64,
+        dt_ns: u64,
+        tolerance_fraction: f32,
+    ) -> Option<RayHit> {
+        let zone_ref = self.zone(zone)?;
+        let body = *zone_ref.body(body_id)?;
+        if !matches!(body.shape, Shape::Box) {
+            return None;
+        }
+        let dt = dt_ns as f64 / 1_000_000_000.0;
+        let travel = [
+            body.velocity_mm_s[0] as f64 * dt,
+            body.velocity_mm_s[1] as f64 * dt,
+            body.velocity_mm_s[2] as f64 * dt,
+        ];
+        let end_q30 =
+            integrate_orientation(body.orientation_q30, body.angular_velocity_mrad_s, dt_ns);
+        self.cast_rotating_box_f64(
+            zone,
+            body.half_mm,
+            body.orientation_q30,
+            end_q30,
+            [
+                body.center_mm[0] as f64,
+                body.center_mm[1] as f64,
+                body.center_mm[2] as f64,
+            ],
+            travel,
+            1.0,
+            tolerance_fraction as f64,
+            None,
+            Some(body_id),
+            true,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn cast_rotating_box_inner(
         &self,
@@ -310,12 +417,11 @@ impl World {
         tolerance_mm: f32,
         filter: Option<(u16, u16)>,
     ) -> Option<RayHit> {
-        let zone_ref = self.zone(zone)?;
-        if half_mm.iter().any(|half| *half < 0)
-            || !max_t.is_finite()
+        if !max_t.is_finite()
             || max_t < 0.0
             || !tolerance_mm.is_finite()
             || tolerance_mm <= 0.0
+            || ray.dir == [0.0, 0.0, 0.0]
         {
             return None;
         }
@@ -325,25 +431,76 @@ impl World {
             ray.origin[2] as f64,
         ];
         let dir = [ray.dir[0] as f64, ray.dir[1] as f64, ray.dir[2] as f64];
-        if dir == [0.0, 0.0, 0.0] {
+        self.cast_rotating_box_f64(
+            zone,
+            half_mm,
+            start_orientation_q30,
+            end_orientation_q30,
+            origin,
+            dir,
+            max_t as f64,
+            tolerance_mm as f64,
+            filter,
+            None,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cast_rotating_box_f64(
+        &self,
+        zone: u64,
+        half_mm: [i64; 3],
+        start_orientation_q30: [i32; 4],
+        end_orientation_q30: [i32; 4],
+        origin: [f64; 3],
+        dir: [f64; 3],
+        limit: f64,
+        tolerance: f64,
+        filter: Option<(u16, u16)>,
+        exclude: Option<u64>,
+        allow_zero_dir: bool,
+    ) -> Option<RayHit> {
+        let zone_ref = self.zone(zone)?;
+        if half_mm.iter().any(|half| *half < 0)
+            || !limit.is_finite()
+            || limit < 0.0
+            || !tolerance.is_finite()
+            || tolerance <= 0.0
+            || (!allow_zero_dir && dir == [0.0, 0.0, 0.0])
+        {
             return None;
         }
         let start_q30 = normalize_quat(start_orientation_q30.map(i128::from));
         let end_q30 = normalize_quat(end_orientation_q30.map(i128::from));
-        let limit = max_t as f64;
         if limit == 0.0 {
-            let target = overlap_target(zone_ref, half_mm, start_q30, origin, filter)?;
+            let target = overlap_target(zone_ref, half_mm, start_q30, origin, filter, exclude)?;
             return Some(RayHit {
                 zone,
                 target,
                 t: 0.0,
             });
         }
-        if start_q30 == end_q30 {
+        if start_q30 == end_q30 && exclude.is_none() && !allow_zero_dir {
+            let ray = Ray {
+                origin: [
+                    origin[0].round() as i64,
+                    origin[1].round() as i64,
+                    origin[2].round() as i64,
+                ],
+                dir: [dir[0] as f32, dir[1] as f32, dir[2] as f32],
+            };
             return match filter {
-                None => self.cast_oriented_box(zone, half_mm, start_q30, ray, max_t),
-                Some((layer, mask)) => self
-                    .cast_oriented_box_filtered(zone, half_mm, start_q30, ray, max_t, layer, mask),
+                None => self.cast_oriented_box(zone, half_mm, start_q30, &ray, limit as f32),
+                Some((layer, mask)) => self.cast_oriented_box_filtered(
+                    zone,
+                    half_mm,
+                    start_q30,
+                    &ray,
+                    limit as f32,
+                    layer,
+                    mask,
+                ),
             };
         }
         let q0 = q30_to_f64(start_q30);
@@ -366,8 +523,10 @@ impl World {
             angle: quat_angle(q0, q1),
             radius,
             limit,
-            tolerance: (tolerance_mm as f64).max(TOLERANCE_FLOOR_MM),
+            tolerance: tolerance.max(TOLERANCE_FLOOR_MM),
             filter,
+            exclude,
+            max_probes: MAX_PROBES,
         };
         let (target, t) = query.search(0.0, limit)?;
         Some(RayHit {
@@ -375,5 +534,46 @@ impl World {
             target,
             t: t as f32,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_budget_exhaustion_falls_back_to_a_conservative_root_hit() {
+        let mut world = World::new(2_000);
+        let wall = world.add_static(1, Aabb::new([-80, -1_000, -1_000], [20, 1_000, 1_000]));
+        let zone = world.zone(1).expect("zone");
+        let start = normalize_quat([0, 0, 0, QUAT_ONE as i128]);
+        let end = normalize_quat([
+            0,
+            0,
+            (std::f64::consts::FRAC_PI_4.sin() * QUAT_ONE as f64).round() as i128,
+            (std::f64::consts::FRAC_PI_4.cos() * QUAT_ONE as f64).round() as i128,
+        ]);
+        let q0 = q30_to_f64(start);
+        let q1 = q30_to_f64(end);
+        let half = [200, 100, 100];
+        let radius = (half.iter().map(|h| (*h as f64).powi(2)).sum::<f64>()).sqrt();
+        let query = RotatingQuery {
+            zone,
+            origin: [-300.0, 0.0, 0.0],
+            dir: [0.001, 0.0, 0.0],
+            half_mm: half,
+            q0,
+            q1,
+            angle: quat_angle(q0, q1),
+            radius,
+            limit: 1_000.0,
+            tolerance: 0.05,
+            filter: None,
+            exclude: None,
+            max_probes: 1,
+        };
+        let (target, t) = query.search(0.0, 1_000.0).expect("conservative fallback");
+        assert_eq!(t, 0.0);
+        assert_eq!(target, HitTarget::Static(wall));
     }
 }

@@ -133,6 +133,32 @@ fn fourteen_cube_stack_stays_standing_for_a_minute() {
 }
 
 #[test]
+fn sixteen_cube_stack_stays_standing_with_ninety_six_iterations() {
+    let (mut world, ids) = cube_stack(16);
+    world.config_mut().velocity_iterations = 96;
+    let mut worst = 0.0_f64;
+    for _ in 0..1_800 {
+        world.step(1.0 / 60.0);
+        track_lateral_drift(&world, &ids, &mut worst);
+    }
+    let top = world.body(*ids.last().expect("stack")).position();
+    assert!(
+        worst < 0.8,
+        "16-cube stack leaned {worst:.3} m sideways (toppled)"
+    );
+    assert!(
+        top[1] > 7.4,
+        "top cube fell: y={} (expected about 7.70)",
+        top[1]
+    );
+    assert!(
+        world.kinetic_energy() < 5.0e-2,
+        "stack never settled: E={}",
+        world.kinetic_energy()
+    );
+}
+
+#[test]
 fn resting_contacts_hold_at_the_penetration_slop() {
     let (mut world, ids) = cube_stack(4);
     for _ in 0..600 {

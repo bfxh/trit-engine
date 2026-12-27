@@ -65,7 +65,14 @@
   - 扩张包围包含性：`inflate_nonneg`（非负 half 与非负 bound 扩张后仍非负）、`inflated_contains_shifted`（局部坐标 `|u_i| ≤ half_i` 的点叠加每坐标 `|e_i| ≤ b` 的位移后落在 `half + b` 的扩张盒内，对应 Rust 的 `inflated_half` 包住真实旋转盒）、`inflate_mono`（更大的 bound 只会扩大包含范围）；
   - 内部点支撑界：`dotQ_localPoint` / `abs_mul_le_of_abs_le` / `insideProjectionBound`（任意内部点 `|u_i| ≤ half_i` 在 SAT 轴 `n` 上的投影绝对值仍不超过 `reachQ half axes n`，而不只是第 118 轮的带符号角点）；
   - 分离轴剪枝：`separated_inside_points` 与 `inflated_separation_prunes`（中心投影间距严格大于两盒 reach 之和时，任意内部点对的投影都不相等；结合扩张包含性，扩张后的固定朝向 swept SAT 无命中即证明该时间区间内真实旋转盒不可能接触目标）。
-  - 未建模：slerp 的三角弦误差界 `2R·sin(δ/2) ≤ Rδ`、Q30/f64 中点朝向舍入与递归二分过程本身（由 Rust 单测覆盖）。
+  - 未建模：slerp 的三角弦误差界 `2R·sin(δ/2) ≤ Rδ`、Q30/f64 中点朝向舍入与递归二分过程本身（由 Rust 单测覆盖）。第 120 轮起 Rust 改用精确弦长界 `2R·sin(angular/2)`（仍由 `INFLATION_SLACK_MM` 吸收 Q30/f64 舍入）并把递归改为带 4096 探测预算的显式栈；预算耗尽时回退到根区间 `t=0` 的保守命中，不改变 Lean 包含性/分离剪枝结论。
+
+- 胶囊-OBB 扫掠根求解内核（第 120 轮，`TritEngine/CapsuleSweepKernel.lean`，对应 `crates/trit-world/src/sweep_math.rs::sweep_gap_root`）：
+  - 三分点与收缩：`ternary_order`（`lo ≤ a < b ≤ hi`）、`ternary_left_width` / `ternary_right_width`（保留左/右三分区间宽度恰为原宽度的 2/3，保证循环收缩）；
+  - 凸函数弦界：`ternary_chord_bounds`（凸函数在三分点的值分别不超过 `(2 f(lo) + f(hi))/3` 与 `(f(lo) + 2 f(hi))/3`，即 Rust 比较 `gap(a) < gap(b)` 舍弃外侧三分之一的代数依据）；
+  - 二分区间不变量：`bisection_keeps_sign_change`（若 `f(lo) > 0` 且 `f(hi) ≤ 0`，检查中点后保留的左半或右半仍保持左端正值、右端非正值）；
+  - 局部盒距离：`localDistSq_nonneg`（`ObbQueryKernel.localDistSq` 非负；零值当且仅当在盒内由已有 `localDistSq_eq_zero_iff_inside` 给出）。
+  - 未建模：胶囊/OBB 距离函数的欧氏几何与平移凸性证明、f64 三分/二分迭代次数（由 Rust 单测与跨层 parity 覆盖）。
 
 以上定理都在各自文件末尾 `#print axioms` 自检，只依赖 `propext` / `Classical.choice` / `Quot.sound`（或零公理），没有 `sorry`。
 
