@@ -35,6 +35,7 @@ mod level_pack;
 mod obb;
 mod obb_queries;
 mod platform;
+mod rotating_cast;
 mod scene_file;
 mod set;
 mod sweep;

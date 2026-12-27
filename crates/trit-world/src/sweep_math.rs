@@ -11,7 +11,9 @@
 
 use super::*;
 use crate::obb::{is_rotated_box, swept_aabb_obb_toi, swept_obb_from_q30, swept_obb_toi};
-use crate::obb_queries::{capsule_oriented_box_gap, local_point, local_vector};
+use crate::obb_queries::{
+    capsule_oriented_box_gap, capsule_oriented_box_gap_f64, local_point, local_vector,
+};
 
 fn axis_crossings(origin: f64, dir: f64, bound: f64, limit: f64, out: &mut Vec<f64>) {
     if dir == 0.0 {
@@ -215,20 +217,19 @@ pub(super) fn sweep_gap_root(limit: f64, gap: impl Fn(f64) -> f64) -> Option<f64
 fn sweep_oriented_box_capsule(
     origin: [f64; 3],
     dir: [f64; 3],
-    half_mm: [i64; 3],
+    half: [f64; 3],
     orientation_q30: [i32; 4],
     center: [i64; 3],
     target: Capsule,
     limit: f64,
 ) -> Option<f64> {
-    let half = half_mm.map(|h| h.max(0));
     sweep_gap_root(limit, |t| {
         let shifted = [
             center[0] as f64 - (origin[0] + dir[0] * t),
             center[1] as f64 - (origin[1] + dir[1] * t),
             center[2] as f64 - (origin[2] + dir[2] * t),
         ];
-        capsule_oriented_box_gap(shifted, target, [0, 0, 0], orientation_q30, half)
+        capsule_oriented_box_gap_f64(shifted, target, [0, 0, 0], orientation_q30, half)
     })
 }
 
@@ -244,10 +245,12 @@ pub(super) enum SweepShape {
     Capsule(Capsule),
     /// Axis-aligned box with `half_mm` half extents.
     Box([i64; 3]),
-    /// Oriented box with `half_mm` half extents and a normalised Q30
-    /// `orientation_q30`; the orientation stays fixed during the sweep.
+    /// Oriented box with fractional `half` extents in millimetres and a
+    /// normalised Q30 `orientation_q30`; the orientation stays fixed during the
+    /// sweep. Fractional extents let the rotating-box cast inflate the box by
+    /// an angular-displacement bound.
     OrientedBox {
-        half_mm: [i64; 3],
+        half: [f64; 3],
         orientation_q30: [i32; 4],
     },
 }
@@ -258,7 +261,7 @@ impl SweepShape {
             Self::Sphere { radius_mm } => *radius_mm >= 0,
             Self::Capsule(capsule) => capsule.radius_mm >= 0 && capsule.half_height_mm >= 0,
             Self::Box(half) => half.iter().all(|h| *h >= 0),
-            Self::OrientedBox { half_mm, .. } => half_mm.iter().all(|h| *h >= 0),
+            Self::OrientedBox { half, .. } => half.iter().all(|h| h.is_finite() && *h >= 0.0),
         }
     }
 
@@ -302,15 +305,11 @@ impl SweepShape {
                 sweep_box(origin, dir, 0.0, &extended, limit)
             }
             Self::OrientedBox {
-                half_mm,
+                half,
                 orientation_q30,
             } => {
                 let center = aabb.center();
-                let a = swept_obb_from_q30(
-                    origin,
-                    *orientation_q30,
-                    half_mm.map(|half| half.max(0) as f64),
-                );
+                let a = swept_obb_from_q30(origin, *orientation_q30, *half);
                 let b = swept_obb_from_q30(
                     [center[0] as f64, center[1] as f64, center[2] as f64],
                     IDENTITY_ORIENTATION_Q30,
@@ -374,12 +373,12 @@ impl SweepShape {
                 sweep_box(origin, dir, target.radius_mm as f64, &extended, limit)
             }
             Self::OrientedBox {
-                half_mm,
+                half,
                 orientation_q30,
             } => sweep_oriented_box_capsule(
                 origin,
                 dir,
-                *half_mm,
+                *half,
                 *orientation_q30,
                 center,
                 target,
@@ -445,14 +444,10 @@ impl SweepShape {
                 limit,
             ),
             Self::OrientedBox {
-                half_mm,
+                half,
                 orientation_q30,
             } => {
-                let a = swept_obb_from_q30(
-                    origin,
-                    *orientation_q30,
-                    half_mm.map(|half| half.max(0) as f64),
-                );
+                let a = swept_obb_from_q30(origin, *orientation_q30, *half);
                 let b = swept_obb_from_q30(
                     [
                         body.center_mm[0] as f64,

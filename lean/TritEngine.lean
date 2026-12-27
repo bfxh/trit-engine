@@ -15,3 +15,4 @@ import TritEngine.ContactKernel
 import TritEngine.IntegerContactKernel
 import TritEngine.ObbQueryKernel
 import TritEngine.SweptObbKernel
+import TritEngine.RotatingSweepKernel

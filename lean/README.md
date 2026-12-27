@@ -61,6 +61,12 @@
   - 任意朝向 OBB 支撑半径（第 118 轮）：`supportProjectionBound`（任意带符号角点偏移 `Σ s_i·half_i·axis_i` 在 SAT 轴 `n` 上的投影绝对值不超过 `reachQ half axes n = Σ_i half_i·|axis_i·n|`，即 Rust `swept_obb_toi` 的 reach 公式）、`obbPointProjectionInterval`（整盒投影落在 `[n·center - reach, n·center + reach]`）、`relativeProjectionBound`（两盒角点偏移差的投影绝对值 ≤ 两盒 reach 之和）、`satAxisSeparates`（中心投影间距严格大于 `reach_a + reach_b` 时，任意一角点对在 `n` 上的投影都不相等，即真正分离轴）；辅以有理数绝对值三角不等式与乘法界 `abs_bounds` / `abs_add_le` / `abs_sub_le` / `abs_mul_le_of_bounds`。
   - 未建模：15 条叉积轴的构造与 `norm_sq ≤ 1e-6` 跳过规则、f64 容差 `1e-9` 与 Q30 轴转 f64（由 Rust 单测与 `trit-bridge` 对齐测试覆盖）。
 
+- 旋转盒保守扫掠内核（第 119 轮，`TritEngine/RotatingSweepKernel.lean`，对应 `crates/trit-world/src/rotating_cast.rs` 的区间扩张剪枝）：
+  - 扩张包围包含性：`inflate_nonneg`（非负 half 与非负 bound 扩张后仍非负）、`inflated_contains_shifted`（局部坐标 `|u_i| ≤ half_i` 的点叠加每坐标 `|e_i| ≤ b` 的位移后落在 `half + b` 的扩张盒内，对应 Rust 的 `inflated_half` 包住真实旋转盒）、`inflate_mono`（更大的 bound 只会扩大包含范围）；
+  - 内部点支撑界：`dotQ_localPoint` / `abs_mul_le_of_abs_le` / `insideProjectionBound`（任意内部点 `|u_i| ≤ half_i` 在 SAT 轴 `n` 上的投影绝对值仍不超过 `reachQ half axes n`，而不只是第 118 轮的带符号角点）；
+  - 分离轴剪枝：`separated_inside_points` 与 `inflated_separation_prunes`（中心投影间距严格大于两盒 reach 之和时，任意内部点对的投影都不相等；结合扩张包含性，扩张后的固定朝向 swept SAT 无命中即证明该时间区间内真实旋转盒不可能接触目标）。
+  - 未建模：slerp 的三角弦误差界 `2R·sin(δ/2) ≤ Rδ`、Q30/f64 中点朝向舍入与递归二分过程本身（由 Rust 单测覆盖）。
+
 以上定理都在各自文件末尾 `#print axioms` 自检，只依赖 `propext` / `Classical.choice` / `Quot.sound`（或零公理），没有 `sorry`。
 
 ## 未验证

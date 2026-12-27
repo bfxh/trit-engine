@@ -174,7 +174,7 @@ fn capsule_local_segment(
     capsule: Capsule,
     box_center_mm: [i64; 3],
     orientation_q30: [i32; 4],
-    half_mm: [i64; 3],
+    half: [f64; 3],
 ) -> ([f64; 3], [f64; 3], [f64; 3]) {
     let q = quat_f64(orientation_q30);
     let local_center = rotate_inverse(q, relative_f64(center, box_center_mm));
@@ -190,7 +190,7 @@ fn capsule_local_segment(
             local_center[1] + half_up[1],
             local_center[2] + half_up[2],
         ],
-        half_f64(half_mm),
+        half,
     )
 }
 
@@ -265,8 +265,26 @@ pub(crate) fn capsule_oriented_box_gap(
     orientation_q30: [i32; 4],
     half_mm: [i64; 3],
 ) -> f64 {
+    capsule_oriented_box_gap_f64(
+        center,
+        capsule,
+        box_center_mm,
+        orientation_q30,
+        half_f64(half_mm),
+    )
+}
+
+/// [`capsule_oriented_box_gap`] with fractional half extents (used by the
+/// conservative rotating-box sweep's inflated interval box).
+pub(crate) fn capsule_oriented_box_gap_f64(
+    center: [f64; 3],
+    capsule: Capsule,
+    box_center_mm: [i64; 3],
+    orientation_q30: [i32; 4],
+    half: [f64; 3],
+) -> f64 {
     let (p0, p1, half) =
-        capsule_local_segment(center, capsule, box_center_mm, orientation_q30, half_mm);
+        capsule_local_segment(center, capsule, box_center_mm, orientation_q30, half);
     segment_box_distance_sq(p0, p1, half).sqrt() - capsule.radius_mm.max(0) as f64
 }
 
@@ -282,8 +300,13 @@ pub(crate) fn capsule_overlaps_oriented_box(
     orientation_q30: [i32; 4],
     half_mm: [i64; 3],
 ) -> bool {
-    let (p0, p1, half) =
-        capsule_local_segment(center, capsule, box_center_mm, orientation_q30, half_mm);
+    let (p0, p1, half) = capsule_local_segment(
+        center,
+        capsule,
+        box_center_mm,
+        orientation_q30,
+        half_f64(half_mm),
+    );
     let distance_sq = segment_box_distance_sq(p0, p1, half);
     let radius = capsule.radius_mm.max(0) as f64;
     distance_sq <= radius * radius + 1.0e-6

@@ -192,7 +192,7 @@ impl World {
         self.cast_shape_inner(
             zone,
             SweepShape::OrientedBox {
-                half_mm,
+                half: half_mm.map(|half| half as f64),
                 orientation_q30: orientation,
             },
             ray,
