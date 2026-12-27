@@ -36,6 +36,22 @@ Algebraic skeleton for two integer-layer operations of `trit-world`:
   - `quadraticResidual_smul` / `cubicResidual_smul`: scaling the angular step
     by `s` scales the leading error by `s²` and the quaternion cubic term by
     `s³`, so splitting the tick shrinks the small-angle error accordingly.
+* **Pair friction mixing** (round 127, `crates/trit-world/src/types.rs`,
+  `combine_friction_permille`): two surface frictions in per mille combine by
+  the integer geometric mean `Nat.sqrt (a * b)` (Rust `isqrt(a * b)`, a
+  static wall participating as 500‰), mirroring `sqrt(fa * fb)` in
+  `trit-physics`.
+  - `combineFriction_le_max`: the mixed friction never exceeds the grippier
+    surface;
+  - `combineFriction_between_min_max`: it lies between the two surfaces, so
+    mixing never leaves the input range;
+  - `combineFriction_mono_left` / `combineFriction_mono_right`: raising either
+    surface never lowers the mixed friction (monotone cone bound);
+  - `combineFriction_self`, `combineFriction_zero_left`,
+    `combineFriction_zero_right`: equal surfaces keep the coefficient, and a
+    frictionless side makes the pair frictionless;
+  - `combineFriction_full_static`: the worked example 1000‰ body on a 500‰
+    static wall mixes to 707‰.
 -/
 
 namespace TritEngine.IntegerContactKernel
@@ -415,6 +431,138 @@ theorem cubicResidual_smul (s : Rat) (theta v : V3) :
   · exact hc (cross theta v).x
   · exact hc (cross theta v).y
   · exact hc (cross theta v).z
+
+/-! ## Pair friction mixing -/
+
+/-- Integer geometric mean of two surface frictions, matching Rust
+`combine_friction_permille` / `isqrt(a * b)`. -/
+def combineFriction (a b : Nat) : Nat := Nat.sqrt (a * b)
+
+/-- The mixed friction never exceeds the grippier of the two surfaces. -/
+theorem combineFriction_le_max (a b : Nat) :
+    combineFriction a b ≤ max a b := by
+  unfold combineFriction
+  rcases Nat.le_total a b with h | h
+  · rw [Nat.max_eq_right h]
+    have hle : a * b ≤ b * b := Nat.mul_le_mul_right b h
+    have hsq : Nat.sqrt (a * b) * Nat.sqrt (a * b) ≤ b * b :=
+      Nat.le_trans (Nat.sqrt_le (a * b)) hle
+    exact Nat.mul_self_le_mul_self_iff.mp hsq
+  · rw [Nat.max_eq_left h]
+    have hle : a * b ≤ a * a := Nat.mul_le_mul_left a h
+    have hsq : Nat.sqrt (a * b) * Nat.sqrt (a * b) ≤ a * a :=
+      Nat.le_trans (Nat.sqrt_le (a * b)) hle
+    exact Nat.mul_self_le_mul_self_iff.mp hsq
+
+/-- The mixed friction lies between the two surfaces: mixing never leaves the
+input range. -/
+theorem combineFriction_between_min_max (a b : Nat) :
+    min a b ≤ combineFriction a b ∧ combineFriction a b ≤ max a b := by
+  constructor
+  · unfold combineFriction
+    rcases Nat.le_total a b with h | h
+    · rw [Nat.min_eq_left h]
+      apply Nat.le_of_not_lt
+      intro hslt
+      have hle1 : Nat.sqrt (a * b) + 1 ≤ a := Nat.succ_le_of_lt hslt
+      have hsqle : (Nat.sqrt (a * b) + 1) * (Nat.sqrt (a * b) + 1) ≤ a * a :=
+        Nat.mul_self_le_mul_self hle1
+      have haa : a * a ≤ a * b := Nat.mul_le_mul_left a h
+      have hcontra : (Nat.sqrt (a * b) + 1) * (Nat.sqrt (a * b) + 1)
+          < (Nat.sqrt (a * b) + 1) * (Nat.sqrt (a * b) + 1) :=
+        Nat.lt_of_le_of_lt (Nat.le_trans hsqle haa) (Nat.lt_succ_sqrt (a * b))
+      exact Nat.lt_irrefl _ hcontra
+    · rw [Nat.min_eq_right h]
+      apply Nat.le_of_not_lt
+      intro hslt
+      have hle1 : Nat.sqrt (a * b) + 1 ≤ b := Nat.succ_le_of_lt hslt
+      have hsqle : (Nat.sqrt (a * b) + 1) * (Nat.sqrt (a * b) + 1) ≤ b * b :=
+        Nat.mul_self_le_mul_self hle1
+      have hbb : b * b ≤ a * b := Nat.mul_le_mul_right b h
+      have hcontra : (Nat.sqrt (a * b) + 1) * (Nat.sqrt (a * b) + 1)
+          < (Nat.sqrt (a * b) + 1) * (Nat.sqrt (a * b) + 1) :=
+        Nat.lt_of_le_of_lt (Nat.le_trans hsqle hbb) (Nat.lt_succ_sqrt (a * b))
+      exact Nat.lt_irrefl _ hcontra
+  · exact combineFriction_le_max a b
+
+/-- Raising the first surface never lowers the mixed friction. -/
+theorem combineFriction_mono_left {a a' b : Nat} (ha : a ≤ a') :
+    combineFriction a b ≤ combineFriction a' b := by
+  unfold combineFriction
+  have hmul : a * b ≤ a' * b := Nat.mul_le_mul_right b ha
+  have hsq : Nat.sqrt (a * b) * Nat.sqrt (a * b) ≤ a' * b :=
+    Nat.le_trans (Nat.sqrt_le (a * b)) hmul
+  have hlt : a' * b < (Nat.sqrt (a' * b) + 1) * (Nat.sqrt (a' * b) + 1) :=
+    Nat.lt_succ_sqrt (a' * b)
+  have hlt2 : Nat.sqrt (a * b) * Nat.sqrt (a * b)
+      < (Nat.sqrt (a' * b) + 1) * (Nat.sqrt (a' * b) + 1) :=
+    Nat.lt_of_le_of_lt hsq hlt
+  have hle : Nat.sqrt (a * b) < Nat.sqrt (a' * b) + 1 :=
+    Nat.mul_self_lt_mul_self_iff.mp hlt2
+  omega
+
+/-- Raising the second surface never lowers the mixed friction. -/
+theorem combineFriction_mono_right {a b b' : Nat} (hb : b ≤ b') :
+    combineFriction a b ≤ combineFriction a b' := by
+  unfold combineFriction
+  rw [Nat.mul_comm a b, Nat.mul_comm a b']
+  exact combineFriction_mono_left hb
+
+/-- Mixing a surface with itself keeps the same coefficient. -/
+theorem combineFriction_self (a : Nat) : combineFriction a a = a := by
+  unfold combineFriction
+  have h1 : Nat.sqrt (a * a) * Nat.sqrt (a * a) ≤ a * a := Nat.sqrt_le (a * a)
+  have h2 : a * a < (Nat.sqrt (a * a) + 1) * (Nat.sqrt (a * a) + 1) :=
+    Nat.lt_succ_sqrt (a * a)
+  have hs : Nat.sqrt (a * a) ≤ a := Nat.mul_self_le_mul_self_iff.mp h1
+  have ha : a < Nat.sqrt (a * a) + 1 := Nat.mul_self_lt_mul_self_iff.mp h2
+  omega
+
+/-- The integer square root of zero is zero. -/
+theorem nat_sqrt_zero : Nat.sqrt 0 = 0 := by
+  have h := Nat.sqrt_le 0
+  have h0 : Nat.sqrt 0 * Nat.sqrt 0 = 0 := Nat.eq_zero_of_le_zero h
+  rcases Nat.mul_eq_zero.mp h0 with h0' | h0' <;> exact h0'
+
+/-- A frictionless first surface makes the pair frictionless. -/
+theorem combineFriction_zero_left (b : Nat) : combineFriction 0 b = 0 := by
+  unfold combineFriction
+  rw [Nat.zero_mul, nat_sqrt_zero]
+
+/-- A frictionless second surface makes the pair frictionless. -/
+theorem combineFriction_zero_right (a : Nat) : combineFriction a 0 = 0 := by
+  unfold combineFriction
+  rw [Nat.mul_zero, nat_sqrt_zero]
+
+/-- Worked example from the OBB parity tests: a 1000‰ body on the default
+500‰ static wall mixes to 707‰ (`isqrt 500000 = 707`). -/
+theorem combineFriction_full_static : combineFriction 1000 500 = 707 := by
+  unfold combineFriction
+  have hlow : 707 * 707 ≤ 1000 * 500 := by decide
+  have hup : 1000 * 500 < 708 * 708 := by decide
+  have hle : 707 ≤ Nat.sqrt (1000 * 500) := by
+    apply Nat.le_of_not_lt
+    intro hslt
+    have hle1 : Nat.sqrt (1000 * 500) + 1 ≤ 707 := Nat.succ_le_of_lt hslt
+    have hsqle : (Nat.sqrt (1000 * 500) + 1) * (Nat.sqrt (1000 * 500) + 1)
+        ≤ 707 * 707 := Nat.mul_self_le_mul_self hle1
+    have hcontra : (Nat.sqrt (1000 * 500) + 1) * (Nat.sqrt (1000 * 500) + 1)
+        < (Nat.sqrt (1000 * 500) + 1) * (Nat.sqrt (1000 * 500) + 1) :=
+      Nat.lt_of_le_of_lt (Nat.le_trans hsqle hlow) (Nat.lt_succ_sqrt (1000 * 500))
+    exact Nat.lt_irrefl _ hcontra
+  have hlt708 : Nat.sqrt (1000 * 500) < 708 := by
+    apply Nat.mul_self_lt_mul_self_iff.mp
+    exact Nat.lt_of_le_of_lt (Nat.sqrt_le (1000 * 500)) hup
+  omega
+
+#print axioms combineFriction_le_max
+#print axioms combineFriction_between_min_max
+#print axioms combineFriction_mono_left
+#print axioms combineFriction_mono_right
+#print axioms combineFriction_self
+#print axioms combineFriction_zero_left
+#print axioms combineFriction_zero_right
+#print axioms combineFriction_full_static
 
 #print axioms tmod_bounds
 #print axioms commonVelocity_rounding_bound

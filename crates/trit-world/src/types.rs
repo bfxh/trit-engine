@@ -15,6 +15,24 @@ pub const IDENTITY_ORIENTATION_Q30: [i32; 4] = [0, 0, 0, QUAT_ONE];
 /// sub-steps on a corrupt scene or an absurd gameplay value.
 pub const MAX_BODY_SPIN_MRAD_S: i64 = 100_000;
 
+/// Default Coulomb friction for a body and a static wall, per mille.
+///
+/// Matches the default friction of a `BodyDesc` in `trit-physics` (0.5). The
+/// default pair therefore combines to 500‰ in both solvers.
+pub const DEFAULT_BODY_FRICTION_PERMILLE: u16 = 500;
+
+/// Largest accepted Coulomb friction, per mille.
+pub const MAX_BODY_FRICTION_PERMILLE: u16 = 1_000;
+
+/// Combine two surface frictions the way `trit-physics` combines its
+/// coefficients: the geometric mean `floor(sqrt(a · b))`, per mille.
+pub fn combine_friction_permille(a: u16, b: u16) -> u16 {
+    crate::joints::isqrt(
+        i128::from(a.min(MAX_BODY_FRICTION_PERMILLE))
+            * i128::from(b.min(MAX_BODY_FRICTION_PERMILLE)),
+    ) as u16
+}
+
 /// Default tangential grip for a sphere on a static support, per mille.
 ///
 /// Static geometry has no velocity of its own, so a sphere that touches a
@@ -224,6 +242,14 @@ pub struct Body {
     /// path or a renderer. A level pack resolves the number to a name/path; a
     /// standalone world leaves it zero.
     pub asset: u64,
+    /// Coulomb friction of this body's surface, per mille (`0..=1000`).
+    ///
+    /// Resolved OBB contacts combine the two surfaces with the integer square
+    /// root of their product: `isqrt(fa · fb)`, matching the `sqrt(fa · fb)`
+    /// rule of `trit-physics`. A static wall participates with the default
+    /// [`DEFAULT_BODY_FRICTION_PERMILLE`], so the default pair is 500‰ in both
+    /// solvers. Set with [`World::set_body_friction`].
+    pub friction_permille: u16,
 }
 
 impl Body {

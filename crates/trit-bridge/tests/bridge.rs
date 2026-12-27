@@ -378,6 +378,7 @@ fn export_body_into_plain_value_leaves_interpolation_fields_alone() {
         stuck_ticks: 4,
         shape: WorldShape::Capsule(Capsule::new(100, 0)),
         asset: 0,
+        friction_permille: trit_world::DEFAULT_BODY_FRICTION_PERMILLE,
     };
     let mut physics = PhysicsWorld::new([0.0, 0.0, 0.0]);
     let handle = physics.add_dynamic(PhysicsShape::sphere(0.1), [1.0, 2.0, 3.0]);
@@ -388,6 +389,32 @@ fn export_body_into_plain_value_leaves_interpolation_fields_alone() {
     assert_eq!(body.prev_center_mm, [-10, -20, -30]);
     assert_eq!(body.support_velocity_mm_s, [7, 8, 9]);
     assert_eq!(body.stuck_ticks, 4);
+}
+
+#[test]
+fn per_body_friction_round_trips_through_import_and_export() {
+    let mut world = World::new(2_000);
+    let id = world.spawn(1, cube([0, 100, 0], [100, 100, 100]), [0, 0, 0], 2);
+    for (permille, coefficient) in [(0u16, 0.0), (250, 0.25), (1_000, 1.0)] {
+        assert!(world.set_body_friction(1, id, permille));
+        let body = *world.zone(1).unwrap().body(id).unwrap();
+        let desc = desc_from_body(&body);
+        assert!(
+            (desc.friction - coefficient).abs() < 1e-12,
+            "{permille}‰ -> {}",
+            desc.friction
+        );
+    }
+
+    // Exporting the solved pose preserves the material fields untouched.
+    let mut physics = PhysicsWorld::new([0.0, 0.0, 0.0]);
+    let handle = physics.add_body(desc_from_body(world.zone(1).unwrap().body(id).unwrap()));
+    let rigid = physics.body(handle);
+    assert!(export_body_to_world(&mut world, 1, id, rigid));
+    assert_eq!(
+        world.zone(1).unwrap().body(id).unwrap().friction_permille,
+        1_000
+    );
 }
 
 #[test]

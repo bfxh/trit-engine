@@ -170,7 +170,7 @@ body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0\nend\n";
     assert_eq!(world.body_count(), 1);
 
     let upgraded = world.to_scene_text();
-    assert!(upgraded.starts_with("trit-world 17\n"), "{upgraded}");
+    assert!(upgraded.starts_with("trit-world 18\n"), "{upgraded}");
     assert!(upgraded.contains("zone 1\n"), "{upgraded}");
     assert_eq!(
         World::from_scene_text(&upgraded)
@@ -185,4 +185,64 @@ body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0\nend\n";
     let loaded = World::from_scene_text(&with_empty).expect("v5 loads");
     assert!(loaded.zone(9).is_some(), "empty zone survived the save");
     assert_eq!(loaded.zone(9).expect("zone 9").bodies().len(), 0);
+}
+
+#[test]
+fn body_friction_round_trips_and_default_is_omitted() {
+    let mut world = World::new(2_000);
+    let id = world.spawn(1, cube([0, 100, 0], 100), [0, 0, 0], 2);
+    let default_text = world.to_scene_text();
+    assert!(default_text.starts_with("trit-world 18\n"));
+    assert!(
+        !default_text.contains("friction:"),
+        "default friction 500 is omitted: {default_text}"
+    );
+    let loaded = World::from_scene_text(&default_text).expect("default loads");
+    assert_eq!(
+        loaded.zone(1).unwrap().body(id).unwrap().friction_permille,
+        trit_world::DEFAULT_BODY_FRICTION_PERMILLE
+    );
+
+    assert!(world.set_body_friction(1, id, 250));
+    let text = world.to_scene_text();
+    assert!(text.contains(" friction:250"), "{text}");
+    let loaded = World::from_scene_text(&text).expect("v18 friction loads");
+    assert_eq!(loaded.to_scene_text(), text);
+    assert_eq!(
+        loaded.zone(1).unwrap().body(id).unwrap().friction_permille,
+        250
+    );
+
+    // A v17 file has no friction token and loads with the default 500.
+    let legacy = text.replacen("trit-world 18", "trit-world 17", 1);
+    let legacy_without_friction = legacy.replace(" friction:250", "");
+    let loaded = World::from_scene_text(&legacy_without_friction).expect("v17 loads");
+    assert_eq!(
+        loaded.zone(1).unwrap().body(id).unwrap().friction_permille,
+        trit_world::DEFAULT_BODY_FRICTION_PERMILLE
+    );
+
+    // The setter clamps at 1000, and 1000 survives the round trip.
+    assert!(world.set_body_friction(1, id, 1_500));
+    assert_eq!(
+        world.zone(1).unwrap().body(id).unwrap().friction_permille,
+        1000
+    );
+    let text = world.to_scene_text();
+    assert!(text.contains(" friction:1000"), "{text}");
+    let loaded = World::from_scene_text(&text).expect("1000 loads");
+    assert_eq!(
+        loaded.zone(1).unwrap().body(id).unwrap().friction_permille,
+        1000
+    );
+
+    for (from, to) in [
+        (" friction:1000", " friction:1001"),
+        (" friction:1000", " friction:abc"),
+        (" friction:1000", " bouncy:1"),
+    ] {
+        let bad = text.replacen(from, to, 1);
+        let error = World::from_scene_text(&bad).expect_err("bad friction token rejected");
+        assert!(matches!(error, SceneError::Parse { .. }), "{error}");
+    }
 }

@@ -175,7 +175,7 @@ fn storm_field_roundtrips_scene_text_and_set_text() {
     assert_eq!(id, 1);
 
     let text = world.to_scene_text();
-    assert!(text.starts_with("trit-world 17\n"), "{text}");
+    assert!(text.starts_with("trit-world 18\n"), "{text}");
     assert!(
         text.contains(
             "field 1 3 1 storm 0 0 1250000 100000 8000 40000 15000 6000 600000 800000 2500 400000 1 250000\n"

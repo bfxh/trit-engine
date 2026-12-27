@@ -8,9 +8,9 @@
 //! # Commands and zones
 //!
 //! [`ReplayCommand`] is the replayable command set: `SpawnBox`, `Despawn`, `Teleport`,
-//! `SetVelocity`, `SetBodyAsset`, `SetBodyOrientation`, `SetBodySpin`, `AddStatic`,
-//! `RemoveStatic`, `AddField`, `SetField`, `RemoveField`, `AddJoint`, `SetJoint`,
-//! `RemoveJoint` and `Signal`.
+//! `SetVelocity`, `SetBodyAsset`, `SetBodyFriction`, `SetBodyOrientation`, `SetBodySpin`,
+//! `AddStatic`, `RemoveStatic`, `AddField`, `SetField`, `RemoveField`, `AddJoint`, `SetJoint`,
+//! `SetJointSettings`, `SetJointAngle`, `RemoveJoint` and `Signal`.
 //! `From<trit_mod::Command>` converts mod commands (`SpawnBox` gets `asset = 0`,
 //! `EmitSignal` becomes `Signal`), so mod host output can be recorded directly.
 //! [`apply_command`] validates everything before mutating and leaves the world
@@ -28,9 +28,10 @@
 //!   instead of exhausting memory during grid insertion).
 //! - `AddStatic` needs `min <= max`, checked `max - min` and the same cell budget.
 //! - `Teleport` needs an existing body and checked `center ± half`; `SetVelocity`,
-//!   `SetBodyAsset`, `SetBodyOrientation`, `SetBodySpin`, `Despawn`, `RemoveStatic`
-//!   need the target to exist. Orientation is normalised by the world setter and
-//!   spin is clamped to `MAX_BODY_SPIN_MRAD_S`.
+//!   `SetBodyAsset`, `SetBodyFriction`, `SetBodyOrientation`, `SetBodySpin`, `Despawn`,
+//!   `RemoveStatic` need the target to exist. Orientation is normalised by the world
+//!   setter, spin is clamped to `MAX_BODY_SPIN_MRAD_S`, and body friction must be
+//!   `0..=1000` per mille (above 1000 is rejected as `InvalidBodyFriction`).
 //! - `Signal` only emits text (at most [`MAX_SIGNAL_BYTES`] UTF-8 bytes) and never
 //!   changes the world.
 //!

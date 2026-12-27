@@ -867,7 +867,7 @@ fn replay_seed_carries_force_fields_through_recording_and_playback() {
     assert_ne!(text0, text1, "the fields actually move the body");
     let replay = recorder.finish();
 
-    assert!(replay.initial_text().starts_with("trit-world 17\n"));
+    assert!(replay.initial_text().starts_with("trit-world 18\n"));
     assert!(
         replay
             .initial_text()

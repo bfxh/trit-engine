@@ -54,6 +54,8 @@ pub enum ReplayError {
     InvalidJointFlag(u8),
     /// A binary joint-settings record carried values outside their domain.
     InvalidJointSettings,
+    /// A body friction command or record carried a value above 1000‰.
+    InvalidBodyFriction(u16),
     /// A binary field spec carried an enabled byte other than `0` or `1`.
     InvalidFieldEnabled(u8),
     /// A binary field spec carried a field-kind tag unknown to this crate.
@@ -165,6 +167,9 @@ impl fmt::Display for ReplayError {
                 write!(f, "joint settings flag must be 0 or 1, found {byte}")
             }
             Self::InvalidJointSettings => write!(f, "joint settings are out of domain"),
+            Self::InvalidBodyFriction(value) => {
+                write!(f, "body friction {value}‰ exceeds 1000")
+            }
             Self::InvalidFieldEnabled(byte) => {
                 write!(f, "field enabled flag must be 0 or 1, found {byte}")
             }

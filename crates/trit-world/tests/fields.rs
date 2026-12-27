@@ -383,7 +383,7 @@ fn field_management_set_remove_clear() {
 
 #[test]
 fn scene_text_round_trips_every_field_kind_and_next_field() {
-    assert_eq!(SCENE_VERSION, 17);
+    assert_eq!(SCENE_VERSION, 18);
     let gravity_spec = FieldSpec::new(FieldKind::PointGravity {
         center_mm: [10, -20, 30],
         gm_mm3_s2: 1_000_000_000_000,
@@ -424,7 +424,7 @@ fn scene_text_round_trips_every_field_kind_and_next_field() {
     let body = 1;
 
     let text = world.to_scene_text();
-    assert!(text.starts_with("trit-world 17\n"), "{text}");
+    assert!(text.starts_with("trit-world 18\n"), "{text}");
     assert!(text.contains("next 2 2 1 6 1\n"), "{text}");
     assert!(
         text.contains("field 1 1 1 gravity 10 -20 30 1000000000000 1000 50000\n"),
@@ -478,7 +478,7 @@ body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0 0 box spin:0:0:0 quat:0:0
     let mut world = World::from_scene_text(text).expect("v10 still loads");
     assert!(world.fields().is_empty());
     let upgraded = world.to_scene_text();
-    assert!(upgraded.starts_with("trit-world 17\n"), "{upgraded}");
+    assert!(upgraded.starts_with("trit-world 18\n"), "{upgraded}");
     assert!(upgraded.contains("next 2 1 1 1 1\n"), "{upgraded}");
     assert!(!upgraded.contains("field "), "{upgraded}");
     let spec = FieldSpec::new(FieldKind::WindDrag {
@@ -494,7 +494,7 @@ body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0 0 box spin:0:0:0 quat:0:0
     assert_eq!(reloaded.fields(), world.fields());
 
     // A malformed field version number is still rejected with the range error.
-    let bad = text.replacen("trit-world 10", "trit-world 18", 1);
+    let bad = text.replacen("trit-world 10", "trit-world 19", 1);
     let error = World::from_scene_text(&bad).expect_err("future version rejected");
     assert!(format!("{error}").contains("trit-world 1"), "{error}");
 }

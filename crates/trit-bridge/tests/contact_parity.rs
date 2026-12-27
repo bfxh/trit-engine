@@ -364,3 +364,139 @@ fn sub_millimetre_step_rounds_only_in_the_integer_layer() {
     assert_eq!(w.velocity_mm_s[0], 250);
     assert!((physics.body(handles[0]).linear_velocity()[0] - 0.25).abs() < 1.0e-9);
 }
+
+fn turn_z_45() -> [i32; 4] {
+    let scale = trit_world::QUAT_ONE as f64;
+    let s = (std::f64::consts::FRAC_PI_8.sin() * scale).round() as i32;
+    let c = (std::f64::consts::FRAC_PI_8.cos() * scale).round() as i32;
+    [0, 0, s, c]
+}
+
+/// Build an f64 mirror that keeps each world body's per-body friction and gives
+/// the fixed floor the default 500‰ surface of the integer OBB solver.
+fn physics_friction_mirror(
+    world: &World,
+    ids: &[u64],
+    gravity: [f64; 3],
+    statics: &[([i64; 3], [i64; 3])],
+) -> (PhysicsWorld, Vec<trit_physics::BodyId>) {
+    let mut physics = PhysicsWorld::new(gravity);
+    let mut handles = Vec::new();
+    for &id in ids {
+        let body = world_body(world, id);
+        let mut desc = desc_from_body(&body);
+        desc.restitution = 0.0;
+        desc.linear_damping = 0.0;
+        desc.angular_damping = 0.0;
+        handles.push(physics.add_body(desc));
+    }
+    for &(center, half) in statics {
+        let mut desc = BodyDesc::fixed(PhysicsShape::Box {
+            half_extents: [mm_to_m(half[0]), mm_to_m(half[1]), mm_to_m(half[2])],
+        });
+        desc.position = [mm_to_m(center[0]), mm_to_m(center[1]), mm_to_m(center[2])];
+        desc.friction = 0.5;
+        desc.restitution = 0.0;
+        physics.add_body(desc);
+    }
+    (physics, handles)
+}
+
+fn rotated_slide_after_ticks(
+    friction_permille: u16,
+    ticks: usize,
+) -> (i64, f64, [i64; 3], [f64; 3]) {
+    let mut world = World::new(2_000);
+    world.add_static(ZONE, Aabb::new([-5_000, -250, -5_000], [5_000, 0, 5_000]));
+    let body = world.spawn(
+        ZONE,
+        Aabb::new([-200, 110, -100], [200, 310, 100]),
+        [1_000, 0, 0],
+        1,
+    );
+    assert!(world.set_body_friction(ZONE, body, friction_permille));
+    assert!(world.set_body_orientation_q30(ZONE, body, turn_z_45()));
+    world.add_field(
+        ZONE,
+        FieldSpec::new(FieldKind::BoxAccel {
+            min_mm: [-100_000; 3],
+            max_mm: [100_000; 3],
+            accel_mm_s2: [0, -10_000, 0],
+        }),
+    );
+    let (mut physics, handles) = physics_friction_mirror(
+        &world,
+        &[body],
+        [0.0, -10.0, 0.0],
+        &[([0, -250, 0], [5_000, 250, 5_000])],
+    );
+    for _ in 0..ticks {
+        world.tick(DT_NS);
+        physics.step(DT);
+    }
+    let w = world_body(&world, body);
+    let p = physics.body(handles[0]);
+    (
+        w.center_mm[0],
+        p.position()[0] * 1000.0,
+        w.velocity_mm_s,
+        p.linear_velocity(),
+    )
+}
+
+#[test]
+fn rotated_slide_friction_orders_match_across_layers() {
+    for ticks in [1usize, 10] {
+        let ice = rotated_slide_after_ticks(0, ticks);
+        let default = rotated_slide_after_ticks(500, ticks);
+        let grip = rotated_slide_after_ticks(1_000, ticks);
+        println!(
+            "ticks={ticks}: ice=(x={}, v={:?}; px={:.2}, pv={:?}) default=(x={}, v={:?}; px={:.2}, pv={:?}) grip=(x={}, v={:?}; px={:.2}, pv={:?})",
+            ice.0, ice.2, ice.1, ice.3,
+            default.0, default.2, default.1, default.3,
+            grip.0, grip.2, grip.1, grip.3
+        );
+        // The integer step plans whole millimetres, so its centre order can
+        // differ by one rounding millimetre; the velocity order is strict in
+        // both layers, and both layers land within 100 mm/s of each other.
+        assert!(
+            default.0 <= ice.0 + 1 && grip.0 <= default.0 + 1,
+            "integer slide ordering: ice={} default={} grip={}",
+            ice.0,
+            default.0,
+            grip.0
+        );
+        assert!(
+            default.2[0] <= ice.2[0] && grip.2[0] <= default.2[0],
+            "integer velocity ordering: ice={:?} default={:?} grip={:?}",
+            ice.2,
+            default.2,
+            grip.2
+        );
+        assert!(
+            default.1 <= ice.1 + 1.0e-6 && grip.1 <= default.1 + 1.0e-6,
+            "physics slide ordering: ice={} default={} grip={}",
+            ice.1,
+            default.1,
+            grip.1
+        );
+        assert!(
+            default.3[0] <= ice.3[0] + 1.0e-9 && grip.3[0] <= default.3[0] + 1.0e-9,
+            "physics velocity ordering: ice={:?} default={:?} grip={:?}",
+            ice.3,
+            default.3,
+            grip.3
+        );
+        for (label, world_v, physics_v) in [
+            ("ice", ice.2[0], ice.3[0]),
+            ("default", default.2[0], default.3[0]),
+            ("grip", grip.2[0], grip.3[0]),
+        ] {
+            assert!(
+                (world_v as f64 - physics_v * 1000.0).abs() <= 100.0,
+                "{label}: world {world_v} mm/s vs physics {} mm/s",
+                physics_v * 1000.0
+            );
+        }
+    }
+}

@@ -97,7 +97,8 @@
   - 零偏置限位速度不等式：`lower_limit_zero_bias_no_impulse_at_rest`、`lower_limit_zero_bias_no_impulse_when_separating`、`upper_limit_zero_bias_no_impulse_when_separating` 说明静止或已在分离方向的物体不会收到限位冲量；`lower_limit_zero_bias_stops_approach`、`upper_limit_zero_bias_stops_approach` 说明仅把接近速度精确压到 0，不再留下 Baumgarte `±bias` 速度；`zero_bias_deep_overshoot_lands_without_velocity` 把两者与第 125 轮 split 位置投影合成：静止深穿透首 tick 不注入速度，位置投影一步落到停止位。
   - 未建模：trit-world 整数解缠的 `i128` 最近 `2π` 取整与半圈远离零 tie、限位方向 `Q30` 换算截断与 `i64` 饱和、`trit-physics` `f64` 位置修正系数（由 Rust 单测与跨层 parity 覆盖）。
 
-以上定理都在各自文件末尾 `#print axioms` 自检，只依赖 `propext` / `Classical.choice` / `Quot.sound`（或零公理），没有 `sorry`。
+- 逐体摩擦配对组合内核（第 127 轮，`TritEngine/IntegerContactKernel.lean`，对应 `crates/trit-world/src/types.rs` 的 `combine_friction_permille` / `isqrt(a·b)`，静态墙按 500‰）：`combineFriction_le_max`（配对摩擦不超过两面中较抓的一侧）、`combineFriction_between_min_max`（配对摩擦在两面之间，混合不越界）、`combineFriction_mono_left` / `combineFriction_mono_right`（任一表面增大，配对摩擦不降，对应 OBB 摩擦锥随系数单调收紧）、`combineFriction_self` / `combineFriction_zero_left` / `combineFriction_zero_right`（相同表面保持系数，零摩擦一侧使配对无摩擦）、`combineFriction_full_static`（1000‰ 动体对 500‰ 静态墙混合为 707‰，与 OBB parity 实测一致）；`nat_sqrt_zero` 记录 `Nat.sqrt 0 = 0`。未建模：`i128` 乘法溢出（输入已夹在 `0..=1000`）、Rust `isqrt` 实现细节（由 Rust 单测断言）。
+- 以上定理都在各自文件末尾 `#print axioms` 自检，只依赖 `propext` / `Classical.choice` / `Quot.sound`（或零公理），没有 `sorry`。
 
 ## 未验证
 

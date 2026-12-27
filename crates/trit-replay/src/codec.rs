@@ -1,13 +1,13 @@
 //! Versioned binary persistence for [`Replay`].
 //!
-//! # Format (version 7)
+//! # Format (version 8)
 //!
 //! All integer fields are little-endian. The file starts with a 22-byte header:
 //!
 //! | Offset | Size | Field |
 //! |--------|------|-------|
 //! | 0      | 10   | magic `TRITREPLAY` (ASCII) |
-//! | 10     | 4    | format version (`u32`, currently `7`) |
+//! | 10     | 4    | format version (`u32`, currently `8`) |
 //! | 14     | 8    | checksum: FNV-1a 64 of every byte after this field |
 //! | 22     | ...  | payload |
 //!
@@ -19,7 +19,8 @@
 //! adds `SetJointSettings` (tag `17`); older files decode unchanged. Version 6
 //! extends that command with optional hinge limits and a motor; version-5
 //! files decode with those two fields absent. Version 7 adds
-//! `SetJointAngle` (tag `18`); older files decode unchanged.
+//! `SetJointAngle` (tag `18`); older files decode unchanged. Version 8 adds
+//! `SetBodyFriction` (tag `19`); older files decode unchanged.
 //!
 //! Payload, in order:
 //!
@@ -54,7 +55,9 @@
 //!     `motor_target_mrad_s i64`, `motor_max_torque_mnm i64` (both `0` when
 //!     absent);
 //!   - `18` `SetJointAngle` (v7): `id u64`, `angle_urad i64` (cumulative
-//!     relative hinge angle in microradians).
+//!     relative hinge angle in microradians);
+//!   - `19` `SetBodyFriction` (v8): `zone u64`, `body u64`,
+//!     `friction_permille u16` (`0..=1000`).
 //!
 //! A joint spec is `kind u8`, then `i64` parameters:
 //! - kind `1` distance: `anchor_a [i64; 3]`, `anchor_b [i64; 3]`, `rest_mm`;
@@ -102,11 +105,12 @@ use crate::{
 /// File magic: `TRITREPLAY`.
 pub(crate) const MAGIC: &[u8; 10] = b"TRITREPLAY";
 /// The format version this crate writes.
-pub(crate) const FORMAT_VERSION: u32 = 7;
+pub(crate) const FORMAT_VERSION: u32 = 8;
 /// Oldest format version this crate still decodes (version 1 has no field or
 /// joint commands, version 2 no joint commands, version 3 no orientation
 /// commands, version 4 no joint settings, version 5 no hinge limits/motors,
-/// version 6 no cumulative hinge angle command).
+/// version 6 no cumulative hinge angle command, version 7 no body friction
+/// command).
 pub(crate) const MIN_FORMAT_VERSION: u32 = 1;
 /// Magic (10) + version (4) + checksum (8).
 pub(crate) const HEADER_LEN: usize = 10 + 4 + 8;
@@ -132,6 +136,7 @@ const TAG_SET_BODY_ORIENTATION: u8 = 15;
 const TAG_SET_BODY_SPIN: u8 = 16;
 const TAG_SET_JOINT_SETTINGS: u8 = 17;
 const TAG_SET_JOINT_ANGLE: u8 = 18;
+const TAG_SET_BODY_FRICTION: u8 = 19;
 
 const JOINT_KIND_DISTANCE: u8 = 1;
 const JOINT_KIND_HINGE: u8 = 2;
@@ -178,6 +183,7 @@ pub(crate) fn command_encoded_len(command: &ReplayCommand) -> usize {
         ReplayCommand::SetBodyAsset { .. } => 1 + 8 + 8 + 8,
         ReplayCommand::SetBodyOrientation { .. } => 1 + 8 + 8 + 16,
         ReplayCommand::SetBodySpin { .. } => 1 + 8 + 8 + 24,
+        ReplayCommand::SetBodyFriction { .. } => 1 + 8 + 8 + 2,
         ReplayCommand::AddStatic { .. } => 1 + 8 + 24 + 24 + 8,
         ReplayCommand::RemoveStatic { .. } => 1 + 8 + 8,
         ReplayCommand::AddField { spec, .. } => 1 + 8 + field_spec_encoded_len(spec),
@@ -193,6 +199,10 @@ pub(crate) fn command_encoded_len(command: &ReplayCommand) -> usize {
 }
 
 fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u16(out: &mut Vec<u8>, value: u16) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
@@ -389,6 +399,16 @@ fn encode_command(out: &mut Vec<u8>, command: &ReplayCommand) {
             push_u64(out, *body);
             push_point(out, *spin_mrad_s);
         }
+        ReplayCommand::SetBodyFriction {
+            zone,
+            body,
+            friction_permille,
+        } => {
+            out.push(TAG_SET_BODY_FRICTION);
+            push_u64(out, *zone);
+            push_u64(out, *body);
+            push_u16(out, *friction_permille);
+        }
         ReplayCommand::AddStatic {
             zone,
             min_mm,
@@ -494,6 +514,11 @@ impl<'a> Cursor<'a> {
 
     fn u8(&mut self) -> Result<u8, ReplayError> {
         Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, ReplayError> {
+        let bytes = self.take(2)?;
+        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
     }
 
     fn u32(&mut self) -> Result<u32, ReplayError> {
@@ -635,6 +660,9 @@ fn decode_command(cursor: &mut Cursor<'_>, version: u32) -> Result<ReplayCommand
     if version < 7 && tag >= TAG_SET_JOINT_ANGLE {
         return Err(ReplayError::UnknownCommandTag(tag));
     }
+    if version < 8 && tag >= TAG_SET_BODY_FRICTION {
+        return Err(ReplayError::UnknownCommandTag(tag));
+    }
     match tag {
         TAG_SPAWN_BOX => Ok(ReplayCommand::SpawnBox {
             zone: cursor.u64()?,
@@ -673,6 +701,19 @@ fn decode_command(cursor: &mut Cursor<'_>, version: u32) -> Result<ReplayCommand
             body: cursor.u64()?,
             spin_mrad_s: cursor.point()?,
         }),
+        TAG_SET_BODY_FRICTION => {
+            let zone = cursor.u64()?;
+            let body = cursor.u64()?;
+            let friction_permille = cursor.u16()?;
+            if friction_permille > trit_world::MAX_BODY_FRICTION_PERMILLE {
+                return Err(ReplayError::InvalidBodyFriction(friction_permille));
+            }
+            Ok(ReplayCommand::SetBodyFriction {
+                zone,
+                body,
+                friction_permille,
+            })
+        }
         TAG_ADD_STATIC => Ok(ReplayCommand::AddStatic {
             zone: cursor.u64()?,
             min_mm: cursor.point()?,

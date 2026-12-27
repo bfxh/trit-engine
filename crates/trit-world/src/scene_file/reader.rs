@@ -36,6 +36,8 @@ pub(super) const WORLD_HEADER_V16: &str = "trit-world 16";
 
 pub(super) const WORLD_HEADER_V17: &str = "trit-world 17";
 
+pub(super) const WORLD_HEADER_V18: &str = "trit-world 18";
+
 /// Current world scene-text version written by [`World::to_scene_text`].
 ///
 /// Version 2 adds explicit `zone` records, so an empty zone (one with only a
@@ -80,8 +82,11 @@ pub(super) const WORLD_HEADER_V17: &str = "trit-world 17";
 /// unwrapped hinge angle in microradians (may exceed `[-π, π]`, so stops can
 /// sit beyond one turn). Versions 1-16 load; a v16-or-older hinge without an
 /// angle token starts from its current wrapped body pose. The next save
-/// writes 17.
-pub const SCENE_VERSION: u32 = 17;
+/// writes 17. Version 18 appends an optional per-body Coulomb friction token,
+/// `friction:<permille>`, after `quat:`; it is written only when the value
+/// differs from the default 500, and a missing token reads as 500. Versions
+/// 1-17 still load; the next save writes 18.
+pub const SCENE_VERSION: u32 = 18;
 
 pub(super) const SET_HEADER: &str = "trit-scenes 1";
 

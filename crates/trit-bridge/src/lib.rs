@@ -192,8 +192,9 @@ pub fn static_center_mm(wall: &StaticBox) -> [i64; 3] {
 /// [`BodyDesc`] for a world body.
 ///
 /// `mass == 0` yields a fixed body; otherwise a dynamic body of `mass` kg.
-/// Every shape imports its orientation and spin. Material and damping knobs
-/// stay at the `BodyDesc` defaults because the world body does not carry them.
+/// Every shape imports its orientation, spin and per-body Coulomb friction
+/// (`friction_permille / 1000`). Damping knobs stay at the `BodyDesc` defaults
+/// because the world body does not carry them.
 pub fn desc_from_body(body: &Body) -> BodyDesc {
     let shape = body_shape(body);
     let dynamic = body.mass != 0;
@@ -202,6 +203,7 @@ pub fn desc_from_body(body: &Body) -> BodyDesc {
     } else {
         BodyDesc::fixed(shape)
     };
+    desc.friction = body.friction_permille as f64 / 1_000.0;
     desc.position = [
         mm_to_m(body.center_mm[0]),
         mm_to_m(body.center_mm[1]),

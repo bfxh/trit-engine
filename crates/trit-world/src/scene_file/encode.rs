@@ -46,9 +46,14 @@ pub(super) fn write_world_lines(world: &World, out: &mut String) {
             body.orientation_q30[2],
             body.orientation_q30[3]
         );
+        let friction = if body.friction_permille != crate::DEFAULT_BODY_FRICTION_PERMILLE {
+            format!(" friction:{}", body.friction_permille)
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "body {zone} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {shape} {spin} {quat}",
+            "body {zone} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {shape} {spin} {quat}{friction}",
             body.id,
             body.half_mm[0],
             body.half_mm[1],

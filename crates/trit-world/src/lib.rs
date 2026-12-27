@@ -76,8 +76,9 @@ pub use self::set::{SetStats, WorldSet};
 pub use self::sleep::{SLEEP_ANGULAR_SPEED_MRAD_S, SLEEP_LINEAR_SPEED_MM_S, SLEEP_TICKS};
 use self::sweep::*;
 pub use self::types::{
-    Body, HitTarget, RayHit, World, Zone, ZoneOverlap, DEFAULT_STATIC_ROLLING_GRIP_PERMILLE,
-    IDENTITY_ORIENTATION_Q30, MAX_BODY_SPIN_MRAD_S, QUAT_ONE,
+    combine_friction_permille, Body, HitTarget, RayHit, World, Zone, ZoneOverlap,
+    DEFAULT_BODY_FRICTION_PERMILLE, DEFAULT_STATIC_ROLLING_GRIP_PERMILLE, IDENTITY_ORIENTATION_Q30,
+    MAX_BODY_FRICTION_PERMILLE, MAX_BODY_SPIN_MRAD_S, QUAT_ONE,
 };
 
 #[cfg(test)]

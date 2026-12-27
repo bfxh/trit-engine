@@ -86,11 +86,11 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
                 world.zone_mut(id);
             }
             "body" => {
-                if !matches!(fields.len(), 19..=21 | 23) {
+                if !matches!(fields.len(), 19..=21 | 23 | 24) {
                     return Err(parse_error(
                         line,
                         format!(
-                            "expected 19 to 21 or 23 fields on `body`, found {}",
+                            "expected 19 to 21, 23 or 24 fields on `body`, found {}",
                             fields.len()
                         ),
                     ));
@@ -133,10 +133,28 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
                 } else {
                     Shape::Box
                 };
-                let (angular_velocity, orientation) = if fields.len() == 23 {
+                let (angular_velocity, orientation) = if fields.len() >= 23 {
                     (parse_spin(fields[21], line)?, parse_quat(fields[22], line)?)
                 } else {
                     ([0; 3], crate::IDENTITY_ORIENTATION_Q30)
+                };
+                let friction_permille = if fields.len() == 24 {
+                    let token = fields[23];
+                    let Some(rest) = token.strip_prefix("friction:") else {
+                        return Err(parse_error(line, format!("unknown body token `{token}`")));
+                    };
+                    let value: u16 = rest.parse().map_err(|_| {
+                        parse_error(line, format!("malformed body friction `{token}`"))
+                    })?;
+                    if value > crate::MAX_BODY_FRICTION_PERMILLE {
+                        return Err(parse_error(
+                            line,
+                            format!("body friction `{token}` exceeds 1000"),
+                        ));
+                    }
+                    value
+                } else {
+                    crate::DEFAULT_BODY_FRICTION_PERMILLE
                 };
                 let body = Body {
                     id,
@@ -154,6 +172,7 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
                     stuck_ticks: u32_at(&fields, 18, line, "stuck ticks")?,
                     shape,
                     asset,
+                    friction_permille,
                 };
                 // Validate the box before mutating the world.
                 box_from_center(center, half, line)?;

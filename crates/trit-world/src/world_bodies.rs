@@ -115,6 +115,7 @@ impl World {
                 stuck_ticks: 0,
                 shape: Shape::Box,
                 asset,
+                friction_permille: DEFAULT_BODY_FRICTION_PERMILLE,
             });
             zone.grid.insert(body);
             id
@@ -164,6 +165,7 @@ impl World {
                 stuck_ticks: 0,
                 shape: Shape::Capsule(capsule),
                 asset,
+                friction_permille: DEFAULT_BODY_FRICTION_PERMILLE,
             });
             zone.grid.insert(aabb);
         }
@@ -260,6 +262,25 @@ impl World {
             return false;
         };
         body.asset = asset;
+        true
+    }
+
+    /// Change a body's Coulomb friction, per mille, clamped to
+    /// [`MAX_BODY_FRICTION_PERMILLE`].
+    ///
+    /// Applies to resolved OBB contacts on the next tick; `0` is frictionless
+    /// ice, `1000` is full grip. Returns `false` for a missing zone or body.
+    /// The body is woken so a resting stack resolves its contacts again.
+    pub fn set_body_friction(&mut self, zone: u64, id: u64, friction_permille: u16) -> bool {
+        let friction = friction_permille.min(MAX_BODY_FRICTION_PERMILLE);
+        let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == zone) else {
+            return false;
+        };
+        let Some(body) = zone_ref.bodies.iter_mut().find(|body| body.id == id) else {
+            return false;
+        };
+        body.friction_permille = friction;
+        self.note_activity(zone, id);
         true
     }
 

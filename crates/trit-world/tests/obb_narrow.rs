@@ -160,3 +160,57 @@ fn rotated_box_resting_contact_is_stable_across_ticks() {
         body.angular_velocity_mrad_s
     );
 }
+
+fn slide_vx_after_one_tick(friction_permille: u16) -> i64 {
+    let mut world = World::new(2_000);
+    world.add_static(1, floor());
+    let id = world.spawn(1, Aabb::cube([0, 150, 0], 100), [0, 0, 0], 1);
+    assert!(world.set_body_friction(1, id, friction_permille));
+    assert!(world.set_body_half_keep_feet(1, id, [200, 100, 100]));
+    assert!(world.set_body_orientation_q30(1, id, turn_z_45()));
+    assert!(world.teleport_body(1, id, [0, 150, 0]));
+    assert!(world.set_velocity(1, id, [1_000, -200, 0]));
+    world.tick(16_666_666);
+    world.zone(1).unwrap().body(id).unwrap().velocity_mm_s[0]
+}
+
+#[test]
+fn per_body_friction_scales_obb_static_contact_cone() {
+    let ice = slide_vx_after_one_tick(0);
+    let default = slide_vx_after_one_tick(500);
+    let grip = slide_vx_after_one_tick(1_000);
+    assert!(
+        ice >= 995,
+        "zero friction leaves the slide almost untouched: {ice}"
+    );
+    assert!(
+        default < 995,
+        "default 500‰ contact damps the slide: {default}"
+    );
+    assert!(
+        grip < default,
+        "full body friction (static wall 500‰ -> 707‰) damps more than default: grip={grip}, default={default}"
+    );
+}
+
+#[test]
+fn combine_friction_matches_geometric_mean_and_helper_clamps() {
+    use trit_world::combine_friction_permille;
+    assert_eq!(combine_friction_permille(500, 500), 500);
+    assert_eq!(combine_friction_permille(500, 1_000), 707);
+    assert_eq!(combine_friction_permille(250, 1_000), 500);
+    assert_eq!(combine_friction_permille(100, 400), 200);
+    assert_eq!(combine_friction_permille(0, 1_000), 0);
+    assert_eq!(combine_friction_permille(1_000, 0), 0);
+    assert_eq!(combine_friction_permille(2_000, 2_000), 1_000);
+
+    let mut world = World::new(2_000);
+    let id = world.spawn(1, Aabb::cube([0, 0, 0], 100), [0, 0, 0], 1);
+    assert!(world.set_body_friction(1, id, 1_200));
+    assert_eq!(
+        world.zone(1).unwrap().body(id).unwrap().friction_permille,
+        1_000
+    );
+    assert!(!world.set_body_friction(1, id + 1, 500));
+    assert!(!world.set_body_friction(2, id, 500));
+}

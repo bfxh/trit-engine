@@ -9,9 +9,11 @@
 //! the overlap along the normal by inverse-mass weights, builds one constraint
 //! row per contact with the point effective mass (linear + lever-arm angular
 //! term), and solves the rows iteratively with Coulomb friction on two tangent
-//! directions. Accumulated impulses warm-start the next tick's matching
-//! contacts. Upright box pairs are untouched: the AABB solver already solved
-//! them.
+//! directions. The friction cone combines the two surfaces with
+//! `isqrt(fa · fb)` (a static wall uses the default 500‰), matching the
+//! `sqrt(fa · fb)` rule of `trit-physics`. Accumulated impulses warm-start the
+//! next tick's matching contacts. Upright box pairs are untouched: the AABB
+//! solver already solved them.
 
 use std::collections::BTreeMap;
 
@@ -28,9 +30,6 @@ const Q30: i128 = 1 << 30;
 const OBB_IMPULSE_SCALE: i128 = 1_000;
 /// Sequential-impulse velocity iterations per OBB contact.
 const OBB_VELOCITY_ITERATIONS: usize = 4;
-/// Coulomb friction coefficient for OBB contacts, per mille. Matches
-/// `trit-physics`'s default dynamic friction (`0.5`).
-const OBB_FRICTION_PERMILLE: i128 = 500;
 /// Warm-start cache reuse threshold: cached normal must stay within ~18° of
 /// the current contact normal (`dot >= 0.95` for unit vectors).
 const OBB_WARM_NORMAL_COS_PERCENT: i128 = 95;
@@ -231,6 +230,16 @@ fn build_constraint(
         return None;
     }
 
+    let friction_permille = match &static_body {
+        Some((_, a_body)) => i128::from(combine_friction_permille(
+            a_body.friction_permille,
+            dynamic_body.1.friction_permille,
+        )),
+        None => i128::from(combine_friction_permille(
+            dynamic_body.1.friction_permille,
+            DEFAULT_BODY_FRICTION_PERMILLE,
+        )),
+    };
     let mut constraint = ObbConstraint {
         key,
         a: static_body.map(|(index, _)| index),
@@ -241,7 +250,7 @@ fn build_constraint(
         radius_b,
         k_n,
         k_t,
-        friction_permille: OBB_FRICTION_PERMILLE,
+        friction_permille,
         jn: 0,
         jt: [0; 2],
         warm_impulse: [0; 3],

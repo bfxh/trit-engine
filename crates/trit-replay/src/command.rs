@@ -38,8 +38,9 @@ pub const MAX_BOX_CELLS: u64 = 1_048_576;
 ///
 /// Not every command is available from the mod scripting language: `SetBodyAsset`,
 /// `AddStatic`, `RemoveStatic`, `AddField`, `SetField`, `RemoveField`, the
-/// joint commands `AddJoint`, `SetJoint`, `SetJointSettings`, `RemoveJoint`, and the orientation
-/// commands `SetBodyOrientation`, `SetBodySpin` have no script opcode, but
+/// joint commands `AddJoint`, `SetJoint`, `SetJointSettings`, `RemoveJoint`, and the material
+/// and orientation commands `SetBodyFriction`, `SetBodyOrientation`, `SetBodySpin` have no
+/// script opcode, but
 /// scripts can emit the other variants, which
 /// [`From<trit_mod::Command>`] converts (with `asset = 0` for `SpawnBox` and
 /// `EmitSignal` mapped to [`ReplayCommand::Signal`]).
@@ -120,6 +121,20 @@ pub enum ReplayCommand {
         body: u64,
         /// New angular velocity `[x, y, z]` in milliradians per second.
         spin_mrad_s: [i64; 3],
+    },
+    /// Replace an existing body's Coulomb friction in per mille (`0..=1000`).
+    ///
+    /// Values above 1000 are rejected before the world is touched. The world
+    /// resolves OBB contacts against the other surface with
+    /// `isqrt(fa · fb)` (a static wall participates as 500‰) and wakes the
+    /// body so a resting stack re-solves its contacts.
+    SetBodyFriction {
+        /// Zone holding the body; must exist and be non-zero.
+        zone: u64,
+        /// Body id.
+        body: u64,
+        /// New friction coefficient per mille (`0..=1000`).
+        friction_permille: u16,
     },
     /// Add an axis-aligned static box to an existing zone.
     AddStatic {
@@ -384,6 +399,24 @@ pub fn apply_command(
         } => {
             body_in_zone(world, *zone, *body)?;
             if world.set_body_spin(*zone, *body, *spin_mrad_s) {
+                Ok(ReplayEffect::Changed)
+            } else {
+                Err(ReplayError::BodyNotFound {
+                    zone: *zone,
+                    body: *body,
+                })
+            }
+        }
+        ReplayCommand::SetBodyFriction {
+            zone,
+            body,
+            friction_permille,
+        } => {
+            body_in_zone(world, *zone, *body)?;
+            if *friction_permille > trit_world::MAX_BODY_FRICTION_PERMILLE {
+                return Err(ReplayError::InvalidBodyFriction(*friction_permille));
+            }
+            if world.set_body_friction(*zone, *body, *friction_permille) {
                 Ok(ReplayEffect::Changed)
             } else {
                 Err(ReplayError::BodyNotFound {

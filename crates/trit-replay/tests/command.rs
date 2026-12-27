@@ -127,6 +127,22 @@ fn every_command_kind_applies_with_the_expected_effect() {
         ReplayEffect::Changed
     );
     assert_eq!(world.zone(1).unwrap().body(1).unwrap().asset, 77);
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetBodyFriction {
+                zone: 1,
+                body: 1,
+                friction_permille: 250,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_eq!(
+        world.zone(1).unwrap().body(1).unwrap().friction_permille,
+        250
+    );
 
     // Signal: emits text, never changes the world.
     let before = digest_world(&world);
@@ -1171,6 +1187,76 @@ fn orientation_and_spin_commands_apply_validate_and_normalise() {
             zone: 1,
             body: 99,
             orientation_q30: [0, 0, 0, QUAT_ONE],
+        },
+        |error| matches!(error, ReplayError::BodyNotFound { zone: 1, body: 99 }),
+    );
+}
+
+#[test]
+fn set_body_friction_validates_domain_and_targets() {
+    let mut world = world_with_zones();
+    assert_eq!(
+        apply_command(&mut world, &spawn_box(1, [0, 100, 0])).unwrap(),
+        ReplayEffect::Body(1)
+    );
+    assert_eq!(
+        world.zone(1).unwrap().body(1).unwrap().friction_permille,
+        trit_world::DEFAULT_BODY_FRICTION_PERMILLE
+    );
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetBodyFriction {
+                zone: 1,
+                body: 1,
+                friction_permille: 1000,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_eq!(
+        world.zone(1).unwrap().body(1).unwrap().friction_permille,
+        1000
+    );
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetBodyFriction {
+                zone: 1,
+                body: 1,
+                friction_permille: 0,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_eq!(world.zone(1).unwrap().body(1).unwrap().friction_permille, 0);
+
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetBodyFriction {
+            zone: 1,
+            body: 1,
+            friction_permille: 1001,
+        },
+        |error| matches!(error, ReplayError::InvalidBodyFriction(1001)),
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetBodyFriction {
+            zone: 0,
+            body: 1,
+            friction_permille: 500,
+        },
+        |error| matches!(error, ReplayError::ZoneNotFound(0)),
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetBodyFriction {
+            zone: 1,
+            body: 99,
+            friction_permille: 500,
         },
         |error| matches!(error, ReplayError::BodyNotFound { zone: 1, body: 99 }),
     );
