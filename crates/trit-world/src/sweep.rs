@@ -1,8 +1,9 @@
 //! Static grid rebuild, sweep collection and swept/overlap geometry helpers.
 
 use super::*;
-use crate::obb::is_rotated_box;
-use crate::obb_queries::capsule_overlaps_oriented_box;
+use crate::obb::{is_rotated_box, swept_aabb_obb_toi};
+use crate::obb_queries::{capsule_oriented_box_gap, capsule_overlaps_oriented_box};
+use crate::sweep_math::sweep_gap_root;
 
 pub(super) fn rebuild_static_grid(zone: &mut Zone) {
     zone.static_grid.clear();
@@ -169,15 +170,45 @@ pub(super) fn body_overlaps_box(body: &Body, boxed: &Aabb) -> bool {
 
 /// Earliest fraction of a box edit's path that reaches a body's real shape.
 ///
-/// A box keeps the exact slab sweep. A capsule is swept in the box's frame:
-/// the box is fixed at `old`, so the capsule travels the opposite delta. The
-/// capsule's signed gap to the box is convex along a straight path, which is
-/// what makes the ternary minimum plus binary root below safe.
+/// An axis-aligned box keeps the exact slab sweep; against a rotated box body
+/// the 15-axis swept SAT gives the exact entry time. A capsule is swept in the
+/// static box's frame for an axis-aligned body, or against the exact
+/// capsule-OBB gap for a rotated one. Both gaps are distances between convex
+/// sets along a straight path, so the ternary minimum plus binary root is safe.
 pub(super) fn body_sweep_toi(old: &Aabb, delta: [i64; 3], body: &Body) -> Option<f64> {
     match body.shape {
-        // A rotated box has no swept-OBB slab here; its rotated envelope never
-        // misses a crossing (conservative, may report an early touch).
-        Shape::Box => sweep_toi(old, delta, &body.broad_aabb()).map(f64::from),
+        Shape::Box if is_rotated_box(body) => swept_aabb_obb_toi(
+            [
+                old.center()[0] as f64,
+                old.center()[1] as f64,
+                old.center()[2] as f64,
+            ],
+            [old.half(0) as f64, old.half(1) as f64, old.half(2) as f64],
+            [delta[0] as f64, delta[1] as f64, delta[2] as f64],
+            body.center_mm,
+            body.orientation_q30,
+            body.half_mm,
+            1.0,
+        ),
+        Shape::Box => sweep_toi(old, delta, &body.aabb()).map(f64::from),
+        Shape::Capsule(capsule) if is_rotated_box(body) => {
+            let center = old.center();
+            let start = [center[0] as f64, center[1] as f64, center[2] as f64];
+            let travel = [delta[0] as f64, delta[1] as f64, delta[2] as f64];
+            sweep_gap_root(1.0, |t| {
+                capsule_oriented_box_gap(
+                    [
+                        start[0] + travel[0] * t,
+                        start[1] + travel[1] * t,
+                        start[2] + travel[2] * t,
+                    ],
+                    capsule,
+                    body.center_mm,
+                    body.orientation_q30,
+                    body.half_mm,
+                )
+            })
+        }
         Shape::Capsule(capsule) => {
             let start = [
                 body.center_mm[0] as f64,
@@ -314,6 +345,21 @@ pub(super) fn swept_capsule_shape_toi(
     if delta == [0.0, 0.0, 0.0] {
         return None;
     }
+    if is_rotated_box(body) {
+        return sweep_gap_root(1.0, |t| {
+            capsule_oriented_box_gap(
+                [
+                    start[0] + delta[0] * t,
+                    start[1] + delta[1] * t,
+                    start[2] + delta[2] * t,
+                ],
+                capsule,
+                body.center_mm,
+                body.orientation_q30,
+                body.half_mm,
+            )
+        });
+    }
     let gap = |t: f64| {
         let center = [
             start[0] + delta[0] * t,
@@ -334,32 +380,5 @@ pub(super) fn swept_capsule_shape_toi(
             ),
         }
     };
-    if gap(0.0) <= 0.0 {
-        return Some(0.0);
-    }
-    let (mut low, mut high) = (0.0, 1.0);
-    for _ in 0..80 {
-        let third = (high - low) / 3.0;
-        let a = low + third;
-        let b = high - third;
-        if gap(a) < gap(b) {
-            high = b;
-        } else {
-            low = a;
-        }
-    }
-    let closest = (low + high) / 2.0;
-    if gap(closest) > 0.0 {
-        return None;
-    }
-    let (mut low, mut high) = (0.0, closest);
-    for _ in 0..60 {
-        let mid = (low + high) / 2.0;
-        if gap(mid) <= 0.0 {
-            high = mid;
-        } else {
-            low = mid;
-        }
-    }
-    Some(high)
+    sweep_gap_root(1.0, gap)
 }

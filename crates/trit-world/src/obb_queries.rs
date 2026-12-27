@@ -79,6 +79,21 @@ fn half_f64(half_mm: [i64; 3]) -> [f64; 3] {
     ]
 }
 
+/// Transform a world point into an oriented box's local frame (offset from
+/// the box centre and rotated by the inverse Q30 orientation).
+pub(crate) fn local_point(
+    point: [f64; 3],
+    center_mm: [i64; 3],
+    orientation_q30: [i32; 4],
+) -> [f64; 3] {
+    rotate_inverse(quat_f64(orientation_q30), relative_f64(point, center_mm))
+}
+
+/// Rotate a world direction into an oriented box's local frame.
+pub(crate) fn local_vector(vector: [f64; 3], orientation_q30: [i32; 4]) -> [f64; 3] {
+    rotate_inverse(quat_f64(orientation_q30), vector)
+}
+
 fn local_box_distance_sq(point: [f64; 3], half: [f64; 3]) -> f64 {
     (0..3)
         .map(|axis| {
@@ -90,6 +105,93 @@ fn local_box_distance_sq(point: [f64; 3], half: [f64; 3]) -> f64 {
             }
         })
         .sum()
+}
+
+/// Exact squared distance from a line segment `[p0, p1]` to the local box
+/// `[-half, half]`.
+///
+/// Each coordinate's excess over the box is piecewise linear, so the squared
+/// distance is a quadratic on every interval cut by the six face crossings;
+/// the minimum is at an interval endpoint or at the quadratic's vertex.
+fn segment_box_distance_sq(p0: [f64; 3], p1: [f64; 3], half: [f64; 3]) -> f64 {
+    let delta = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+    let at = |s: f64| {
+        local_box_distance_sq(
+            [
+                p0[0] + delta[0] * s,
+                p0[1] + delta[1] * s,
+                p0[2] + delta[2] * s,
+            ],
+            half,
+        )
+    };
+    let mut best = at(0.0).min(at(1.0));
+    let mut cuts = Vec::with_capacity(8);
+    cuts.push(0.0);
+    cuts.push(1.0);
+    for axis in 0..3 {
+        if delta[axis] == 0.0 {
+            continue;
+        }
+        for bound in [-half[axis], half[axis]] {
+            let s = (bound - p0[axis]) / delta[axis];
+            if s > 0.0 && s < 1.0 {
+                cuts.push(s);
+            }
+        }
+    }
+    cuts.sort_by(|a, b| a.total_cmp(b));
+    for window in cuts.windows(2) {
+        let (lo, hi) = (window[0], window[1]);
+        let mid = 0.5 * (lo + hi);
+        let mut slope_sq = 0.0;
+        let mut gap_slope = 0.0;
+        for axis in 0..3 {
+            let p = p0[axis] + delta[axis] * mid;
+            let (gap, slope) = if p < -half[axis] {
+                (-half[axis] - p, -delta[axis])
+            } else if p > half[axis] {
+                (p - half[axis], delta[axis])
+            } else {
+                (0.0, 0.0)
+            };
+            slope_sq += slope * slope;
+            gap_slope += gap * slope;
+        }
+        if slope_sq > 0.0 {
+            let vertex = (mid - gap_slope / slope_sq).clamp(lo, hi);
+            best = best.min(at(vertex));
+        }
+        best = best.min(at(lo)).min(at(hi));
+    }
+    best.max(0.0)
+}
+
+/// Local-space endpoints of a vertical world capsule's segment inside an
+/// oriented box's frame.
+fn capsule_local_segment(
+    center: [f64; 3],
+    capsule: Capsule,
+    box_center_mm: [i64; 3],
+    orientation_q30: [i32; 4],
+    half_mm: [i64; 3],
+) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let q = quat_f64(orientation_q30);
+    let local_center = rotate_inverse(q, relative_f64(center, box_center_mm));
+    let half_up = rotate_inverse(q, [0.0, capsule.half_height_mm.max(0) as f64, 0.0]);
+    (
+        [
+            local_center[0] - half_up[0],
+            local_center[1] - half_up[1],
+            local_center[2] - half_up[2],
+        ],
+        [
+            local_center[0] + half_up[0],
+            local_center[1] + half_up[1],
+            local_center[2] + half_up[2],
+        ],
+        half_f64(half_mm),
+    )
 }
 
 /// First `t` along `ray` that reaches the oriented box, or `None`.
@@ -151,13 +253,28 @@ pub(crate) fn sphere_overlaps_oriented_box(
     distance_sq <= radius * radius + 1.0e-6
 }
 
+/// Signed gap from a vertical capsule to an oriented box, in millimetres.
+///
+/// Negative means overlap or touch. The capsule's world-vertical segment is
+/// moved into the box's local frame, where the distance to the box is exact
+/// (`segment_box_distance_sq`), then the capsule radius is subtracted.
+pub(crate) fn capsule_oriented_box_gap(
+    center: [f64; 3],
+    capsule: Capsule,
+    box_center_mm: [i64; 3],
+    orientation_q30: [i32; 4],
+    half_mm: [i64; 3],
+) -> f64 {
+    let (p0, p1, half) =
+        capsule_local_segment(center, capsule, box_center_mm, orientation_q30, half_mm);
+    segment_box_distance_sq(p0, p1, half).sqrt() - capsule.radius_mm.max(0) as f64
+}
+
 /// Whether a vertical capsule overlaps the oriented box body (touching counts).
 ///
-/// The capsule's world-vertical segment is rotated into the box's local frame;
-/// its squared distance to the local axis-aligned box is convex along the
-/// segment, so a ternary search finds the minimum. A capsule whose orientation
-/// spins in the authoritative layer remains a vertical collider: the spin is a
-/// visual/kinematic orientation, matching `trit-sim`'s capsule convention.
+/// A capsule whose orientation spins in the authoritative layer remains a
+/// vertical collider: the spin is a visual/kinematic orientation, matching
+/// `trit-sim`'s capsule convention.
 pub(crate) fn capsule_overlaps_oriented_box(
     center: [f64; 3],
     capsule: Capsule,
@@ -165,42 +282,9 @@ pub(crate) fn capsule_overlaps_oriented_box(
     orientation_q30: [i32; 4],
     half_mm: [i64; 3],
 ) -> bool {
-    let q = quat_f64(orientation_q30);
-    let local_center = rotate_inverse(q, relative_f64(center, box_center_mm));
-    let half_up = rotate_inverse(q, [0.0, capsule.half_height_mm.max(0) as f64, 0.0]);
-    let p0 = [
-        local_center[0] - half_up[0],
-        local_center[1] - half_up[1],
-        local_center[2] - half_up[2],
-    ];
-    let p1 = [
-        local_center[0] + half_up[0],
-        local_center[1] + half_up[1],
-        local_center[2] + half_up[2],
-    ];
-    let segment = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-    let half = half_f64(half_mm);
-    let at = |t: f64| {
-        local_box_distance_sq(
-            [
-                p0[0] + segment[0] * t,
-                p0[1] + segment[1] * t,
-                p0[2] + segment[2] * t,
-            ],
-            half,
-        )
-    };
-    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
-    for _ in 0..64 {
-        let m1 = lo + (hi - lo) / 3.0;
-        let m2 = hi - (hi - lo) / 3.0;
-        if at(m1) <= at(m2) {
-            hi = m2;
-        } else {
-            lo = m1;
-        }
-    }
-    let min_sq = at(0.5 * (lo + hi)).min(at(0.0)).min(at(1.0));
+    let (p0, p1, half) =
+        capsule_local_segment(center, capsule, box_center_mm, orientation_q30, half_mm);
+    let distance_sq = segment_box_distance_sq(p0, p1, half);
     let radius = capsule.radius_mm.max(0) as f64;
-    min_sq <= radius * radius + 1.0e-6
+    distance_sq <= radius * radius + 1.0e-6
 }

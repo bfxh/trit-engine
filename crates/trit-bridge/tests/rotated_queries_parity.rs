@@ -2,8 +2,8 @@
 //! `export_zone` refreshing the integer grid before the next tick.
 
 use trit_bridge::{export_zone, import_zone, quat_from_q30, quat_to_q30};
-use trit_physics::PhysicsWorld;
-use trit_world::{Aabb, HitTarget, Ray, World, QUAT_ONE};
+use trit_physics::{PhysicsWorld, Quat, Shape};
+use trit_world::{Aabb, Capsule, HitTarget, Ray, World, QUAT_ONE};
 
 const ZONE: u64 = 1;
 
@@ -50,6 +50,113 @@ fn rotated_box_raycast_matches_physics_exactly() {
     assert!(world.raycast(ZONE, &miss, 2_000.0).is_none());
     assert!(physics
         .raycast([0.390, 1.0, 0.0], [0.0, -1.0, 0.0], 2.0)
+        .is_none());
+}
+
+#[test]
+fn shape_casts_match_physics_against_a_rotated_box() {
+    let (world, id) = rotated_world();
+    let mut physics = PhysicsWorld::new([0.0; 3]);
+    let imported = import_zone(&mut physics, &world, ZONE);
+    assert_eq!(imported.bodies.len(), 1);
+
+    let origin = [0.0, 1.0, 0.0];
+    let dir = [0.0_f64, -1.0, 0.0];
+    let ray = Ray::new([0, 1_000, 0], [0.0_f32, -1.0, 0.0]);
+
+    // 5 mm cube: world swept SAT vs physics box cast through the top face.
+    let world_box = world
+        .cast_box(ZONE, [5, 5, 5], &ray, 2_000.0)
+        .expect("world box cast");
+    assert_eq!(world_box.target, HitTarget::Body(id));
+    let physics_box = physics
+        .cast_shape(
+            Shape::cuboid([0.005, 0.005, 0.005]),
+            Quat::IDENTITY,
+            origin,
+            dir,
+            2.0,
+        )
+        .expect("physics box cast");
+    let physics_box_mm = physics_box.distance * 1_000.0;
+    assert!(
+        (world_box.t as f64 - physics_box_mm).abs() <= 2.0,
+        "swept box parity: world={} physics={physics_box_mm}",
+        world_box.t
+    );
+
+    // Sphere radius 20 mm: local-frame sphere sweep.
+    let world_sphere = world
+        .cast_sphere(ZONE, 20, &ray, 2_000.0)
+        .expect("world sphere cast");
+    assert_eq!(world_sphere.target, HitTarget::Body(id));
+    let physics_sphere = physics
+        .cast_shape(Shape::sphere(0.020), Quat::IDENTITY, origin, dir, 2.0)
+        .expect("physics sphere cast");
+    let physics_sphere_mm = physics_sphere.distance * 1_000.0;
+    assert!(
+        (world_sphere.t as f64 - physics_sphere_mm).abs() <= 2.0,
+        "sphere cast parity: world={} physics={physics_sphere_mm}",
+        world_sphere.t
+    );
+
+    // Vertical capsule radius 20 mm, half height 50 mm: capsule-OBB gap root.
+    let world_capsule = world
+        .cast_capsule(ZONE, Capsule::new(20, 50), &ray, 2_000.0)
+        .expect("world capsule cast");
+    assert_eq!(world_capsule.target, HitTarget::Body(id));
+    let physics_capsule = physics
+        .cast_shape(
+            Shape::capsule(0.020, 0.050),
+            Quat::IDENTITY,
+            origin,
+            dir,
+            2.0,
+        )
+        .expect("physics capsule cast");
+    let physics_capsule_mm = physics_capsule.distance * 1_000.0;
+    assert!(
+        (world_capsule.t as f64 - physics_capsule_mm).abs() <= 2.0,
+        "capsule cast parity: world={} physics={physics_capsule_mm}",
+        world_capsule.t
+    );
+
+    // All three shapes stop short of the real box at x=340, though the
+    // rotated envelope would have been crossed within 660 mm.
+    let corner_ray = Ray::new([340, 1_000, 0], [0.0_f32, -1.0, 0.0]);
+    assert!(world
+        .cast_box(ZONE, [5, 5, 5], &corner_ray, 660.0)
+        .is_none());
+    assert!(world.cast_sphere(ZONE, 20, &corner_ray, 660.0).is_none());
+    assert!(world
+        .cast_capsule(ZONE, Capsule::new(20, 50), &corner_ray, 660.0)
+        .is_none());
+    assert!(physics
+        .cast_shape(
+            Shape::cuboid([0.005, 0.005, 0.005]),
+            Quat::IDENTITY,
+            [0.340, 1.0, 0.0],
+            dir,
+            0.660,
+        )
+        .is_none());
+    assert!(physics
+        .cast_shape(
+            Shape::sphere(0.020),
+            Quat::IDENTITY,
+            [0.340, 1.0, 0.0],
+            dir,
+            0.660,
+        )
+        .is_none());
+    assert!(physics
+        .cast_shape(
+            Shape::capsule(0.020, 0.050),
+            Quat::IDENTITY,
+            [0.340, 1.0, 0.0],
+            dir,
+            0.660,
+        )
         .is_none());
 }
 

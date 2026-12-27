@@ -2,10 +2,14 @@
 //!
 //! Each helper reduces a swept shape (sphere, vertical capsule or axis-aligned
 //! box) against an axis-aligned box or vertical capsule to a piecewise-quadratic
-//! squared-distance root. The helpers are pure geometry and shared only by
-//! `world_casts.rs`.
+//! squared-distance root. Against a rotated box, a sphere is swept in the box's
+//! local frame, a box uses swept SAT, and a capsule uses the exact capsule-OBB
+//! gap root. The helpers are pure geometry and shared only by `world_casts.rs`
+//! and the static-edit sweep in `sweep.rs`.
 
 use super::*;
+use crate::obb::{is_rotated_box, swept_aabb_obb_toi};
+use crate::obb_queries::{capsule_oriented_box_gap, local_point, local_vector};
 
 fn axis_crossings(origin: f64, dir: f64, bound: f64, limit: f64, out: &mut Vec<f64>) {
     if dir == 0.0 {
@@ -159,6 +163,46 @@ fn sweep_capsule(
     })
 }
 
+/// Earliest `t` in `[0, limit]` where a convex signed-gap function reaches
+/// zero or below.
+///
+/// The gap between two convex shapes under linear translation is convex along
+/// the path, so a ternary minimum plus a binary root finds the first touch.
+/// `Some(0.0)` means the shapes already overlap at the start.
+pub(super) fn sweep_gap_root(limit: f64, gap: impl Fn(f64) -> f64) -> Option<f64> {
+    if gap(0.0) <= 0.0 {
+        return Some(0.0);
+    }
+    if limit <= 0.0 {
+        return None;
+    }
+    let (mut low, mut high) = (0.0, limit);
+    for _ in 0..80 {
+        let third = (high - low) / 3.0;
+        let a = low + third;
+        let b = high - third;
+        if gap(a) < gap(b) {
+            high = b;
+        } else {
+            low = a;
+        }
+    }
+    let closest = (low + high) / 2.0;
+    if gap(closest) > 0.0 {
+        return None;
+    }
+    let (mut low, mut high) = (0.0, closest);
+    for _ in 0..60 {
+        let mid = (low + high) / 2.0;
+        if gap(mid) <= 0.0 {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    Some(high)
+}
+
 /// The convex shape a [`World::cast_sphere`] / [`World::cast_capsule`] /
 /// [`World::cast_box`] sweep moves. Each variant is centred on the ray origin;
 /// every sweep is the exact Minkowski sum of the moving shape and travel, so
@@ -275,6 +319,65 @@ impl SweepShape {
         }
     }
 
+    /// Sweep against a static oriented-box body.
+    ///
+    /// A sphere is swept in the box's local frame, where the oriented box is
+    /// axis-aligned and rotation leaves `t` unchanged. A box uses the exact
+    /// 15-axis swept SAT, and a capsule uses the exact capsule-OBB gap root.
+    fn sweep_oriented_box(
+        &self,
+        origin: [f64; 3],
+        dir: [f64; 3],
+        body: &Body,
+        limit: f64,
+    ) -> Option<f64> {
+        let half = [
+            body.half_mm[0].max(0),
+            body.half_mm[1].max(0),
+            body.half_mm[2].max(0),
+        ];
+        match self {
+            Self::Sphere { radius_mm } => {
+                let local_origin = local_point(origin, body.center_mm, body.orientation_q30);
+                let local_dir = local_vector(dir, body.orientation_q30);
+                let local_box = Aabb::new([-half[0], -half[1], -half[2]], half);
+                sweep_box(
+                    local_origin,
+                    local_dir,
+                    *radius_mm as f64,
+                    &local_box,
+                    limit,
+                )
+            }
+            Self::Capsule(capsule) => sweep_gap_root(limit, |t| {
+                capsule_oriented_box_gap(
+                    [
+                        origin[0] + dir[0] * t,
+                        origin[1] + dir[1] * t,
+                        origin[2] + dir[2] * t,
+                    ],
+                    *capsule,
+                    body.center_mm,
+                    body.orientation_q30,
+                    body.half_mm,
+                )
+            }),
+            Self::Box(moving_half) => swept_aabb_obb_toi(
+                origin,
+                [
+                    moving_half[0] as f64,
+                    moving_half[1] as f64,
+                    moving_half[2] as f64,
+                ],
+                dir,
+                body.center_mm,
+                body.orientation_q30,
+                body.half_mm,
+                limit,
+            ),
+        }
+    }
+
     pub(super) fn sweep_static(
         &self,
         origin: [f64; 3],
@@ -298,6 +401,7 @@ impl SweepShape {
         limit: f64,
     ) -> Option<f64> {
         match body.shape {
+            Shape::Box if is_rotated_box(body) => self.sweep_oriented_box(origin, dir, body, limit),
             Shape::Box => self.sweep_box(origin, dir, &body.broad_aabb(), limit),
             Shape::Capsule(capsule) => {
                 self.sweep_capsule(origin, dir, body.center_mm, capsule, limit)

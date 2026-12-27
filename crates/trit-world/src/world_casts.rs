@@ -4,8 +4,8 @@
 //! grid envelope: a zone containing either falls back to walking the body
 //! channel, because 3D DDA can only return the nearest envelope candidate and
 //! cannot continue past a corner miss. Rotated box bodies use the exact
-//! ray-OBB slab test; swept shapes use the rotated box's envelope (conservative;
-//! per-shape oriented-box sweep is a future narrow phase).
+//! ray-OBB slab test, the exact 15-axis swept SAT for a box sweep, a local-frame
+//! sphere sweep, and the exact capsule-OBB gap root for a capsule sweep.
 
 use super::*;
 use crate::obb::is_rotated_box;
@@ -33,8 +33,9 @@ impl World {
     /// shapes: a box is the Minkowski sum of the box and the sphere (rounded
     /// box, not a box inflated by `radius`), a capsule adds the radii to its
     /// vertical segment. Ties go to the body, same as [`World::raycast`]. A
-    /// rotated box body is swept by its rotated axis-aligned envelope
-    /// (conservative: it may report an early touch, never miss a crossing).
+    /// rotated box body is swept by its exact shape: a sphere in the box's
+    /// local frame, a capsule with the capsule-OBB gap root, and a box with the
+    /// 15-axis swept SAT.
     ///
     /// Walks the zone's bodies and statics linearly (no grid acceleration); a
     /// negative radius, a zero direction or a negative `max_t` returns `None`.
@@ -104,9 +105,10 @@ impl World {
     ///
     /// Exact Minkowski sweep: against a box the two axis-aligned boxes add
     /// their half extents; against a vertical capsule the box's y extent grows
-    /// by the capsule's half height and the corners round by its radius; a
-    /// touching start reports `0`; ties go to the body. A negative half extent,
-    /// a zero direction or a negative `max_t` returns `None`.
+    /// by the capsule's half height and the corners round by its radius;
+    /// against a rotated box the 15-axis swept SAT finds the exact entry;
+    /// a touching start reports `0`; ties go to the body. A negative half
+    /// extent, a zero direction or a negative `max_t` returns `None`.
     pub fn cast_box(&self, zone: u64, half_mm: [i64; 3], ray: &Ray, max_t: f32) -> Option<RayHit> {
         self.cast_shape_inner(zone, SweepShape::Box(half_mm), ray, max_t, None)
     }

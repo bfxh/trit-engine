@@ -54,6 +54,12 @@
   - 射线局部变换：`matVec_add` / `matVec_smul`（旋转矩阵在有理数域线性）、`ray_local_parameter`（`R(o + t·d) = Ro + t·(Rd)`，把射线移入盒体局部系时参数 `t` 不变）。
   - 未建模：胶囊-旋转盒的三分搜索数值过程、四元数到旋转矩阵的 Q30 整数舍入（由 Rust 单测与桥接对齐测试覆盖）。
 
+- 扫掠旋转盒 SAT 内核（第 117 轮，`TritEngine/SweptObbKernel.lean`，对应 `crates/trit-world/src/obb.rs::swept_aabb_obb_toi` 与 `sweep_math.rs`）：
+  - 投影线性：`swept_projection`（相对中心 `b - (a + t·delta)` 在固定 SAT 轴上的有符号间距为 `d0 - t·dv`，其中 `d0 = n·(b - a)`、`dv = n·delta`）；
+  - 单轴区间：`axis_overlap_iff_interval`（`dv ≠ 0` 时，`-r ≤ d0 - dv·t ≤ r` 当且仅当 `axisLo d0 dv r ≤ t ∧ t ≤ axisHi d0 dv r`，边界时间按 `dv` 符号取 `(d0 ± r)/dv` 的 min/max，与 Rust 实现一致）；
+  - SAT 区间交：`foldEntry_le_iff` / `le_foldExit_iff`（折叠求最大下界与最小上界）、`swept_hit_iff`（全部轴在 `[0, limit]` 内同时重叠当且仅当 entry ≤ t ≤ exit）、`no_hit_of_entry_gt_exit`（entry > exit 时整个扫掠区间内无命中，即 15 轴分离论证）。
+  - 未建模：15 条叉积轴的构造与 `norm_sq ≤ 1e-6` 跳过规则、f64 容差 `1e-9` 与 Q30 轴转 f64（由 Rust 单测与 `trit-bridge` 对齐测试覆盖）。
+
 以上定理都在各自文件末尾 `#print axioms` 自检，只依赖 `propext` / `Classical.choice` / `Quot.sound`（或零公理），没有 `sorry`。
 
 ## 未验证

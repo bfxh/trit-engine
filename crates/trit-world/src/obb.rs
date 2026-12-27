@@ -214,6 +214,113 @@ pub fn box_box_obb_contact(
     })
 }
 
+/// Earliest fraction `t` in `[0, limit]` at which an axis-aligned box moving
+/// by `delta` touches a static oriented box.
+///
+/// The 15 SAT axes of two boxes stay fixed while one translates, so every
+/// axis's separation constraint is linear in `t`; the entry is the maximum of
+/// the per-axis lower bounds and the exit the minimum of the upper bounds.
+/// That makes this an exact swept separator, not a sampled or envelope test.
+pub(crate) fn swept_aabb_obb_toi(
+    a_center: [f64; 3],
+    a_half: [f64; 3],
+    delta: [f64; 3],
+    b_center_mm: [i64; 3],
+    b_orientation_q30: [i32; 4],
+    b_half_mm: [i64; 3],
+    limit: f64,
+) -> Option<f64> {
+    if limit < 0.0 || !limit.is_finite() {
+        return None;
+    }
+    let b_axes_int = axes_millionths(b_orientation_q30);
+    let b_axes = b_axes_int.map(|axis| {
+        [
+            axis[0] as f64 / 1_000_000.0,
+            axis[1] as f64 / 1_000_000.0,
+            axis[2] as f64 / 1_000_000.0,
+        ]
+    });
+    let b_center = [
+        b_center_mm[0] as f64,
+        b_center_mm[1] as f64,
+        b_center_mm[2] as f64,
+    ];
+    let b_half = [
+        b_half_mm[0].max(0) as f64,
+        b_half_mm[1].max(0) as f64,
+        b_half_mm[2].max(0) as f64,
+    ];
+    let a_half = [a_half[0].max(0.0), a_half[1].max(0.0), a_half[2].max(0.0)];
+    let relative = [
+        b_center[0] - a_center[0],
+        b_center[1] - a_center[1],
+        b_center[2] - a_center[2],
+    ];
+    let mut entry = 0.0_f64;
+    let mut exit = limit;
+    let mut test_axis = |axis: [f64; 3]| -> bool {
+        let len_sq = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+        if len_sq <= 1.0e-20 {
+            return true;
+        }
+        let inv = 1.0 / len_sq.sqrt();
+        let n = [axis[0] * inv, axis[1] * inv, axis[2] * inv];
+        let reach_a = a_half[0] * n[0].abs() + a_half[1] * n[1].abs() + a_half[2] * n[2].abs();
+        let mut reach_b = 0.0;
+        for (column, &half) in b_half.iter().enumerate() {
+            let projection =
+                (b_axes[column][0] * n[0] + b_axes[column][1] * n[1] + b_axes[column][2] * n[2])
+                    .abs();
+            reach_b += half * projection;
+        }
+        let reach = reach_a + reach_b;
+        let d0 = n[0] * relative[0] + n[1] * relative[1] + n[2] * relative[2];
+        let dv = n[0] * delta[0] + n[1] * delta[1] + n[2] * delta[2];
+        if dv.abs() <= 1.0e-12 {
+            return d0.abs() <= reach + 1.0e-9;
+        }
+        let t1 = (d0 - reach) / dv;
+        let t2 = (d0 + reach) / dv;
+        let (lo, hi) = if t1 <= t2 { (t1, t2) } else { (t2, t1) };
+        if lo > entry {
+            entry = lo;
+        }
+        if hi < exit {
+            exit = hi;
+        }
+        entry <= exit + 1.0e-9
+    };
+    for axis in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+        if !test_axis(axis) {
+            return None;
+        }
+    }
+    for axis in b_axes {
+        if !test_axis(axis) {
+            return None;
+        }
+    }
+    for ea in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+        for eb in b_axes {
+            let cross = [
+                ea[1] * eb[2] - ea[2] * eb[1],
+                ea[2] * eb[0] - ea[0] * eb[2],
+                ea[0] * eb[1] - ea[1] * eb[0],
+            ];
+            let norm_sq = cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2];
+            if norm_sq <= 1.0e-6 {
+                continue;
+            }
+            if !test_axis(cross) {
+                return None;
+            }
+        }
+    }
+    let t = entry.max(0.0);
+    (t <= exit + 1.0e-9 && t <= limit + 1.0e-9).then_some(t.min(limit))
+}
+
 /// OBB contact between a box body and an axis-aligned static box.
 pub(crate) fn body_static_contact(body: &Body, wall: &StaticBox) -> Option<ObbContact> {
     if !matches!(body.shape, Shape::Box) || !matches!(wall.shape(), Shape::Box) {

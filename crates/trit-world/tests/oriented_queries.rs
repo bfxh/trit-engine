@@ -117,6 +117,93 @@ fn raycast_hits_exact_rotated_box_and_ignores_old_or_envelope_corners() {
     assert_eq!(hit.t, 0.0);
 }
 
+fn assert_near(actual: f32, expected: f64, what: &str) {
+    assert!(
+        (actual as f64 - expected).abs() < 0.25,
+        "{what}: got {actual}, expected {expected}"
+    );
+}
+
+#[test]
+fn casts_sweep_the_oriented_box_exactly() {
+    let (world, id) = rotated_world();
+    // At x=0 the turned top face is at y = 100 * sqrt(2) = 141.42, while the
+    // rotated envelope's top is 354. A downward sweep from y=1000 must meet the
+    // real face, not the envelope.
+    let face = 100.0 * std::f64::consts::SQRT_2;
+    let ray = Ray::new([0, 1_000, 0], [0.0, -1.0, 0.0]);
+
+    let point = world
+        .cast_box(1, [0, 0, 0], &ray, 2_000.0)
+        .expect("point hit");
+    assert_eq!(point.target, HitTarget::Body(id));
+    assert_near(point.t, 1_000.0 - face, "box point cast");
+
+    let sphere = world.cast_sphere(1, 20, &ray, 2_000.0).expect("sphere hit");
+    assert_eq!(sphere.target, HitTarget::Body(id));
+    assert_near(
+        sphere.t,
+        1_000.0 - (face + 20.0 * std::f64::consts::SQRT_2),
+        "sphere cast",
+    );
+
+    let capsule = world
+        .cast_capsule(1, Capsule::new(20, 50), &ray, 2_000.0)
+        .expect("capsule hit");
+    assert_eq!(capsule.target, HitTarget::Body(id));
+    assert_near(
+        capsule.t,
+        1_000.0 - 50.0 - (face + 20.0 * std::f64::consts::SQRT_2),
+        "capsule cast",
+    );
+
+    // At x=340, z=0 the envelope reaches down to 354..354 but the real box is
+    // only near the right vertex (353.55, 212.13). A sweep that stops at
+    // y=340 (660 mm of travel) crosses the envelope yet misses the box.
+    let corner_ray = Ray::new([340, 1_000, 0], [0.0, -1.0, 0.0]);
+    assert!(world.cast_box(1, [0, 0, 0], &corner_ray, 660.0).is_none());
+    assert!(world.cast_sphere(1, 20, &corner_ray, 660.0).is_none());
+    assert!(world
+        .cast_capsule(1, Capsule::new(20, 50), &corner_ray, 660.0)
+        .is_none());
+}
+
+#[test]
+fn static_edit_sweeps_use_the_oriented_box_shape() {
+    // A door sweeping across y=300 where the rotated diamond only reaches
+    // x=158..266: ending at x=100 it crosses the rotated envelope but not the
+    // oriented box, so no crossing may be recorded.
+    let (mut world, _body_id) = rotated_world();
+    let door = Aabb::cube([-800, 300, 0], 10);
+    let id = world.add_static(1, door);
+    assert!(world.move_static(1, id, Aabb::cube([100, 300, 0], 10)));
+    world.tick(16_666_667);
+    assert!(
+        world.static_sweeps().is_empty(),
+        "the rotated envelope was crossed, the oriented box was not: {:?}",
+        world.static_sweeps()
+    );
+
+    // A door at y=0 crosses the real diamond. The door spans y = -10..10, and
+    // the diamond's left edge at y=-10 is x = -(100*sqrt(2) + 10); the door's
+    // right face (x = centre+10) first touches it at centre x = -161.42, i.e.
+    // after 638.58 mm of travel from x=-800. The broad envelope reports ~436.
+    let (mut world, body_id) = rotated_world();
+    let id = world.add_static(1, Aabb::cube([-800, 0, 0], 10));
+    assert!(world.move_static(1, id, Aabb::cube([400, 0, 0], 10)));
+    world.tick(16_666_667);
+    let sweeps = world.static_sweeps();
+    assert_eq!(sweeps.len(), 1, "{sweeps:?}");
+    assert_eq!(sweeps[0].geometry, id);
+    assert_eq!(sweeps[0].body, body_id);
+    let expected = 800.0 - 10.0 - 10.0 - 100.0 * std::f64::consts::SQRT_2;
+    assert!(
+        (sweeps[0].travelled_mm as f64 - expected).abs() <= 2.0,
+        "exact swept SAT entry near {expected}, got {}",
+        sweeps[0].travelled_mm
+    );
+}
+
 #[test]
 fn orientation_and_teleport_refresh_queries_before_the_next_tick() {
     let mut world = World::new(2_000);
