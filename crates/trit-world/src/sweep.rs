@@ -1,6 +1,8 @@
 //! Static grid rebuild, sweep collection and swept/overlap geometry helpers.
 
 use super::*;
+use crate::obb::is_rotated_box;
+use crate::obb_queries::capsule_overlaps_oriented_box;
 
 pub(super) fn rebuild_static_grid(zone: &mut Zone) {
     zone.static_grid.clear();
@@ -90,6 +92,13 @@ pub(super) fn geometry_overlaps_body(shape: Shape, geometry: &Aabb, body: &Body)
 pub(super) fn body_overlaps_capsule(body: &Body, center: [i64; 3], capsule: Capsule) -> bool {
     let center = [center[0] as f64, center[1] as f64, center[2] as f64];
     match body.shape {
+        Shape::Box if is_rotated_box(body) => capsule_overlaps_oriented_box(
+            center,
+            capsule,
+            body.center_mm,
+            body.orientation_q30,
+            body.half_mm,
+        ),
         Shape::Box => capsule_box_gap(center, capsule, &body.aabb()) < 0.0,
         Shape::Capsule(body_capsule) => {
             capsule_capsule_gap(
@@ -130,6 +139,19 @@ pub(super) fn geometry_sweep_toi(
 /// Whether a body's real shape shares volume with a static box.
 pub(super) fn body_overlaps_box(body: &Body, boxed: &Aabb) -> bool {
     match body.shape {
+        Shape::Box if is_rotated_box(body) => {
+            let center = boxed.center();
+            let half = [boxed.half(0), boxed.half(1), boxed.half(2)];
+            box_box_obb_contact(
+                center,
+                IDENTITY_ORIENTATION_Q30,
+                half,
+                body.center_mm,
+                body.orientation_q30,
+                body.half_mm,
+            )
+            .is_some()
+        }
         Shape::Box => body.aabb().overlaps(boxed),
         Shape::Capsule(capsule) => {
             capsule_box_gap(
@@ -153,7 +175,9 @@ pub(super) fn body_overlaps_box(body: &Body, boxed: &Aabb) -> bool {
 /// what makes the ternary minimum plus binary root below safe.
 pub(super) fn body_sweep_toi(old: &Aabb, delta: [i64; 3], body: &Body) -> Option<f64> {
     match body.shape {
-        Shape::Box => sweep_toi(old, delta, &body.aabb()).map(f64::from),
+        // A rotated box has no swept-OBB slab here; its rotated envelope never
+        // misses a crossing (conservative, may report an early touch).
+        Shape::Box => sweep_toi(old, delta, &body.broad_aabb()).map(f64::from),
         Shape::Capsule(capsule) => {
             let start = [
                 body.center_mm[0] as f64,
@@ -297,7 +321,7 @@ pub(super) fn swept_capsule_shape_toi(
             start[2] + delta[2] * t,
         ];
         match body.shape {
-            Shape::Box => capsule_box_gap(center, capsule, &body.aabb()),
+            Shape::Box => capsule_box_gap(center, capsule, &body.broad_aabb()),
             Shape::Capsule(body_capsule) => capsule_capsule_gap(
                 center,
                 capsule,

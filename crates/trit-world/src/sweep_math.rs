@@ -1,0 +1,307 @@
+//! Exact sweep-of-shape helpers used by the world cast queries.
+//!
+//! Each helper reduces a swept shape (sphere, vertical capsule or axis-aligned
+//! box) against an axis-aligned box or vertical capsule to a piecewise-quadratic
+//! squared-distance root. The helpers are pure geometry and shared only by
+//! `world_casts.rs`.
+
+use super::*;
+
+fn axis_crossings(origin: f64, dir: f64, bound: f64, limit: f64, out: &mut Vec<f64>) {
+    if dir == 0.0 {
+        return;
+    }
+    let t = (bound - origin) / dir;
+    if t > 0.0 && t < limit {
+        out.push(t);
+    }
+}
+
+/// Smallest `t` in `[0, limit]` where a continuously differentiable distance
+/// function first reaches zero, with a piecewise-quadratic squared distance.
+///
+/// `breakpoints` are the `t` values where the nearest feature changes (the
+/// squared distance is a quadratic `qa t² + qb t + qc` on each open interval);
+/// `coeffs(mid)` returns that quadratic for the interval containing `mid`.
+fn sweep_entry(
+    mut breakpoints: Vec<f64>,
+    limit: f64,
+    mut coeffs: impl FnMut(f64) -> (f64, f64, f64),
+) -> Option<f64> {
+    breakpoints.push(0.0);
+    breakpoints.push(limit);
+    breakpoints.sort_by(|a, b| a.total_cmp(b));
+    breakpoints.dedup_by(|a, b| (*a - *b).abs() <= 1.0e-9);
+    let eval = |(qa, qb, qc): (f64, f64, f64), t: f64| qa * t * t + qb * t + qc;
+    if limit <= 0.0 {
+        return (eval(coeffs(0.0), 0.0) <= 0.0).then_some(0.0);
+    }
+    for window in breakpoints.windows(2) {
+        let (lo, hi) = (window[0], window[1]);
+        if hi < 0.0 || lo > limit {
+            continue;
+        }
+        let (lo, hi) = (lo.max(0.0), hi.min(limit));
+        if hi < lo {
+            continue;
+        }
+        let at_lo = coeffs(lo);
+        if eval(at_lo, lo) <= 0.0 {
+            return Some(lo);
+        }
+        let mid = 0.5 * (lo + hi);
+        let (qa, qb, qc) = coeffs(mid);
+        if qa.abs() <= 1.0e-12 {
+            if qb != 0.0 {
+                let t = -qc / qb;
+                if t > lo && t <= hi {
+                    return Some(t);
+                }
+            }
+        } else {
+            let disc = qb * qb - 4.0 * qa * qc;
+            if disc >= 0.0 {
+                let root = disc.sqrt();
+                let r1 = (-qb - root) / (2.0 * qa);
+                let r2 = (-qb + root) / (2.0 * qa);
+                let (low_root, high_root) = if r1 <= r2 { (r1, r2) } else { (r2, r1) };
+                // With F(lo) > 0: an upward parabola enters the negative region
+                // at its lower root, a downward one leaves it at its upper root.
+                let candidate = if qa > 0.0 { low_root } else { high_root };
+                if candidate > lo && candidate <= hi {
+                    return Some(candidate);
+                }
+            }
+        }
+        if eval((qa, qb, qc), hi) <= 0.0 {
+            return Some(hi);
+        }
+    }
+    None
+}
+
+/// Exact sweep of a sphere (centre `origin`, radius `radius`) along `dir`
+/// against an axis-aligned box: the Minkowski sum of the box and the sphere is
+/// the box grown by `radius` with rounded edges and corners.
+fn sweep_box(origin: [f64; 3], dir: [f64; 3], radius: f64, aabb: &Aabb, limit: f64) -> Option<f64> {
+    let min = [aabb.min[0] as f64, aabb.min[1] as f64, aabb.min[2] as f64];
+    let max = [aabb.max[0] as f64, aabb.max[1] as f64, aabb.max[2] as f64];
+    let mut points = Vec::with_capacity(8);
+    for axis in 0..3 {
+        axis_crossings(origin[axis], dir[axis], min[axis], limit, &mut points);
+        axis_crossings(origin[axis], dir[axis], max[axis], limit, &mut points);
+    }
+    sweep_entry(points, limit, |mid| {
+        let mut qa = 0.0;
+        let mut qb = 0.0;
+        let mut qc = -radius * radius;
+        for axis in 0..3 {
+            let p = origin[axis] + dir[axis] * mid;
+            let (m, c) = if p < min[axis] {
+                (-dir[axis], min[axis] - origin[axis])
+            } else if p > max[axis] {
+                (dir[axis], origin[axis] - max[axis])
+            } else {
+                (0.0, 0.0)
+            };
+            qa += m * m;
+            qb += 2.0 * m * c;
+            qc += c * c;
+        }
+        (qa, qb, qc)
+    })
+}
+
+/// Exact sweep of a sphere (centre `origin`, radius `radius`) along `dir`
+/// against a vertical capsule segment (`center`, half height `half_height`):
+/// equivalent to a sphere of radius `radius + capsule_radius` against the
+/// segment.
+fn sweep_capsule(
+    origin: [f64; 3],
+    dir: [f64; 3],
+    radius: f64,
+    center: [i64; 3],
+    half_height: f64,
+    limit: f64,
+) -> Option<f64> {
+    let cx = center[0] as f64;
+    let cy = center[1] as f64;
+    let cz = center[2] as f64;
+    let low = cy - half_height;
+    let high = cy + half_height;
+    let mut points = Vec::with_capacity(2);
+    axis_crossings(origin[1], dir[1], low, limit, &mut points);
+    axis_crossings(origin[1], dir[1], high, limit, &mut points);
+    sweep_entry(points, limit, |mid| {
+        let mut qa = 0.0;
+        let mut qb = 0.0;
+        let mut qc = -radius * radius;
+        for axis in [0usize, 2] {
+            let base = if axis == 0 { cx } else { cz };
+            let m = dir[axis];
+            let c = origin[axis] - base;
+            qa += m * m;
+            qb += 2.0 * m * c;
+            qc += c * c;
+        }
+        let py = origin[1] + dir[1] * mid;
+        let (m, c) = if py < low {
+            (-dir[1], low - origin[1])
+        } else if py > high {
+            (dir[1], origin[1] - high)
+        } else {
+            (0.0, 0.0)
+        };
+        qa += m * m;
+        qb += 2.0 * m * c;
+        qc += c * c;
+        (qa, qb, qc)
+    })
+}
+
+/// The convex shape a [`World::cast_sphere`] / [`World::cast_capsule`] /
+/// [`World::cast_box`] sweep moves. Each variant is centred on the ray origin;
+/// every sweep is the exact Minkowski sum of the moving shape and travel, so
+/// rounded corners stay rounded.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum SweepShape {
+    /// Sphere of `radius_mm`.
+    Sphere { radius_mm: i64 },
+    /// Vertical capsule (same convention as a capsule body).
+    Capsule(Capsule),
+    /// Axis-aligned box with `half_mm` half extents.
+    Box([i64; 3]),
+}
+
+impl SweepShape {
+    pub(super) fn is_valid(&self) -> bool {
+        match self {
+            Self::Sphere { radius_mm } => *radius_mm >= 0,
+            Self::Capsule(capsule) => capsule.radius_mm >= 0 && capsule.half_height_mm >= 0,
+            Self::Box(half) => half.iter().all(|h| *h >= 0),
+        }
+    }
+
+    /// Sweep against a static axis-aligned box.
+    ///
+    /// Every variant is a box/segment "core" swept with a rounding radius:
+    /// box ⊕ box adds half extents (radius 0), capsule ⊕ box extends the box
+    /// along y by the capsule's half height and rounds by its radius, sphere ⊕
+    /// box is the rounded box itself.
+    fn sweep_box(&self, origin: [f64; 3], dir: [f64; 3], aabb: &Aabb, limit: f64) -> Option<f64> {
+        match self {
+            Self::Sphere { radius_mm } => sweep_box(origin, dir, *radius_mm as f64, aabb, limit),
+            Self::Capsule(capsule) => {
+                let extended = Aabb::new(
+                    [
+                        aabb.min[0],
+                        aabb.min[1] - capsule.half_height_mm,
+                        aabb.min[2],
+                    ],
+                    [
+                        aabb.max[0],
+                        aabb.max[1] + capsule.half_height_mm,
+                        aabb.max[2],
+                    ],
+                );
+                sweep_box(origin, dir, capsule.radius_mm as f64, &extended, limit)
+            }
+            Self::Box(half) => {
+                let extended = Aabb::new(
+                    [
+                        aabb.min[0] - half[0],
+                        aabb.min[1] - half[1],
+                        aabb.min[2] - half[2],
+                    ],
+                    [
+                        aabb.max[0] + half[0],
+                        aabb.max[1] + half[1],
+                        aabb.max[2] + half[2],
+                    ],
+                );
+                sweep_box(origin, dir, 0.0, &extended, limit)
+            }
+        }
+    }
+
+    /// Sweep against a static vertical capsule at `center`.
+    ///
+    /// Capsule ⊕ capsule merges the two vertical segments (half heights add)
+    /// and adds the radii. A sphere is a capsule with zero half height, so the
+    /// two round variants share one formula; box ⊕ capsule extends the box
+    /// along y by the capsule's half height and rounds it by the capsule radius.
+    fn sweep_capsule(
+        &self,
+        origin: [f64; 3],
+        dir: [f64; 3],
+        center: [i64; 3],
+        target: Capsule,
+        limit: f64,
+    ) -> Option<f64> {
+        match self {
+            Self::Sphere { radius_mm } => sweep_capsule(
+                origin,
+                dir,
+                *radius_mm as f64 + target.radius_mm as f64,
+                center,
+                target.half_height_mm as f64,
+                limit,
+            ),
+            Self::Capsule(capsule) => sweep_capsule(
+                origin,
+                dir,
+                capsule.radius_mm as f64 + target.radius_mm as f64,
+                center,
+                (capsule.half_height_mm + target.half_height_mm) as f64,
+                limit,
+            ),
+            Self::Box(half) => {
+                let reach =
+                    |axis: usize| half[axis] + if axis == 1 { target.half_height_mm } else { 0 };
+                let extended = Aabb::new(
+                    [
+                        center[0] - reach(0),
+                        center[1] - reach(1),
+                        center[2] - reach(2),
+                    ],
+                    [
+                        center[0] + reach(0),
+                        center[1] + reach(1),
+                        center[2] + reach(2),
+                    ],
+                );
+                sweep_box(origin, dir, target.radius_mm as f64, &extended, limit)
+            }
+        }
+    }
+
+    pub(super) fn sweep_static(
+        &self,
+        origin: [f64; 3],
+        dir: [f64; 3],
+        wall: &StaticBox,
+        limit: f64,
+    ) -> Option<f64> {
+        match wall.shape() {
+            Shape::Box => self.sweep_box(origin, dir, &wall.aabb(), limit),
+            Shape::Capsule(capsule) => {
+                self.sweep_capsule(origin, dir, wall.aabb().center(), capsule, limit)
+            }
+        }
+    }
+
+    pub(super) fn sweep_body(
+        &self,
+        origin: [f64; 3],
+        dir: [f64; 3],
+        body: &Body,
+        limit: f64,
+    ) -> Option<f64> {
+        match body.shape {
+            Shape::Box => self.sweep_box(origin, dir, &body.broad_aabb(), limit),
+            Shape::Capsule(capsule) => {
+                self.sweep_capsule(origin, dir, body.center_mm, capsule, limit)
+            }
+        }
+    }
+}

@@ -1,0 +1,121 @@
+//! Cross-layer parity for oriented-box queries, orientation/spin import and
+//! `export_zone` refreshing the integer grid before the next tick.
+
+use trit_bridge::{export_zone, import_zone, quat_from_q30, quat_to_q30};
+use trit_physics::PhysicsWorld;
+use trit_world::{Aabb, HitTarget, Ray, World, QUAT_ONE};
+
+const ZONE: u64 = 1;
+
+fn turn_z_45() -> [i32; 4] {
+    let scale = QUAT_ONE as f64;
+    let s = (std::f64::consts::FRAC_PI_8.sin() * scale).round() as i32;
+    let c = (std::f64::consts::FRAC_PI_8.cos() * scale).round() as i32;
+    [0, 0, s, c]
+}
+
+fn rotated_world() -> (World, u64) {
+    let mut world = World::new(2_000);
+    let id = world.spawn(ZONE, Aabb::cube([0, 0, 0], 100), [0, 0, 0], 1);
+    assert!(world.set_body_half_keep_feet(ZONE, id, [400, 100, 100]));
+    assert!(world.set_body_orientation_q30(ZONE, id, turn_z_45()));
+    assert!(world.teleport_body(ZONE, id, [0, 0, 0]));
+    (world, id)
+}
+
+#[test]
+fn rotated_box_raycast_matches_physics_exactly() {
+    let (world, id) = rotated_world();
+    let mut physics = PhysicsWorld::new([0.0; 3]);
+    let imported = import_zone(&mut physics, &world, ZONE);
+    assert_eq!(imported.bodies.len(), 1);
+
+    // Through the rotated top face: about 648.6 mm down from y=1000.
+    let ray = Ray::new([210, 1_000, 0], [0.0, -1.0, 0.0]);
+    let world_hit = world.raycast(ZONE, &ray, 2_000.0).expect("world hit");
+    assert_eq!(world_hit.target, HitTarget::Body(id));
+    let physics_hit = physics
+        .raycast([0.210, 1.0, 0.0], [0.0, -1.0, 0.0], 2.0)
+        .expect("physics hit");
+    let physics_mm = physics_hit.distance * 1_000.0;
+    assert!(
+        (world_hit.t as f64 - physics_mm).abs() <= 2.0,
+        "ray-OBB parity: world={} physics={physics_mm}",
+        world_hit.t
+    );
+
+    // x=390 mm is outside the turned box (max x about 354) but inside the old
+    // unrotated x extent; both layers must miss.
+    let miss = Ray::new([390, 1_000, 0], [0.0, -1.0, 0.0]);
+    assert!(world.raycast(ZONE, &miss, 2_000.0).is_none());
+    assert!(physics
+        .raycast([0.390, 1.0, 0.0], [0.0, -1.0, 0.0], 2.0)
+        .is_none());
+}
+
+#[test]
+fn export_refreshes_orientation_and_world_queries_before_next_tick() {
+    let (mut world, id) = rotated_world();
+    assert!(world.set_body_spin(ZONE, id, [0, 0, 900]));
+    let mut physics = PhysicsWorld::new([0.0; 3]);
+    let imported = import_zone(&mut physics, &world, ZONE);
+    // Import carries the Q30 orientation into the f64 rigid body.
+    let physics_rotation = physics.body(imported.bodies[0].1).rotation();
+    let expected = quat_from_q30(turn_z_45());
+    assert!(
+        (physics_rotation.x - expected.x).abs() < 1.0e-9
+            && (physics_rotation.y - expected.y).abs() < 1.0e-9
+            && (physics_rotation.z - expected.z).abs() < 1.0e-9
+            && (physics_rotation.w - expected.w).abs() < 1.0e-9
+    );
+
+    for _ in 0..30 {
+        physics.step(0.01);
+    }
+    let physics_rotation = physics.body(imported.bodies[0].1).rotation();
+    assert_eq!(export_zone(&mut world, ZONE, &imported.bodies, &physics), 1);
+    let body = *world.zone(ZONE).unwrap().body(id).unwrap();
+    let exported = quat_to_q30(physics_rotation);
+    for axis in 0..4 {
+        assert!(
+            (body.orientation_q30[axis] - exported[axis]).abs() <= 2,
+            "Q30 export rounding: world={:?} physics={exported:?}",
+            body.orientation_q30
+        );
+    }
+    assert!(body.prev_orientation_q30 == body.orientation_q30);
+
+    // A point on the newly exported corner (body local x=400, y=100) lands in
+    // the body; the setter inside export_zone rebuilt the grid, so the query is
+    // correct before any tick runs.
+    let corner_m = quat_from_q30(body.orientation_q30).rotate([0.400, 0.100, 0.0]);
+    let corner_mm = corner_m.map(|v| (v * 1_000.0).round() as i64);
+    let query_center = [
+        body.center_mm[0] + corner_mm[0],
+        body.center_mm[1] + corner_mm[1],
+        body.center_mm[2] + corner_mm[2],
+    ];
+    let hit = world.overlaps_box(ZONE, query_center, [5, 5, 5]);
+    assert_eq!(
+        hit.bodies,
+        vec![id],
+        "exported corner query {query_center:?}"
+    );
+
+    // Body moved away by teleport in physics and exported: the grid follows
+    // without a tick, and both layers agree on a ray through the new position.
+    physics
+        .body_mut(imported.bodies[0].1)
+        .set_position([2.0, 0.0, 0.0]);
+    assert_eq!(export_zone(&mut world, ZONE, &imported.bodies, &physics), 1);
+    let moved = *world.zone(ZONE).unwrap().body(id).unwrap();
+    assert_eq!(moved.center_mm, [2_000, 0, 0]);
+    assert!(world
+        .overlaps_box(ZONE, query_center, [5, 5, 5])
+        .bodies
+        .is_empty());
+    assert_eq!(
+        world.overlaps_box(ZONE, [2_000, 0, 0], [5, 5, 5]).bodies,
+        vec![id]
+    );
+}

@@ -185,7 +185,7 @@ impl World {
                 .query(trigger.aabb)
                 .into_iter()
                 .filter_map(|index| zone.bodies.get(index as usize))
-                .filter(|body| body.aabb().overlaps(&trigger.aabb))
+                .filter(|body| body.broad_aabb().overlaps(&trigger.aabb))
                 .map(|body| body.id)
                 .collect();
             now.sort_unstable();

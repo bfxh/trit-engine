@@ -4,7 +4,10 @@ use trit_replay::{
     apply_command, digest_world, ReplayCommand, ReplayEffect, ReplayError, MAX_BOX_CELLS,
     MAX_SIGNAL_BYTES,
 };
-use trit_world::{FieldKind, FieldSpec, JointKind, World, LAYER_DEFAULT};
+use trit_world::{
+    FieldKind, FieldSpec, JointKind, World, IDENTITY_ORIENTATION_Q30, LAYER_DEFAULT,
+    MAX_BODY_SPIN_MRAD_S, QUAT_ONE,
+};
 
 fn world_with_zones() -> World {
     let mut world = World::new(2_000);
@@ -877,5 +880,138 @@ fn joint_command_errors_leave_the_world_unchanged() {
     assert_eq!(
         ReplayError::UnknownJointKind(9).to_string(),
         "unknown joint kind tag 9"
+    );
+}
+
+#[test]
+fn orientation_and_spin_commands_apply_validate_and_normalise() {
+    let mut world = world_with_zones();
+    assert_eq!(
+        apply_command(&mut world, &spawn_box(1, [0, 100, 0])).unwrap(),
+        ReplayEffect::Body(1)
+    );
+
+    // Non-unit quaternion: the world normalises it, and both current and
+    // previous orientation jump together (no interpolation smear).
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetBodyOrientation {
+                zone: 1,
+                body: 1,
+                orientation_q30: [0, 0, 0, 1],
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    {
+        let body = world.zone(1).unwrap().body(1).unwrap();
+        assert_eq!(body.orientation_q30, IDENTITY_ORIENTATION_Q30);
+        assert_eq!(body.prev_orientation_q30, body.orientation_q30);
+    }
+
+    // A real rotation lands on the Q30 unit sphere (within rounding).
+    let scale = QUAT_ONE as f64;
+    let s = (std::f64::consts::FRAC_PI_8.sin() * scale).round() as i32;
+    let c = (std::f64::consts::FRAC_PI_8.cos() * scale).round() as i32;
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetBodyOrientation {
+                zone: 1,
+                body: 1,
+                orientation_q30: [0, 0, s, c],
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    {
+        let body = world.zone(1).unwrap().body(1).unwrap();
+        assert!(
+            (body.orientation_q30[2] - s).abs() <= 2,
+            "{:?}",
+            body.orientation_q30
+        );
+        assert!(
+            (body.orientation_q30[3] - c).abs() <= 2,
+            "{:?}",
+            body.orientation_q30
+        );
+        assert_eq!(body.prev_orientation_q30, body.orientation_q30);
+    }
+
+    // Spin is written as-is in range and clamped at the world limit.
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetBodySpin {
+                zone: 1,
+                body: 1,
+                spin_mrad_s: [200, -100, 50],
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_eq!(
+        world
+            .zone(1)
+            .unwrap()
+            .body(1)
+            .unwrap()
+            .angular_velocity_mrad_s,
+        [200, -100, 50]
+    );
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetBodySpin {
+                zone: 1,
+                body: 1,
+                spin_mrad_s: [i64::MAX, i64::MIN, 7],
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_eq!(
+        world
+            .zone(1)
+            .unwrap()
+            .body(1)
+            .unwrap()
+            .angular_velocity_mrad_s,
+        [MAX_BODY_SPIN_MRAD_S, -MAX_BODY_SPIN_MRAD_S, 7]
+    );
+
+    // Missing/foreign targets fail without touching the world.
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetBodyOrientation {
+            zone: 0,
+            body: 1,
+            orientation_q30: [0, 0, 0, QUAT_ONE],
+        },
+        |error| matches!(error, ReplayError::ZoneNotFound(0)),
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetBodySpin {
+            zone: 1,
+            body: 99,
+            spin_mrad_s: [1, 2, 3],
+        },
+        |error| matches!(error, ReplayError::BodyNotFound { zone: 1, body: 99 }),
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetBodyOrientation {
+            zone: 1,
+            body: 99,
+            orientation_q30: [0, 0, 0, QUAT_ONE],
+        },
+        |error| matches!(error, ReplayError::BodyNotFound { zone: 1, body: 99 }),
     );
 }

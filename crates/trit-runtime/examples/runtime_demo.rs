@@ -328,7 +328,7 @@ fn tween_compare(tween: bool) -> (i64, i64, i64, i64) {
 fn rate_miss(frames: u64, hz: u64, wall: Duration) -> Option<(f64, f64, f64)> {
     let budget = 1e9 / hz as f64;
     let actual = wall.as_secs_f64() * 1e9 / frames as f64;
-    (actual > budget * 1.02).then(|| (1e9 / actual, actual, budget))
+    (actual > budget * 1.02).then_some((1e9 / actual, actual, budget))
 }
 
 #[allow(clippy::too_many_arguments)]

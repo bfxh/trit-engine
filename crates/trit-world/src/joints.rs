@@ -430,7 +430,7 @@ impl World {
             if let Some(zone) = self.zones.iter_mut().find(|candidate| candidate.id == zone) {
                 zone.grid.clear();
                 for body in &zone.bodies {
-                    zone.grid.insert(body.aabb());
+                    zone.grid.insert(body.broad_aabb());
                 }
             }
         }

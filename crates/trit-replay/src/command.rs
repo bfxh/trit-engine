@@ -37,9 +37,10 @@ pub const MAX_BOX_CELLS: u64 = 1_048_576;
 /// stored in frames, compared and serialized.
 ///
 /// Not every command is available from the mod scripting language: `SetBodyAsset`,
-/// `AddStatic`, `RemoveStatic`, `AddField`, `SetField`, `RemoveField` and the
-/// joint commands `AddJoint`, `SetJoint`, `RemoveJoint` have no
-/// script opcode, but scripts can emit the other variants, which
+/// `AddStatic`, `RemoveStatic`, `AddField`, `SetField`, `RemoveField`, the
+/// joint commands `AddJoint`, `SetJoint`, `RemoveJoint`, and the orientation
+/// commands `SetBodyOrientation`, `SetBodySpin` have no script opcode, but
+/// scripts can emit the other variants, which
 /// [`From<trit_mod::Command>`] converts (with `asset = 0` for `SpawnBox` and
 /// `EmitSignal` mapped to [`ReplayCommand::Signal`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,6 +93,33 @@ pub enum ReplayCommand {
         body: u64,
         /// Package asset id; `0` selects the frame default.
         asset: u64,
+    },
+    /// Replace an existing body's orientation, a Q30 unit quaternion
+    /// `[x, y, z, w]`.
+    ///
+    /// The world normalises the quaternion (zero falls back to identity) and
+    /// writes it to both the current and previous orientation, so view
+    /// interpolation does not smear across the jump.
+    SetBodyOrientation {
+        /// Zone holding the body; must exist and be non-zero.
+        zone: u64,
+        /// Body id.
+        body: u64,
+        /// New orientation as Q30 `[x, y, z, w]`.
+        orientation_q30: [i32; 4],
+    },
+    /// Replace an existing body's angular velocity, milliradians per second,
+    /// world axes.
+    ///
+    /// Components are clamped to [`trit_world::MAX_BODY_SPIN_MRAD_S`] by the
+    /// world setter.
+    SetBodySpin {
+        /// Zone holding the body; must exist and be non-zero.
+        zone: u64,
+        /// Body id.
+        body: u64,
+        /// New angular velocity `[x, y, z]` in milliradians per second.
+        spin_mrad_s: [i64; 3],
     },
     /// Add an axis-aligned static box to an existing zone.
     AddStatic {
@@ -309,6 +337,36 @@ pub fn apply_command(
         ReplayCommand::SetBodyAsset { zone, body, asset } => {
             body_in_zone(world, *zone, *body)?;
             if world.set_body_asset(*zone, *body, *asset) {
+                Ok(ReplayEffect::Changed)
+            } else {
+                Err(ReplayError::BodyNotFound {
+                    zone: *zone,
+                    body: *body,
+                })
+            }
+        }
+        ReplayCommand::SetBodyOrientation {
+            zone,
+            body,
+            orientation_q30,
+        } => {
+            body_in_zone(world, *zone, *body)?;
+            if world.set_body_orientation_q30(*zone, *body, *orientation_q30) {
+                Ok(ReplayEffect::Changed)
+            } else {
+                Err(ReplayError::BodyNotFound {
+                    zone: *zone,
+                    body: *body,
+                })
+            }
+        }
+        ReplayCommand::SetBodySpin {
+            zone,
+            body,
+            spin_mrad_s,
+        } => {
+            body_in_zone(world, *zone, *body)?;
+            if world.set_body_spin(*zone, *body, *spin_mrad_s) {
                 Ok(ReplayEffect::Changed)
             } else {
                 Err(ReplayError::BodyNotFound {

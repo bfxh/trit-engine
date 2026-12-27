@@ -41,6 +41,11 @@ pub(crate) fn is_rotated(orientation_q30: [i32; 4]) -> bool {
     x != 0 || y != 0 || z != 0 || (w.abs() - QUAT_ONE).abs() > 2
 }
 
+/// Whether `body` is a box whose orientation is not the identity basis.
+pub(crate) fn is_rotated_box(body: &Body) -> bool {
+    matches!(body.shape, Shape::Box) && is_rotated(body.orientation_q30)
+}
+
 /// Half extents of the rotated box's bounding envelope in world millimetres,
 /// rounded up so the broad-phase box always contains the oriented box.
 pub(crate) fn rotated_extents_mm(half_mm: [i64; 3], axes: &[[i128; 3]; 3]) -> [i64; 3] {

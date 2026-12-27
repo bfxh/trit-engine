@@ -8,7 +8,9 @@
 //! # Commands and zones
 //!
 //! [`ReplayCommand`] is the replayable command set: `SpawnBox`, `Despawn`, `Teleport`,
-//! `SetVelocity`, `SetBodyAsset`, `AddStatic`, `RemoveStatic` and `Signal`.
+//! `SetVelocity`, `SetBodyAsset`, `SetBodyOrientation`, `SetBodySpin`, `AddStatic`,
+//! `RemoveStatic`, `AddField`, `SetField`, `RemoveField`, `AddJoint`, `SetJoint`,
+//! `RemoveJoint` and `Signal`.
 //! `From<trit_mod::Command>` converts mod commands (`SpawnBox` gets `asset = 0`,
 //! `EmitSignal` becomes `Signal`), so mod host output can be recorded directly.
 //! [`apply_command`] validates everything before mutating and leaves the world
@@ -26,7 +28,9 @@
 //!   instead of exhausting memory during grid insertion).
 //! - `AddStatic` needs `min <= max`, checked `max - min` and the same cell budget.
 //! - `Teleport` needs an existing body and checked `center ± half`; `SetVelocity`,
-//!   `SetBodyAsset`, `Despawn`, `RemoveStatic` need the target to exist.
+//!   `SetBodyAsset`, `SetBodyOrientation`, `SetBodySpin`, `Despawn`, `RemoveStatic`
+//!   need the target to exist. Orientation is normalised by the world setter and
+//!   spin is clamped to `MAX_BODY_SPIN_MRAD_S`.
 //! - `Signal` only emits text (at most [`MAX_SIGNAL_BYTES`] UTF-8 bytes) and never
 //!   changes the world.
 //!
@@ -69,7 +73,7 @@
 //! # Binary format and files
 //!
 //! [`Replay::to_bytes`] and [`Replay::from_bytes`] use a versioned little-endian format:
-//! magic `TRITREPLAY`, version `1`, a 64-bit FNV-1a checksum and the payload (dt, initial
+//! magic `TRITREPLAY`, current version `4` (older versions still decode), a 64-bit FNV-1a checksum and the payload (dt, initial
 //! world text, initial digest, frames). Decoding validates every length against its
 //! limit before allocating, rejects truncated/trailing data, unknown command tags,
 //! invalid UTF-8, zero or oversized `dt_ns`, duplicate or skipped frame indices, bad

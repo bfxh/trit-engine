@@ -1,20 +1,22 @@
 //! Versioned binary persistence for [`Replay`].
 //!
-//! # Format (version 3)
+//! # Format (version 4)
 //!
 //! All integer fields are little-endian. The file starts with a 22-byte header:
 //!
 //! | Offset | Size | Field |
 //! |--------|------|-------|
 //! | 0      | 10   | magic `TRITREPLAY` (ASCII) |
-//! | 10     | 4    | format version (`u32`, currently `3`) |
+//! | 10     | 4    | format version (`u32`, currently `4`) |
 //! | 14     | 8    | checksum: FNV-1a 64 of every byte after this field |
 //! | 22     | ...  | payload |
 //!
 //! Version 2 keeps the version-1 payload layout and adds three field command
 //! tags; a version-1 file (which cannot contain those tags) still decodes.
 //! Version 3 adds three joint command tags; a version-1 or version-2 file
-//! (which cannot contain them) still decodes.
+//! (which cannot contain them) still decodes. Version 4 adds two body
+//! orientation command tags (`SetBodyOrientation`, `SetBodySpin`); older
+//! files decode unchanged.
 //!
 //! Payload, in order:
 //!
@@ -38,7 +40,10 @@
 //!   - `11` `RemoveField` (v2): `id u64`;
 //!   - `12` `AddJoint` (v3): `zone u64`, `a u64`, `b u64`, joint spec;
 //!   - `13` `SetJoint` (v3): `id u64`, joint spec;
-//!   - `14` `RemoveJoint` (v3): `id u64`.
+//!   - `14` `RemoveJoint` (v3): `id u64`;
+//!   - `15` `SetBodyOrientation` (v4): `zone u64`, `body u64`,
+//!     `orientation_q30 [i32; 4]`;
+//!   - `16` `SetBodySpin` (v4): `zone u64`, `body u64`, `spin_mrad_s [i64; 3]`.
 //!
 //! A joint spec is `kind u8`, then `i64` parameters:
 //! - kind `1` distance: `anchor_a [i64; 3]`, `anchor_b [i64; 3]`, `rest_mm`;
@@ -84,9 +89,10 @@ use crate::{
 /// File magic: `TRITREPLAY`.
 pub(crate) const MAGIC: &[u8; 10] = b"TRITREPLAY";
 /// The format version this crate writes.
-pub(crate) const FORMAT_VERSION: u32 = 3;
+pub(crate) const FORMAT_VERSION: u32 = 4;
 /// Oldest format version this crate still decodes (version 1 has no field or
-/// joint commands, version 2 no joint commands).
+/// joint commands, version 2 no joint commands, version 3 no orientation
+/// commands).
 pub(crate) const MIN_FORMAT_VERSION: u32 = 1;
 /// Magic (10) + version (4) + checksum (8).
 pub(crate) const HEADER_LEN: usize = 10 + 4 + 8;
@@ -108,6 +114,8 @@ const TAG_REMOVE_FIELD: u8 = 11;
 const TAG_ADD_JOINT: u8 = 12;
 const TAG_SET_JOINT: u8 = 13;
 const TAG_REMOVE_JOINT: u8 = 14;
+const TAG_SET_BODY_ORIENTATION: u8 = 15;
+const TAG_SET_BODY_SPIN: u8 = 16;
 
 const JOINT_KIND_DISTANCE: u8 = 1;
 const JOINT_KIND_HINGE: u8 = 2;
@@ -152,6 +160,8 @@ pub(crate) fn command_encoded_len(command: &ReplayCommand) -> usize {
         ReplayCommand::Teleport { .. } => 1 + 8 + 8 + 24,
         ReplayCommand::SetVelocity { .. } => 1 + 8 + 8 + 24,
         ReplayCommand::SetBodyAsset { .. } => 1 + 8 + 8 + 8,
+        ReplayCommand::SetBodyOrientation { .. } => 1 + 8 + 8 + 16,
+        ReplayCommand::SetBodySpin { .. } => 1 + 8 + 8 + 24,
         ReplayCommand::AddStatic { .. } => 1 + 8 + 24 + 24 + 8,
         ReplayCommand::RemoveStatic { .. } => 1 + 8 + 8,
         ReplayCommand::AddField { spec, .. } => 1 + 8 + field_spec_encoded_len(spec),
@@ -173,6 +183,10 @@ fn push_u64(out: &mut Vec<u8>, value: u64) {
 }
 
 fn push_i64(out: &mut Vec<u8>, value: i64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_i32(out: &mut Vec<u8>, value: i32) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
@@ -335,6 +349,28 @@ fn encode_command(out: &mut Vec<u8>, command: &ReplayCommand) {
             push_u64(out, *body);
             push_u64(out, *asset);
         }
+        ReplayCommand::SetBodyOrientation {
+            zone,
+            body,
+            orientation_q30,
+        } => {
+            out.push(TAG_SET_BODY_ORIENTATION);
+            push_u64(out, *zone);
+            push_u64(out, *body);
+            for value in *orientation_q30 {
+                push_i32(out, value);
+            }
+        }
+        ReplayCommand::SetBodySpin {
+            zone,
+            body,
+            spin_mrad_s,
+        } => {
+            out.push(TAG_SET_BODY_SPIN);
+            push_u64(out, *zone);
+            push_u64(out, *body);
+            push_point(out, *spin_mrad_s);
+        }
         ReplayCommand::AddStatic {
             zone,
             min_mm,
@@ -428,6 +464,11 @@ impl<'a> Cursor<'a> {
         let mut raw = [0u8; 8];
         raw.copy_from_slice(self.take(8)?);
         Ok(u64::from_le_bytes(raw))
+    }
+
+    fn i32(&mut self) -> Result<i32, ReplayError> {
+        let bytes = self.take(4)?;
+        Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
     fn i64(&mut self) -> Result<i64, ReplayError> {
@@ -544,6 +585,9 @@ fn decode_command(cursor: &mut Cursor<'_>, version: u32) -> Result<ReplayCommand
     if version < 3 && tag >= TAG_ADD_JOINT {
         return Err(ReplayError::UnknownCommandTag(tag));
     }
+    if version < 4 && tag >= TAG_SET_BODY_ORIENTATION {
+        return Err(ReplayError::UnknownCommandTag(tag));
+    }
     match tag {
         TAG_SPAWN_BOX => Ok(ReplayCommand::SpawnBox {
             zone: cursor.u64()?,
@@ -571,6 +615,16 @@ fn decode_command(cursor: &mut Cursor<'_>, version: u32) -> Result<ReplayCommand
             zone: cursor.u64()?,
             body: cursor.u64()?,
             asset: cursor.u64()?,
+        }),
+        TAG_SET_BODY_ORIENTATION => Ok(ReplayCommand::SetBodyOrientation {
+            zone: cursor.u64()?,
+            body: cursor.u64()?,
+            orientation_q30: [cursor.i32()?, cursor.i32()?, cursor.i32()?, cursor.i32()?],
+        }),
+        TAG_SET_BODY_SPIN => Ok(ReplayCommand::SetBodySpin {
+            zone: cursor.u64()?,
+            body: cursor.u64()?,
+            spin_mrad_s: cursor.point()?,
         }),
         TAG_ADD_STATIC => Ok(ReplayCommand::AddStatic {
             zone: cursor.u64()?,
@@ -634,7 +688,7 @@ impl Replay {
         len
     }
 
-    /// Encode this replay into the version-1 binary format described in the module docs.
+    /// Encode this replay into the versioned binary format described in the module docs.
     ///
     /// Encoding cannot fail: every replay produced by [`crate::ReplayRecorder`] or
     /// decoded by [`Replay::from_bytes`] already satisfies the format limits
@@ -663,7 +717,7 @@ impl Replay {
         out
     }
 
-    /// Decode a replay from the version-1 binary format described in the module docs.
+    /// Decode a replay from the versioned binary format described in the module docs.
     ///
     /// Decoding is strict and bounded:
     ///
@@ -1000,6 +1054,16 @@ mod tests {
                             body: 2,
                             asset: u64::MAX,
                         },
+                        ReplayCommand::SetBodyOrientation {
+                            zone: u64::MAX,
+                            body: u64::MAX,
+                            orientation_q30: [i32::MIN, i32::MAX, 0, -1],
+                        },
+                        ReplayCommand::SetBodySpin {
+                            zone: 0,
+                            body: 1,
+                            spin_mrad_s: [i64::MIN, i64::MAX, 42],
+                        },
                         ReplayCommand::AddStatic {
                             zone: u64::MAX,
                             min_mm: [i64::MIN; 3],
@@ -1045,6 +1109,64 @@ mod tests {
         let decoded = Replay::from_bytes(&bytes).expect("roundtrip");
         assert_eq!(decoded, replay);
         assert!(decoded.is_empty());
+    }
+
+    /// Rewrite the header to an older format version and recompute the
+    /// whole-file checksum, as an older writer would have produced.
+    fn downgrade(mut bytes: Vec<u8>, version: u32) -> Vec<u8> {
+        bytes[10..14].copy_from_slice(&version.to_le_bytes());
+        let checksum = fnv1a_64(&bytes[22..]);
+        bytes[14..22].copy_from_slice(&checksum.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn version_3_rejects_orientation_tags_and_decodes_older_commands() {
+        let (text, digest) = initial_world();
+        let old_replay = Replay {
+            initial_text: text.clone(),
+            initial_digest: digest,
+            dt_ns: 1,
+            frames: vec![ReplayFrame {
+                index: 0,
+                commands: vec![ReplayCommand::SetVelocity {
+                    zone: 1,
+                    body: 1,
+                    velocity_mm_s: [1, 2, 3],
+                }],
+                digest: WorldDigest::from_bytes([0x11; 16]),
+            }],
+        };
+        let old_bytes = downgrade(old_replay.to_bytes(), 3);
+        assert_eq!(
+            Replay::from_bytes(&old_bytes).expect("v3 file with only v3 commands"),
+            old_replay
+        );
+
+        let new_replay = Replay {
+            initial_text: text,
+            initial_digest: digest,
+            dt_ns: 1,
+            frames: vec![ReplayFrame {
+                index: 0,
+                commands: vec![ReplayCommand::SetBodyOrientation {
+                    zone: 1,
+                    body: 1,
+                    orientation_q30: [0, 0, 0, trit_world::QUAT_ONE],
+                }],
+                digest: WorldDigest::from_bytes([0x22; 16]),
+            }],
+        };
+        let new_bytes = downgrade(new_replay.to_bytes(), 3);
+        match Replay::from_bytes(&new_bytes) {
+            Err(ReplayError::UnknownCommandTag(15)) => {}
+            other => panic!("expected v3 to reject tag 15, got {other:?}"),
+        }
+        // The same payload at v4 decodes.
+        assert_eq!(
+            Replay::from_bytes(&new_replay.to_bytes()).expect("v4 decode"),
+            new_replay
+        );
     }
 
     #[test]

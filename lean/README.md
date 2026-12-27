@@ -48,6 +48,12 @@
   - 整数动量交换（Rust 向零截断除法，Lean 用 `Int.tdiv`）：`commonVelocity_rounding_bound`（总动量亏损的绝对值严格小于总质量）、`commonVelocity_positive_defect`（正动量、正总质量时 `0 ≤ 亏损 < ma + mb`）、`commonVelocity_error_lt_one`（截断后的公共速度与精确有理质心速度相差 < 1 mm/s）、`unequal_mass_example`（第 114 轮 `m=1,2; v=1000,0` 得 `333`、亏损恰好 `1 kg·mm/s`）、`resolvedCommon_fixed_a` / `resolvedCommon_fixed_b` / `resolvedCommon_positive`（质量 0 一端原样保留速度，两端可动才走截断平均）；
   - 角冲量朝向步（`integrate_orientation` 的小角度增量四元数 `(ω·dt/2, 1)` 归一化）：`stepDenom_pos`（归一化分母 `1+|θ|²/4 > 0`）、`rotateSmall_zero`（零角度步不动）、`rotateSmall_preserves_normSq`（精确有理旋转保持向量长度平方，因此角冲量不改变朝向范数）、`rotateSmall_euler_residual`（等于一阶欧拉更新 `v+θ×v` 加显式残差）、`residualNumerator_decomposes` / `quadraticResidual_smul` / `cubicResidual_smul`（残差拆成关于 `θ` 的二次项与三次项：缩放 `s` 时分别乘 `s²` 与 `s³`，所以拆分 tick 会按相应阶数缩小误差）。
   - 未建模：`i128`/`i64` 溢出饱和、`quat_mul` 的整数舍入与 Q30 量化（由 Rust 单测断言）。
+- 旋转盒查询内核（第 116 轮，`TritEngine/ObbQueryKernel.lean`，对应 `crates/trit-world/src/obb.rs`、`obb_queries.rs`、`world_queries.rs` 与 `world_casts.rs`）：
+  - 旋转包络：`ceilMillion_spec`（`(reach + 10^6 - 1) / 10^6` 是 reach 的向上取整百万分之一界）、`cornerFitsEnvelope`（任意带符号角点坐标的分量和落在取整后的包络内）、`envelope_within_sum_half`（各轴分量绝对值为单位时，包络半长不超过 `hx + hy + hz`）；
+  - 局部距离：`localDistSq_eq_zero_iff_inside`（局部坐标距离平方为零当且仅当三个分量都在 `[-half, half]` 内，对应球心/OBB 局部判定）；
+  - 射线局部变换：`matVec_add` / `matVec_smul`（旋转矩阵在有理数域线性）、`ray_local_parameter`（`R(o + t·d) = Ro + t·(Rd)`，把射线移入盒体局部系时参数 `t` 不变）。
+  - 未建模：胶囊-旋转盒的三分搜索数值过程、四元数到旋转矩阵的 Q30 整数舍入（由 Rust 单测与桥接对齐测试覆盖）。
+
 以上定理都在各自文件末尾 `#print axioms` 自检，只依赖 `propext` / `Classical.choice` / `Quot.sound`（或零公理），没有 `sorry`。
 
 ## 未验证

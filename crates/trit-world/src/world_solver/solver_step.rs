@@ -61,13 +61,13 @@ impl World {
             if !same_slots {
                 zone.grid.clear();
                 for body in &zone.bodies {
-                    zone.grid.insert(body.aabb());
+                    zone.grid.insert(body.broad_aabb());
                 }
                 zone.grid_ids = zone.bodies.iter().map(|body| body.id).collect();
                 rebuilds += 1;
             } else {
                 for (index, body) in zone.bodies.iter().enumerate() {
-                    if zone.grid.update(index as u32, body.aabb()) {
+                    if zone.grid.update(index as u32, body.broad_aabb()) {
                         updates += 1;
                     }
                 }
@@ -118,7 +118,7 @@ impl World {
     /// still reaches the cap.
     pub(super) fn rides_platform(body: &Body, platform: &StaticBox) -> bool {
         let top = platform.aabb();
-        let aabb = body.aabb();
+        let aabb = body.broad_aabb();
         match platform.shape() {
             Shape::Box => {
                 let vertical = (aabb.min[1] - top.max[1]).abs() <= RIDE_SKIN_MM;
@@ -225,7 +225,7 @@ impl World {
                 )
             }
             Shape::Box => {
-                let aabb = body.aabb();
+                let aabb = body.broad_aabb();
                 let nearest_x = center[0].clamp(aabb.min[0], aabb.max[0]) as i128;
                 let nearest_z = center[2].clamp(aabb.min[2], aabb.max[2]) as i128;
                 let ndx = nearest_x - center[0] as i128;

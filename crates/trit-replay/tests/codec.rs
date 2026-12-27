@@ -162,7 +162,7 @@ fn fnv64(bytes: &[u8]) -> u64 {
 
 /// Wrap a payload in magic, the current version and a correct checksum.
 fn wrap(payload: &[u8]) -> Vec<u8> {
-    wrap_version(payload, 3)
+    wrap_version(payload, 4)
 }
 
 /// Wrap a payload in magic, an explicit format version and a correct checksum.
@@ -207,7 +207,7 @@ fn recorded_replay_roundtrips_with_magic_version_and_checksum() {
     let bytes = replay.to_bytes();
 
     assert_eq!(&bytes[..10], b"TRITREPLAY");
-    assert_eq!(&bytes[10..14], &3u32.to_le_bytes());
+    assert_eq!(&bytes[10..14], &4u32.to_le_bytes());
     let stored = u64::from_le_bytes(bytes[14..22].try_into().unwrap());
     assert_eq!(stored, fnv64(&bytes[22..]));
 
@@ -325,7 +325,7 @@ fn bad_magic_version_header_and_checksum_are_rejected() {
     ));
 
     // Unsupported version (the version field is checked before the checksum).
-    for version in [0u32, 4, u32::MAX] {
+    for version in [0u32, 5, u32::MAX] {
         let mut bad = bytes.clone();
         bad[10..14].copy_from_slice(&version.to_le_bytes());
         match Replay::from_bytes(&bad) {
@@ -550,7 +550,7 @@ fn version_one_files_still_decode_but_cannot_carry_field_commands() {
     assert_eq!(
         decoded.to_bytes(),
         bytes,
-        "re-encoding upgrades the file to version 3"
+        "re-encoding upgrades the file to version 4"
     );
 
     // The same v1 header in front of a payload that contains a field command is
@@ -690,7 +690,7 @@ fn joint_commands_roundtrip_and_older_versions_reject_them() {
     let replay = recorder.finish();
 
     let bytes = replay.to_bytes();
-    assert_eq!(&bytes[10..14], &3u32.to_le_bytes());
+    assert_eq!(&bytes[10..14], &4u32.to_le_bytes());
     let decoded = Replay::from_bytes(&bytes).unwrap();
     assert_eq!(decoded, replay);
     assert_eq!(decoded.frames()[1].commands()[0], add_distance);

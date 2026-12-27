@@ -174,13 +174,14 @@ pub(super) fn parse_shape(token: &str, half: [i64; 3], line: usize) -> Result<Sh
 
 pub(super) fn push_body(world: &mut World, zone: u64, body: Body) {
     let aabb = body.aabb();
+    let grid_aabb = body.broad_aabb();
     let shape = body.shape;
     let center = body.center_mm;
     let velocity = body.velocity_mm_s;
     let mass = body.mass;
     let id = body.id;
     let zone_ref = world.zone_mut(zone);
-    zone_ref.grid.insert(aabb);
+    zone_ref.grid.insert(grid_aabb);
     zone_ref.bodies.push(body);
     match shape {
         Shape::Capsule(capsule) => {

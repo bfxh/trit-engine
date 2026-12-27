@@ -10,7 +10,7 @@ use trit_replay::{
     apply_command, digest_world, Replay, ReplayCommand, ReplayDivergence, ReplayEffect,
     ReplayEffectCounts, ReplayError, ReplayRecorder, WorldDigest, MAX_DT_NS, MAX_SIGNAL_BYTES,
 };
-use trit_world::{FieldKind, FieldSpec, JointKind, World};
+use trit_world::{FieldKind, FieldSpec, JointKind, World, QUAT_ONE};
 
 type FailureCase = (ReplayCommand, fn(&ReplayError) -> bool);
 
@@ -1113,4 +1113,55 @@ fn joint_commands_add_set_and_remove_joints_during_replay() {
         }
     );
     assert_eq!(report.final_digest, replay.frames()[2].digest());
+}
+
+#[test]
+fn orientation_and_spin_commands_record_and_replay_cleanly() {
+    let mut world = build_world();
+    let mut recorder = ReplayRecorder::new(&world, DT).unwrap();
+    let scale = QUAT_ONE as f64;
+    let s = (std::f64::consts::FRAC_PI_8.sin() * scale).round() as i32;
+    let c = (std::f64::consts::FRAC_PI_8.cos() * scale).round() as i32;
+
+    recorder
+        .step(
+            &mut world,
+            &[
+                ReplayCommand::SpawnBox {
+                    zone: 1,
+                    center_mm: [0, 300, 0],
+                    half_mm: [100, 100, 100],
+                    velocity_mm_s: [0, 0, 0],
+                    mass: 1,
+                    asset: 0,
+                },
+                ReplayCommand::SetBodyOrientation {
+                    zone: 1,
+                    body: 1,
+                    orientation_q30: [0, 0, s, c],
+                },
+                ReplayCommand::SetBodySpin {
+                    zone: 1,
+                    body: 1,
+                    spin_mrad_s: [0, 0, 1_200],
+                },
+            ],
+        )
+        .unwrap();
+    // One tick-only frame so the recorded state includes the integrated
+    // orientation and spin, not only the command-time values.
+    recorder.step(&mut world, &[]).unwrap();
+    let replay = recorder.finish();
+
+    let played = replay.clone();
+    let report = played.play().unwrap();
+    assert!(report.is_clean(), "{:?}", report.divergence);
+    assert_eq!(report.frames_played, 2);
+    assert_eq!(report.effects.bodies_spawned, 1);
+    assert_eq!(report.effects.changed, 2, "orientation + spin");
+
+    // Both commands survive the version-4 binary codec.
+    let decoded = Replay::from_bytes(&replay.to_bytes()).unwrap();
+    assert_eq!(decoded, replay);
+    assert!(decoded.play().unwrap().is_clean());
 }

@@ -223,7 +223,7 @@ impl World {
         if let Some(zone) = self.zones.iter_mut().find(|z| z.id == zone) {
             zone.grid.clear();
             for body in &zone.bodies {
-                zone.grid.insert(body.aabb());
+                zone.grid.insert(body.broad_aabb());
             }
             zone.grid_ids.clear();
         }
@@ -336,16 +336,24 @@ impl World {
         id: u64,
         orientation_q30: [i32; 4],
     ) -> bool {
-        let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == zone) else {
-            return false;
+        let found = {
+            let Some(zone_ref) = self.zones.iter_mut().find(|z| z.id == zone) else {
+                return false;
+            };
+            let Some(body) = zone_ref.bodies.iter_mut().find(|body| body.id == id) else {
+                return false;
+            };
+            let orientation = normalize_quat(orientation_q30.map(i128::from));
+            body.orientation_q30 = orientation;
+            body.prev_orientation_q30 = orientation;
+            true
         };
-        let Some(body) = zone_ref.bodies.iter_mut().find(|body| body.id == id) else {
-            return false;
-        };
-        let orientation = normalize_quat(orientation_q30.map(i128::from));
-        body.orientation_q30 = orientation;
-        body.prev_orientation_q30 = orientation;
-        true
+        // A rotated box can reach outside its unrotated half extents; queries
+        // made between this call and the next tick must still find it.
+        if found {
+            self.rebuild_body_grid(zone);
+        }
+        found
     }
 
     /// Body-space principal moments of inertia `[Ix, Iy, Iz]` in `mass · mm²`.
@@ -455,13 +463,15 @@ impl World {
             body.support_velocity_mm_s = [0; 3];
             (body.aabb(), body.shape)
         };
-        match shape {
+        let moved = match shape {
             Shape::Capsule(capsule) => self
                 .sim
                 .space_mut(zone)
                 .teleport_capsule(id, center_mm, capsule),
             Shape::Box => self.sim.space_mut(zone).teleport_body(id, aabb),
-        }
+        };
+        self.rebuild_body_grid(zone);
+        moved
     }
 
     /// Change a body's half extents while keeping its feet at the same height.
@@ -506,12 +516,14 @@ impl World {
             body.support_velocity_mm_s = [0; 3];
             (body.aabb(), body.center_mm)
         };
-        match shape {
+        let changed = match shape {
             Shape::Capsule(capsule) => self
                 .sim
                 .space_mut(zone)
                 .teleport_capsule(id, center, capsule),
             Shape::Box => self.sim.space_mut(zone).teleport_body(id, aabb),
-        }
+        };
+        self.rebuild_body_grid(zone);
+        changed
     }
 }

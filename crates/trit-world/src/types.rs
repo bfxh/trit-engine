@@ -1,5 +1,6 @@
 //! World constants, hit targets, overlaps, ray hits and the core `World` / `Zone` / `Body` records.
 
+use super::obb::{axes_millionths, is_rotated, rotated_extents_mm};
 use super::*;
 
 /// Q30 scale for [`Body::orientation_q30`]: one means `1 << 30`.
@@ -233,6 +234,9 @@ impl Body {
     ///
     /// For a capsule this is its bounding box; the rounded narrow phase lives in
     /// `trit-sim`, which is the only layer allowed to know the shape's geometry.
+    /// For a rotated box this keeps the unrotated half extents, matching the
+    /// envelope `trit-sim` sweeps; use [`Body::broad_aabb`] for the rotated
+    /// box's true axis-aligned envelope.
     pub fn aabb(&self) -> Aabb {
         if let Shape::Capsule(capsule) = self.shape {
             return capsule.aabb(self.center_mm);
@@ -247,6 +251,33 @@ impl Body {
                 self.center_mm[0] + self.half_mm[0],
                 self.center_mm[1] + self.half_mm[1],
                 self.center_mm[2] + self.half_mm[2],
+            ],
+        )
+    }
+
+    /// The axis-aligned envelope of the body's real shape.
+    ///
+    /// A box with a non-identity orientation returns the envelope of its
+    /// rotated corners (half extents rounded up to whole millimetres), so a
+    /// broad-phase grid keyed by this box never drops a rotated box whose
+    /// corner reaches outside the unrotated extents. Capsules stay vertical in
+    /// the authoritative layer, so their envelope is unchanged.
+    pub fn broad_aabb(&self) -> Aabb {
+        if !matches!(self.shape, Shape::Box) || !is_rotated(self.orientation_q30) {
+            return self.aabb();
+        }
+        let axes = axes_millionths(self.orientation_q30);
+        let ext = rotated_extents_mm(self.half_mm, &axes);
+        Aabb::new(
+            [
+                self.center_mm[0] - ext[0],
+                self.center_mm[1] - ext[1],
+                self.center_mm[2] - ext[2],
+            ],
+            [
+                self.center_mm[0] + ext[0],
+                self.center_mm[1] + ext[1],
+                self.center_mm[2] + ext[2],
             ],
         )
     }
