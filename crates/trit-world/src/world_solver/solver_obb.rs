@@ -11,7 +11,8 @@
 //! term), and solves the rows iteratively with Coulomb friction on two tangent
 //! directions. Face contacts carry up to four clipped contact points, so a
 //! resting face gets a stable multi-point support polygon instead of one
-//! corner; edge contacts keep a single point. The friction cone combines the
+//! corner; edge contacts carry up to two points along the overlapping edge
+//! span. The friction cone combines the
 //! two surfaces with `isqrt(fa · fb)` (a static wall uses the default 500‰),
 //! matching the `sqrt(fa · fb)` rule of `trit-physics`. Accumulated impulses
 //! warm-start the next tick's matching contact points. Upright box pairs are
@@ -23,7 +24,7 @@ use super::*;
 use crate::joints::{isqrt, point_axis_inv_scaled, tangent_basis_q30};
 use crate::obb::{
     axes_millionths, body_body_manifold, body_static_manifold, is_rotated, rotated_extents_mm,
-    ObbManifold,
+    ObbManifold, OBB_CONTACT_SKIN_MM,
 };
 
 const MILLION: i128 = 1_000_000;
@@ -47,11 +48,26 @@ pub(crate) struct ObbWarmContact {
 }
 
 /// Warm-start impulses cached from the previous tick for one OBB pair
-/// (up to four face-clipped points). Runtime solver state only.
-#[derive(Clone, Debug, Default)]
+/// (up to four face-clipped points). Runtime solver state only; the fixed
+/// array keeps the per-tick solver path allocation-free.
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ObbWarmManifold {
     normal_millionths: [i128; 3],
-    points: Vec<ObbWarmContact>,
+    points: [ObbWarmContact; 4],
+    point_count: usize,
+}
+
+impl ObbWarmManifold {
+    fn points(&self) -> &[ObbWarmContact] {
+        &self.points[..self.point_count.min(4)]
+    }
+
+    fn push(&mut self, contact: ObbWarmContact) {
+        if self.point_count < 4 {
+            self.points[self.point_count] = contact;
+            self.point_count += 1;
+        }
+    }
 }
 
 struct ObbConstraint {
@@ -357,7 +373,7 @@ fn matching_warm_point(
     }
     let max_sq = OBB_WARM_POINT_MATCH_MM * OBB_WARM_POINT_MATCH_MM;
     let mut best: Option<(i128, usize, ObbWarmContact)> = None;
-    for (slot, candidate) in cached.points.iter().enumerate().take(4) {
+    for (slot, candidate) in cached.points().iter().enumerate() {
         if used.get(slot).copied().unwrap_or(false) {
             continue;
         }
@@ -510,7 +526,8 @@ impl World {
                     continue;
                 }
                 let axes = axes_millionths(body.orientation_q30);
-                let extents = rotated_extents_mm(body.half_mm, &axes);
+                let extents = rotated_extents_mm(body.half_mm, &axes)
+                    .map(|e| e.saturating_add(OBB_CONTACT_SKIN_MM));
                 for wall in &zone.statics {
                     if !matches!(wall.shape(), Shape::Box)
                         || !interacts(body.layer, body.mask, wall.layer(), wall.mask())
@@ -561,9 +578,11 @@ impl World {
                         continue;
                     }
                     let axes_a = axes_millionths(local[i].orientation_q30);
-                    let ext_a = rotated_extents_mm(local[i].half_mm, &axes_a);
+                    let ext_a = rotated_extents_mm(local[i].half_mm, &axes_a)
+                        .map(|e| e.saturating_add(OBB_CONTACT_SKIN_MM));
                     let axes_b = axes_millionths(local[j].orientation_q30);
-                    let ext_b = rotated_extents_mm(local[j].half_mm, &axes_b);
+                    let ext_b = rotated_extents_mm(local[j].half_mm, &axes_b)
+                        .map(|e| e.saturating_add(OBB_CONTACT_SKIN_MM));
                     if !overlaps_aabb(local[i].center_mm, ext_a, local[j].center_mm, ext_b) {
                         continue;
                     }
@@ -658,10 +677,11 @@ impl World {
                     }
                 }
             }
+            // Persist every active row, including a separating or resting row
+            // whose solved normal impulse is zero, so the pair and its contact
+            // points stay matched across ticks instead of dropping the cache as
+            // soon as one tick needs no push.
             for constraint in &constraints {
-                if constraint.jn <= 0 && constraint.jt == [0; 2] {
-                    continue;
-                }
                 let normal_part = scale_vec(constraint.normal, constraint.jn, MILLION);
                 let t0_part = scale_vec(constraint.tangents[0], constraint.jt[0], MILLION);
                 let t1_part = scale_vec(constraint.tangents[1], constraint.jt[1], MILLION);
@@ -674,15 +694,13 @@ impl World {
                     .entry(constraint.key)
                     .or_insert_with(|| ObbWarmManifold {
                         normal_millionths: constraint.normal,
-                        points: Vec::with_capacity(4),
+                        ..Default::default()
                     });
-                if entry.points.len() < 4 {
-                    entry.points.push(ObbWarmContact {
-                        point_mm: constraint.point_mm,
-                        jn_scaled: constraint.jn,
-                        impulse_scaled,
-                    });
-                }
+                entry.push(ObbWarmContact {
+                    point_mm: constraint.point_mm,
+                    jn_scaled: constraint.jn,
+                    impulse_scaled,
+                });
             }
 
             for (index, body) in local.iter().enumerate() {
@@ -728,6 +746,32 @@ mod tests {
         [0, 0, s, c]
     }
 
+    fn turn_y_45() -> [i32; 4] {
+        let scale = QUAT_ONE as f64;
+        let s = (std::f64::consts::FRAC_PI_8.sin() * scale).round() as i32;
+        let c = (std::f64::consts::FRAC_PI_8.cos() * scale).round() as i32;
+        [0, s, 0, c]
+    }
+
+    #[test]
+    fn obb_warm_cache_persists_on_flat_resting_box() {
+        let mut world = World::new(2_000);
+        world.add_static(1, Aabb::new([-4_000, -500, -4_000], [4_000, 0, 4_000]));
+        let id = world.spawn(1, Aabb::cube([0, 100, 0], 100), [0, 0, 0], 1);
+        assert!(world.set_body_half_keep_feet(1, id, [200, 100, 100]));
+        assert!(world.set_body_orientation_q30(1, id, turn_y_45()));
+        assert!(world.teleport_body(1, id, [0, 100, 0]));
+        for _ in 0..4 {
+            world.tick(16_666_666);
+            assert_eq!(world.obb_warm.len(), 1);
+            assert_eq!(world.obb_warm.values().next().unwrap().point_count, 4);
+            let body = world.zones[0].bodies.iter().find(|b| b.id == id).unwrap();
+            assert_eq!(body.center_mm, [0, 100, 0]);
+            assert_eq!(body.velocity_mm_s, [0, 0, 0]);
+            assert_eq!(body.angular_velocity_mrad_s, [0, 0, 0]);
+        }
+    }
+
     #[test]
     fn obb_warm_cache_is_populated_reused_and_pruned() {
         let mut world = World::new(2_000);
@@ -739,12 +783,23 @@ mod tests {
         world.tick(16_666_666);
         assert_eq!(world.obb_warm.len(), 1);
         let first = world.obb_warm.values().next().unwrap();
-        assert!(!first.points.is_empty());
-        assert!(first.points.iter().any(|point| point.jn_scaled > 0));
+        assert_eq!(first.point_count, 2);
+        assert_eq!(first.points().len(), 2);
+        assert!(first.points().iter().any(|point| point.jn_scaled > 0));
         assert!(first
-            .points
+            .points()
             .iter()
             .any(|point| point.impulse_scaled != [0; 3]));
+
+        // The rounded projection leaves a sub-millimetre gap: the contact
+        // skin must keep the same two warm points alive on the next tick
+        // instead of alternating between hit and clear.
+        world.tick(16_666_666);
+        assert_eq!(world.obb_warm.len(), 1);
+        let warm = world.obb_warm.values().next().unwrap();
+        assert_eq!(warm.normal_millionths, [0, 1_000_000, 0]);
+        assert_eq!(warm.point_count, 2);
+        assert_eq!(warm.points().len(), 2);
 
         world.teleport_body(1, id, [0, 5_000, 0]);
         world.tick(16_666_666);

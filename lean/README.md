@@ -102,6 +102,9 @@
   - 线段/平面交点参数：`clipT da db = da / (da − db)`，`clipSegment` 把入射边端点按该参数插值到平面 `n·x = c`；`clip_segment_on_plane` 证明交点投影恰好等于 `c`（Rust 侧随后才四舍五入到整毫米），`clip_segment_unique` 证明落在该平面上的插值参数唯一，等于 `clipT`；
   - 跨界裁剪不越出边：`clip_t_bounds` 证明外端 `da > 0`、内端 `db ≤ 0` 时 `0 ≤ t ≤ 1`，裁剪点是入射面两端点的凸组合，逐条 reference-face 侧平面裁剪后多边形仍留在入射矩形内；
   - 另含 `dotQ_qsmul` 线性辅助引理。未建模：整数裁剪坐标的取整、`10^12` 半空间比较缩放、排序去重与四点上限（由 Rust 单测与跨层 parity 覆盖）。
+- 接触 skin 与边-边投影区间内核（第 129 轮，`TritEngine/ObbContactSkinKernel.lean`，对应 `crates/trit-world/src/obb.rs` 的 `OBB_CONTACT_SKIN_MM = 2` 与 `edge_edge_points_scaled` 近平行区间裁剪）：
+  - 接触 skin 单调性：`admitted separation skin := separation ≤ skin`，`contact_skin_admits` 证明较小 skin 接纳的间隙必然被更大的 skin 接纳（对应整毫米向上取整后残余亚毫米间隙仍保留接触与 warm 缓存）；
+  - 近平行边投影区间：`spanLo` / `spanHi` 把两条边在长度为 `L` 的轴上的投影夹到 `[0, L]`；`span_bounds` 证明夹取后的两个端点均落在 `[0, L]` 内（不越出有限边），`span_lo_le_hi` 证明下端点不大于上端点（Rust 仅在两端点不同即 `hi > lo` 时输出双点流形，否则回退到最近端点单点）。未建模：单位向量百万分量化取整、`10^-6` 近平行阈值、`i128` 除法截断与坐标整毫米四舍五入（由 Rust 单测与跨层 parity 覆盖）。
 - 以上定理都在各自文件末尾 `#print axioms` 自检，只依赖 `propext` / `Classical.choice` / `Quot.sound`（或零公理），没有 `sorry`。
 
 ## 未验证

@@ -4,12 +4,17 @@
 //! resolves the remaining oriented-box overlap in the world layer: SAT over
 //! the 15 face/edge axes in integer arithmetic (unit directions in
 //! millionths), with reference-face clipping for face contacts (up to four
-//! contact points) and a single point for edge contacts. The
-//! solver in `world_solver/solver_obb.rs` turns those contacts into position
-//! correction plus a normal impulse and angular impulse. An identity
-//! orientation gives exactly the old axis-aligned answer.
+//! contact points) and clipped overlapping edges for edge contacts (up to two
+//! points). The solver in `world_solver/solver_obb.rs` turns those contacts
+//! into position correction plus a normal impulse and angular impulse. An
+//! identity orientation gives exactly the old axis-aligned answer.
 
 use super::*;
+
+/// Solver-side contact skin (mm). The manifold SAT accepts pairs separated by
+/// up to this gap so a rounded-up projection that leaves a sub-millimetre gap
+/// does not drop the pair (and its warm-start cache) on the next tick.
+pub(crate) const OBB_CONTACT_SKIN_MM: i64 = 2;
 
 /// One OBB contact: `normal_millionths` is a unit vector pointing from box A
 /// towards box B, `depth_mm` is the rounded-up penetration depth (zero when
@@ -218,8 +223,9 @@ pub fn box_box_obb_contact(
 /// Up to four contact points sharing one SAT normal and penetration depth.
 ///
 /// Face contacts come from clipping the incident face polygon against the four
-/// side planes of the reference face; edge contacts keep the single support
-/// midpoint. `points()` returns only the populated prefix.
+/// side planes of the reference face; edge contacts clip the overlapping edge
+/// span (two points for near-parallel edges, one closest point otherwise).
+/// `points()` returns only the populated prefix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ObbManifold {
     /// Unit normal from A to B, scaled by 1_000_000.
@@ -252,7 +258,7 @@ impl ObbManifold {
 enum SatFeature {
     FaceA(usize),
     FaceB(usize),
-    Edge,
+    Edge { edge_a: usize, edge_b: usize },
 }
 
 fn sub3(a: [i128; 3], b: [i128; 3]) -> [i128; 3] {
@@ -357,6 +363,7 @@ fn face_manifold(
     reference_is_b: bool,
     k: usize,
     depth_mm: i64,
+    skin_mm: i64,
 ) -> Option<ObbManifold> {
     let (ref_center, ref_axes, ref_half, ref_normal, other_center, other_axes, other_half) =
         if reference_is_b {
@@ -462,12 +469,13 @@ fn face_manifold(
         return None;
     }
 
+    let skin_separation = i128::from(skin_mm.max(0)) * MILLION * MILLION;
     let mut contacts: Vec<(i128, [i64; 3])> = Vec::new();
     for point in poly {
-        // Negative separation means the incident vertex lies behind the
-        // reference face (penetrating); the dot product is mm * 1e12.
+        // Positive separation means the incident vertex lies in front of the
+        // reference face; keep points behind it or within the contact skin.
         let separation = dot3(sub3(point, face_center), ref_normal);
-        if separation > 0 {
+        if separation > skin_separation {
             continue;
         }
         let point_mm = [
@@ -495,10 +503,254 @@ fn face_manifold(
     Some(manifold)
 }
 
-/// Integer SAT between two oriented boxes returning a contact manifold.
-///
-/// Face axes clip the incident face against the reference face sides, yielding
-/// up to four points; an edge axis returns the single support midpoint.
+fn add3(a: [i128; 3], b: [i128; 3]) -> [i128; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn midpoint3(a: [i128; 3], b: [i128; 3]) -> [i128; 3] {
+    [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2]
+}
+
+fn round_scaled_point(point: [i128; 3]) -> [i64; 3] {
+    [
+        round_scaled(point[0]),
+        round_scaled(point[1]),
+        round_scaled(point[2]),
+    ]
+}
+
+/// Support edge of a box along `direction`, parallel to box axis `edge_axis`.
+/// Returns the two endpoints in millionths-of-a-millimetre coordinates.
+fn support_edge_endpoints(
+    center_mm: [i64; 3],
+    half_mm: [i64; 3],
+    axes: &[[i128; 3]; 3],
+    edge_axis: usize,
+    direction: [i128; 3],
+) -> ([i128; 3], [i128; 3]) {
+    let mut middle = scaled_point(center_mm);
+    for column in 0..3 {
+        if column == edge_axis {
+            continue;
+        }
+        let sign = if dot3(axes[column], direction) >= 0 {
+            1
+        } else {
+            -1
+        };
+        let offset = axis_offset(axes, column, sign * half_mm[column].max(0) as i128);
+        middle = add3(middle, offset);
+    }
+    let half_edge = axis_offset(axes, edge_axis, half_mm[edge_axis].max(0) as i128);
+    (sub3(middle, half_edge), add3(middle, half_edge))
+}
+
+fn point_on_segment_scaled(
+    origin: [i128; 3],
+    direction: [i128; 3],
+    numerator: i128,
+    denominator: i128,
+) -> [i128; 3] {
+    if denominator <= 0 {
+        return origin;
+    }
+    [
+        origin[0] + direction[0] * numerator / denominator,
+        origin[1] + direction[1] * numerator / denominator,
+        origin[2] + direction[2] * numerator / denominator,
+    ]
+}
+
+fn clamp_ratio_to(numerator: i128, denominator: i128, max_len: i128) -> (i128, i128) {
+    if denominator <= 0 || numerator <= 0 {
+        (0, 1)
+    } else if numerator >= max_len * denominator {
+        (max_len, 1)
+    } else {
+        (numerator, denominator)
+    }
+}
+
+/// Unit direction in millionths and segment length in millimetres for a
+/// scaled edge vector. Normalising the edge keeps the closest-point algebra
+/// in a small range (unit vectors in millionths, parameters in millimetres)
+/// instead of squaring multi-metre scaled edge vectors into i128 overflow.
+fn normalize_edge(direction: [i128; 3]) -> ([i128; 3], i128) {
+    let length_sq = dot3(direction, direction);
+    if length_sq <= 0 {
+        return ([0; 3], 0);
+    }
+    let length = length_sq.isqrt();
+    if length <= 0 {
+        return ([0; 3], 0);
+    }
+    let length_mm = (length + MILLION / 2) / MILLION;
+    (
+        [
+            direction[0] * MILLION / length,
+            direction[1] * MILLION / length,
+            direction[2] * MILLION / length,
+        ],
+        length_mm.max(1),
+    )
+}
+
+fn closest_point_on_segment_scaled(
+    point: [i128; 3],
+    origin: [i128; 3],
+    unit_direction: [i128; 3],
+    norm_sq: i128,
+    length_mm: i128,
+) -> [i128; 3] {
+    if norm_sq <= 0 || length_mm <= 0 {
+        return origin;
+    }
+    let (num, den) = clamp_ratio_to(
+        dot3(sub3(point, origin), unit_direction),
+        norm_sq,
+        length_mm,
+    );
+    point_on_segment_scaled(origin, unit_direction, num, den)
+}
+
+fn closest_endpoint_midpoint(
+    p0: [i128; 3],
+    p1: [i128; 3],
+    q0: [i128; 3],
+    q1: [i128; 3],
+) -> [i128; 3] {
+    let mut best = (i128::MAX, midpoint3(p0, q0));
+    for p in [p0, p1] {
+        for q in [q0, q1] {
+            let d = sub3(p, q);
+            let dist_sq = dot3(d, d);
+            if dist_sq < best.0 {
+                best = (dist_sq, midpoint3(p, q));
+            }
+        }
+    }
+    best.1
+}
+
+/// Closest contact points between two finite edge segments. Non-parallel
+/// edges meet at one closest-point midpoint; parallel/near-parallel edges
+/// clip their overlapping span and return both endpoints (up to two points).
+fn edge_edge_points_scaled(
+    p0: [i128; 3],
+    p1: [i128; 3],
+    q0: [i128; 3],
+    q1: [i128; 3],
+) -> ([[i128; 3]; 2], usize) {
+    let d1 = sub3(p1, p0);
+    let d2 = sub3(q1, q0);
+    let (unit1, len1) = normalize_edge(d1);
+    let (unit2, len2) = normalize_edge(d2);
+    if len1 <= 0 && len2 <= 0 {
+        let point = midpoint3(p0, q0);
+        return ([point, point], 1);
+    }
+    if len1 <= 0 {
+        let q = closest_point_on_segment_scaled(p0, q0, unit2, dot3(unit2, unit2), len2);
+        let point = midpoint3(p0, q);
+        return ([point, point], 1);
+    }
+    if len2 <= 0 {
+        let p = closest_point_on_segment_scaled(q0, p0, unit1, dot3(unit1, unit1), len1);
+        let point = midpoint3(p, q0);
+        return ([point, point], 1);
+    }
+    let a = dot3(unit1, unit1);
+    let b = dot3(unit1, unit2);
+    let c = dot3(unit2, unit2);
+    let w = sub3(p0, q0);
+    let d = dot3(unit1, w);
+    let e = dot3(unit2, w);
+    let ac = a * c;
+    let denom = ac - b * b;
+    let near_parallel = denom <= 0 || denom <= ac / 1_000_000;
+    if !near_parallel {
+        let s_raw = b * e - c * d;
+        let t_raw = a * e - b * d;
+        let (s_num, s_den, t_num, t_den) = if s_raw <= 0 {
+            let (tn, td) = clamp_ratio_to(e, c, len2);
+            (0, 1, tn, td)
+        } else if s_raw >= denom * len1 {
+            let (tn, td) = clamp_ratio_to(e + b * len1, c, len2);
+            (len1, 1, tn, td)
+        } else if t_raw <= 0 {
+            let (sn, sd) = clamp_ratio_to(-d, a, len1);
+            (sn, sd, 0, 1)
+        } else if t_raw >= denom * len2 {
+            let (sn, sd) = clamp_ratio_to(b * len2 - d, a, len1);
+            (sn, sd, len2, 1)
+        } else {
+            (s_raw, denom, t_raw, denom)
+        };
+        let p = point_on_segment_scaled(p0, unit1, s_num, s_den);
+        let q = point_on_segment_scaled(q0, unit2, t_num, t_den);
+        let point = midpoint3(p, q);
+        return ([point, point], 1);
+    }
+
+    // Project Q onto P's span (parameterised in millimetres along `unit1`)
+    // and clip to [0, len1].
+    let u0 = dot3(sub3(q0, p0), unit1);
+    let u1 = dot3(sub3(q1, p0), unit1);
+    let lo = u0.min(u1).max(0);
+    let hi = u0.max(u1).min(a * len1);
+    if hi <= lo {
+        let point = closest_endpoint_midpoint(p0, p1, q0, q1);
+        return ([point, point], 1);
+    }
+    let p_lo = point_on_segment_scaled(p0, unit1, lo, a);
+    let p_hi = point_on_segment_scaled(p0, unit1, hi, a);
+    let q_lo = closest_point_on_segment_scaled(p_lo, q0, unit2, c, len2);
+    let q_hi = closest_point_on_segment_scaled(p_hi, q0, unit2, c, len2);
+    let first = midpoint3(p_lo, q_lo);
+    let second = midpoint3(p_hi, q_hi);
+    if first == second {
+        return ([first, first], 1);
+    }
+    let mut ordered = [first, second];
+    if ordered[1] < ordered[0] {
+        ordered.swap(0, 1);
+    }
+    (ordered, 2)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn edge_manifold(
+    a_center_mm: [i64; 3],
+    axes_a: &[[i128; 3]; 3],
+    a_half_mm: [i64; 3],
+    b_center_mm: [i64; 3],
+    axes_b: &[[i128; 3]; 3],
+    b_half_mm: [i64; 3],
+    normal_millionths: [i64; 3],
+    depth_mm: i64,
+    edge_a: usize,
+    edge_b: usize,
+) -> ObbManifold {
+    let normal = normal_millionths.map(i128::from);
+    let (p0, p1) = support_edge_endpoints(a_center_mm, a_half_mm, axes_a, edge_a, normal);
+    let (q0, q1) = support_edge_endpoints(b_center_mm, b_half_mm, axes_b, edge_b, neg3(normal));
+    let (points, count) = edge_edge_points_scaled(p0, p1, q0, q1);
+    let first = round_scaled_point(points[0]);
+    let mut manifold = ObbManifold::single(normal_millionths, depth_mm, first);
+    if count == 2 {
+        let second = round_scaled_point(points[1]);
+        if second != first {
+            manifold.points[1] = second;
+            manifold.point_count = 2;
+        }
+    }
+    manifold
+}
+
+/// Integer SAT between two oriented boxes returning an exact-overlap contact
+/// manifold. Face axes clip the incident face against the reference face
+/// sides (up to four points); an edge axis clips the overlapping edge span
+/// (up to two points for near-parallel edges, otherwise one closest point).
 pub fn box_box_obb_manifold(
     a_center_mm: [i64; 3],
     a_orientation_q30: [i32; 4],
@@ -507,6 +759,31 @@ pub fn box_box_obb_manifold(
     b_orientation_q30: [i32; 4],
     b_half_mm: [i64; 3],
 ) -> Option<ObbManifold> {
+    box_box_obb_manifold_with_skin(
+        a_center_mm,
+        a_orientation_q30,
+        a_half_mm,
+        b_center_mm,
+        b_orientation_q30,
+        b_half_mm,
+        0,
+    )
+}
+
+/// Solver manifold SAT accepting pairs with a gap of up to `skin_mm`
+/// millimetres. Non-overlapping skin contacts get `depth_mm = 0` and still
+/// carry points so the velocity rows can stop an approaching body while the
+/// warm-start cache survives the rounded-up projection.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn box_box_obb_manifold_with_skin(
+    a_center_mm: [i64; 3],
+    a_orientation_q30: [i32; 4],
+    a_half_mm: [i64; 3],
+    b_center_mm: [i64; 3],
+    b_orientation_q30: [i32; 4],
+    b_half_mm: [i64; 3],
+    skin_mm: i64,
+) -> Option<ObbManifold> {
     let axes_a = axes_millionths(a_orientation_q30);
     let axes_b = axes_millionths(b_orientation_q30);
     let delta = [
@@ -514,6 +791,7 @@ pub fn box_box_obb_manifold(
         b_center_mm[1] as i128 - a_center_mm[1] as i128,
         b_center_mm[2] as i128 - a_center_mm[2] as i128,
     ];
+    let skin_scaled = i128::from(skin_mm.max(0)) * MILLION;
     let mut best_overlap = i128::MAX;
     let mut best_score = i128::MAX;
     let mut best_normal = [0i128; 3];
@@ -531,7 +809,7 @@ pub fn box_box_obb_manifold(
         let rb = support_radius(b_half_mm, &axes_b, normal);
         let projection = dot3(delta, normal);
         let overlap = ra + rb - projection.abs();
-        if overlap < 0 {
+        if overlap < -skin_scaled {
             return false;
         }
         // Slightly prefer face axes on a tie so resting boxes keep a stable
@@ -555,9 +833,9 @@ pub fn box_box_obb_manifold(
             return None;
         }
     }
-    for &ea in &axes_a {
-        for &eb in &axes_b {
-            if !consider(cross3(ea, eb), SatFeature::Edge, true) {
+    for (edge_a, &ea) in axes_a.iter().enumerate() {
+        for (edge_b, &eb) in axes_b.iter().enumerate() {
+            if !consider(cross3(ea, eb), SatFeature::Edge { edge_a, edge_b }, true) {
                 return None;
             }
         }
@@ -573,18 +851,18 @@ pub fn box_box_obb_manifold(
     };
     let normal_millionths = [normal[0] as i64, normal[1] as i64, normal[2] as i64];
     match best_feature {
-        SatFeature::Edge => {
-            let point_mm = support_midpoint_mm(
-                a_center_mm,
-                a_half_mm,
-                &axes_a,
-                b_center_mm,
-                b_half_mm,
-                &axes_b,
-                normal,
-            );
-            Some(ObbManifold::single(normal_millionths, depth_mm, point_mm))
-        }
+        SatFeature::Edge { edge_a, edge_b } => Some(edge_manifold(
+            a_center_mm,
+            &axes_a,
+            a_half_mm,
+            b_center_mm,
+            &axes_b,
+            b_half_mm,
+            normal_millionths,
+            depth_mm,
+            edge_a,
+            edge_b,
+        )),
         SatFeature::FaceA(k) => face_manifold(
             a_center_mm,
             &axes_a,
@@ -596,6 +874,7 @@ pub fn box_box_obb_manifold(
             false,
             k,
             depth_mm,
+            skin_mm,
         )
         .or_else(|| {
             let point_mm = support_midpoint_mm(
@@ -620,6 +899,7 @@ pub fn box_box_obb_manifold(
             true,
             k,
             depth_mm,
+            skin_mm,
         )
         .or_else(|| {
             let point_mm = support_midpoint_mm(
@@ -798,13 +1078,14 @@ pub(crate) fn body_static_manifold(body: &Body, wall: &StaticBox) -> Option<ObbM
         (max[1] - min[1]) / 2,
         (max[2] - min[2]) / 2,
     ];
-    box_box_obb_manifold(
+    box_box_obb_manifold_with_skin(
         center,
         IDENTITY_ORIENTATION_Q30,
         half,
         body.center_mm,
         body.orientation_q30,
         body.half_mm,
+        OBB_CONTACT_SKIN_MM,
     )
 }
 
@@ -813,13 +1094,14 @@ pub(crate) fn body_body_manifold(a: &Body, b: &Body) -> Option<ObbManifold> {
     if !matches!(a.shape, Shape::Box) || !matches!(b.shape, Shape::Box) {
         return None;
     }
-    box_box_obb_manifold(
+    box_box_obb_manifold_with_skin(
         a.center_mm,
         a.orientation_q30,
         a.half_mm,
         b.center_mm,
         b.orientation_q30,
         b.half_mm,
+        OBB_CONTACT_SKIN_MM,
     )
 }
 
@@ -833,6 +1115,14 @@ mod tests {
         let s = (std::f64::consts::FRAC_PI_8.sin() * scale).round() as i32;
         let c = (std::f64::consts::FRAC_PI_8.cos() * scale).round() as i32;
         [0, 0, s, c]
+    }
+
+    /// Quaternion for a 45-degree turn about +x (half-angle 22.5°).
+    fn turn_x_45() -> [i32; 4] {
+        let scale = QUAT_ONE as f64;
+        let s = (std::f64::consts::FRAC_PI_8.sin() * scale).round() as i32;
+        let c = (std::f64::consts::FRAC_PI_8.cos() * scale).round() as i32;
+        [s, 0, 0, c]
     }
 
     #[test]
@@ -974,6 +1264,122 @@ mod tests {
         assert_eq!(points[0][1], points[1][1]);
         assert_eq!(points[0][2], -points[1][2]);
         assert!(points[0][2] < 0 && points[1][2] > 0);
+    }
+
+    #[test]
+    fn skin_manifold_keeps_small_gap_and_rejects_gap_beyond_skin() {
+        let a_half = [1_000, 1_000, 1_000];
+        let b_half = [1_000, 1_000, 1_000];
+        let a_center = [0, 0, 0];
+        let b_gap_1 = [2_001, 0, 0];
+        let b_gap_3 = [2_003, 0, 0];
+
+        // The public exact-overlap API still treats any gap as separation.
+        assert!(box_box_obb_manifold(
+            a_center,
+            IDENTITY_ORIENTATION_Q30,
+            a_half,
+            b_gap_1,
+            IDENTITY_ORIENTATION_Q30,
+            b_half,
+        )
+        .is_none());
+
+        let skin = box_box_obb_manifold_with_skin(
+            a_center,
+            IDENTITY_ORIENTATION_Q30,
+            a_half,
+            b_gap_1,
+            IDENTITY_ORIENTATION_Q30,
+            b_half,
+            OBB_CONTACT_SKIN_MM,
+        )
+        .expect("a 1 mm gap is inside the 2 mm contact skin");
+        assert_eq!(skin.normal_millionths, [1_000_000, 0, 0]);
+        assert_eq!(skin.depth_mm, 0);
+        assert_eq!(skin.point_count, 4);
+        assert!(skin.points().iter().all(|point| point[0] == 1_001));
+
+        assert!(box_box_obb_manifold_with_skin(
+            a_center,
+            IDENTITY_ORIENTATION_Q30,
+            a_half,
+            b_gap_3,
+            IDENTITY_ORIENTATION_Q30,
+            b_half,
+            OBB_CONTACT_SKIN_MM,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn skew_edge_edges_meet_at_one_closest_point() {
+        // A long box along x with a 45-degree yz cross-section and a long box
+        // along z with a 45-degree xy cross-section cross on perpendicular
+        // edges: the SAT axis is cross(x, z) = y, and the edges meet near
+        // (0, 140, 0) at a single closest point.
+        let manifold = box_box_obb_manifold(
+            [0, 0, 0],
+            turn_x_45(),
+            [1_000, 100, 100],
+            [0, 280, 0],
+            turn_z_45(),
+            [100, 100, 1_000],
+        )
+        .expect("perpendicular support edges overlap");
+        assert_eq!(manifold.normal_millionths, [0, 1_000_000, 0]);
+        assert_eq!(manifold.depth_mm, 3);
+        assert_eq!(manifold.point_count, 1);
+        let point = manifold.points()[0];
+        assert_eq!(point[0], 0);
+        assert!((138..=142).contains(&point[1]), "point {point:?}");
+        assert_eq!(point[2], 0);
+
+        // Direct segment test: crossing perpendicular segments return one
+        // midpoint at the crossing, not two endpoints.
+        let scale = 1_000_000i128;
+        let (points, count) = edge_edge_points_scaled(
+            [-1_000 * scale, 0, 0],
+            [1_000 * scale, 0, 0],
+            [0, -500 * scale, -1_000 * scale],
+            [0, -500 * scale, 1_000 * scale],
+        );
+        assert_eq!(count, 1);
+        assert_eq!(points[0], [0, -250 * scale, 0]);
+    }
+
+    #[test]
+    fn parallel_edge_edges_return_overlapping_span_endpoints() {
+        let scale = 1_000_000i128;
+        let (points, count) = edge_edge_points_scaled(
+            [-1_000 * scale, 0, 0],
+            [1_000 * scale, 0, 0],
+            [0, 100 * scale, 0],
+            [2_000 * scale, 100 * scale, 0],
+        );
+        assert_eq!(count, 2);
+        // P runs [-1000, 1000], Q runs [0, 2000]; the overlap is [0, 1000]
+        // at the midpoint between the two parallel lines (y = 50).
+        assert_eq!(points[0], [0, 50 * scale, 0]);
+        assert_eq!(points[1], [1_000 * scale, 50 * scale, 0]);
+
+        // A near-parallel second edge (1 mm offset over the 2 m length) still
+        // takes the two-point overlap path instead of flipping to one point.
+        let (near_points, near_count) = edge_edge_points_scaled(
+            [-1_000 * scale, 0, 0],
+            [1_000 * scale, 0, 0],
+            [0, 100 * scale, 0],
+            [2_000 * scale, 101 * scale, 0],
+        );
+        assert_eq!(near_count, 2);
+        assert_eq!(near_points[0][0], 0);
+        // The tilted second edge shifts its nearest point by at most the
+        // 1 mm offset, so the clipped span end stays within 1 mm of x = 1000.
+        assert!(
+            (999_000_000..=1_000_000_000).contains(&near_points[1][0]),
+            "near-parallel span end {:?}",
+            near_points[1]
+        );
     }
 
     #[test]
