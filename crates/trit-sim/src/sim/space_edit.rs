@@ -283,6 +283,31 @@ impl SpaceSim {
         found
     }
 
+    /// Replace the body pairs that must neither collide nor push each other.
+    ///
+    /// Each pair is `(a, b)` in either order; ids are canonicalised, sorted and
+    /// deduplicated. Takes effect on the next step: the swept pass, push pass,
+    /// contact observation and impulse exchange skip a listed pair even if its
+    /// layer/mask filters would otherwise interact. Stale ids that no longer name
+    /// a mover simply never match. Pass an empty iterator to clear the table.
+    pub fn set_ignored_pairs(&mut self, pairs: impl IntoIterator<Item = (u64, u64)>) {
+        self.ignored_pairs.clear();
+        self.ignored_pairs
+            .extend(pairs.into_iter().map(|(a, b)| pair_key(a, b)));
+        self.ignored_pairs.sort_unstable();
+        self.ignored_pairs.dedup();
+    }
+
+    /// The ignored body pairs, sorted and canonicalised.
+    pub fn ignored_pairs(&self) -> &[(u64, u64)] {
+        &self.ignored_pairs
+    }
+
+    /// Whether `a` and `b` are currently configured to ignore each other.
+    pub fn ignores_pair(&self, a: u64, b: u64) -> bool {
+        pair_is_ignored(&self.ignored_pairs, a, b)
+    }
+
     /// Drop a mover by id.
     pub fn remove_body(&mut self, id: u64) -> bool {
         let before = self.movers.len();

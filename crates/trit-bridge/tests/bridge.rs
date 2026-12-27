@@ -559,7 +559,115 @@ fn import_zone_brings_joints_into_physics() {
         a,
         b: 123_456,
         kind: rod,
+        settings: trit_world::WorldJointSettings::default(),
     };
     assert!(trit_bridge::import_joint(&mut physics, &imported.bodies, &stray).is_none());
     assert_eq!(physics.joint_count(), 1);
+}
+
+#[test]
+fn joint_settings_map_between_world_and_physics_units() {
+    use trit_bridge::{joint_settings_from_physics, joint_settings_to_physics};
+    use trit_physics::{JointMotor, JointSettings as PhysicsJointSettings};
+    use trit_world::WorldJointSettings;
+
+    let defaults = WorldJointSettings::default();
+    assert_eq!(
+        joint_settings_to_physics(&defaults),
+        PhysicsJointSettings::default(),
+        "defaults match: unlimited, non-breaking, connected pair filtered"
+    );
+    assert_eq!(
+        joint_settings_from_physics(&PhysicsJointSettings::default()),
+        defaults
+    );
+
+    // kg·mm/s ↔ N·s is a factor of 1000 in both directions.
+    let world_settings = WorldJointSettings {
+        break_impulse: Some(2_500),
+        collide_connected: true,
+    };
+    let physics_settings = joint_settings_to_physics(&world_settings);
+    assert_eq!(physics_settings.break_impulse, Some(2.5));
+    assert!(physics_settings.collide_connected);
+    assert!(physics_settings.limits.is_none());
+    assert!(physics_settings.motor.is_none());
+    assert_eq!(
+        joint_settings_from_physics(&physics_settings),
+        world_settings
+    );
+    for value in [0i64, 1, 12_345, 1_000_000] {
+        let round = WorldJointSettings {
+            break_impulse: Some(value),
+            collide_connected: value % 2 == 1,
+        };
+        assert_eq!(
+            joint_settings_from_physics(&joint_settings_to_physics(&round)),
+            round,
+            "integral thresholds round-trip exactly: {value}"
+        );
+    }
+
+    // Thresholds round to the nearest kg·mm/s; zero is a real threshold, while
+    // negative and non-finite values become unlimited.
+    let from_physics = |threshold: Option<f64>| {
+        joint_settings_from_physics(&PhysicsJointSettings {
+            break_impulse: threshold,
+            collide_connected: false,
+            ..PhysicsJointSettings::default()
+        })
+        .break_impulse
+    };
+    assert_eq!(from_physics(Some(0.0)), Some(0));
+    assert_eq!(from_physics(Some(0.0004)), Some(0));
+    assert_eq!(from_physics(Some(0.0005)), Some(1));
+    assert_eq!(from_physics(Some(-1.0)), None);
+    assert_eq!(from_physics(Some(f64::NAN)), None);
+    assert_eq!(from_physics(Some(f64::INFINITY)), None);
+    assert_eq!(from_physics(Some(1.0e30)), Some(i64::MAX));
+
+    // Physics-only hinge limits and motors are dropped, not guessed.
+    let physics_only = PhysicsJointSettings {
+        limits: Some([-0.5, 0.5]),
+        motor: Some(JointMotor::new(2.0, 8.0)),
+        break_impulse: Some(0.75),
+        collide_connected: true,
+    };
+    assert_eq!(
+        joint_settings_from_physics(&physics_only),
+        WorldJointSettings {
+            break_impulse: Some(750),
+            collide_connected: true,
+        }
+    );
+}
+
+#[test]
+fn import_zone_carries_joint_settings_into_physics() {
+    let mut world = World::new(2_000);
+    let a = world.spawn(1, cube([0, 1_000, 0], [100, 100, 100]), [0; 3], 1);
+    let b = world.spawn(1, cube([800, 1_000, 0], [100, 100, 100]), [0; 3], 1);
+    let kind = trit_world::JointKind::Distance {
+        anchor_a_mm: [0; 3],
+        anchor_b_mm: [0; 3],
+        rest_mm: 800,
+    };
+    let settings = trit_world::WorldJointSettings {
+        break_impulse: Some(4_200),
+        collide_connected: true,
+    };
+    let world_joint = world
+        .add_joint_with_settings(1, a, b, kind, settings)
+        .expect("joint added");
+    let mut physics = PhysicsWorld::new([0.0, 0.0, 0.0]);
+    let imported = import_zone(&mut physics, &world, 1);
+    assert_eq!(
+        imported.joints,
+        vec![(world_joint, trit_physics::JointId(0))]
+    );
+    let joint = physics.joint(imported.joints[0].1).expect("joint exists");
+    assert_eq!(joint.settings.break_impulse, Some(4.2));
+    assert!(joint.settings.collide_connected);
+    assert!(joint.settings.limits.is_none());
+    assert!(joint.settings.motor.is_none());
 }

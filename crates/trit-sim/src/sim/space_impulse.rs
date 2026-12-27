@@ -126,7 +126,8 @@ impl SpaceSim {
             let mut any = false;
             for (ia, ib) in pairs {
                 let (ia, ib) = (ia as usize, ib as usize);
-                if !self.movers[ia].interacts_with(&self.movers[ib]) {
+                let (a, b) = (&self.movers[ia], &self.movers[ib]);
+                if !a.interacts_with(b) || pair_is_ignored(&self.ignored_pairs, a.id, b.id) {
                     continue;
                 }
                 if let Some((distance, normal)) =

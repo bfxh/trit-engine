@@ -481,7 +481,15 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
                 };
                 let kind = match fields[5] {
                     "distance" => {
-                        expect(&fields, 13, line)?;
+                        if fields.len() < 13 {
+                            return Err(parse_error(
+                                line,
+                                format!(
+                                    "expected at least 13 fields on a distance joint, found {}",
+                                    fields.len()
+                                ),
+                            ));
+                        }
                         let (anchor_a_mm, anchor_b_mm) = anchors(6)?;
                         crate::JointKind::Distance {
                             anchor_a_mm,
@@ -490,7 +498,15 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
                         }
                     }
                     "hinge" => {
-                        expect(&fields, 18, line)?;
+                        if fields.len() < 18 {
+                            return Err(parse_error(
+                                line,
+                                format!(
+                                    "expected at least 18 fields on a hinge joint, found {}",
+                                    fields.len()
+                                ),
+                            ));
+                        }
                         let (anchor_a_mm, anchor_b_mm) = anchors(6)?;
                         crate::JointKind::Hinge {
                             anchor_a_mm,
@@ -508,7 +524,15 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
                         }
                     }
                     "spring" => {
-                        expect(&fields, 15, line)?;
+                        if fields.len() < 15 {
+                            return Err(parse_error(
+                                line,
+                                format!(
+                                    "expected at least 15 fields on a spring joint, found {}",
+                                    fields.len()
+                                ),
+                            ));
+                        }
                         let (anchor_a_mm, anchor_b_mm) = anchors(6)?;
                         crate::JointKind::Spring {
                             anchor_a_mm,
@@ -525,6 +549,13 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
                 if !kind.is_valid() {
                     return Err(parse_error(line, "joint parameters out of domain"));
                 }
+                let base = match fields[5] {
+                    "distance" => 13,
+                    "hinge" => 18,
+                    "spring" => 15,
+                    _ => unreachable!("every known kind returned above"),
+                };
+                let settings = joint_settings(&fields, base, line)?;
                 world_joints.push((
                     line,
                     crate::WorldJoint {
@@ -533,6 +564,7 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
                         a,
                         b,
                         kind,
+                        settings,
                     },
                 ));
             }
@@ -655,4 +687,52 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
     }
 
     Ok(world)
+}
+
+/// Parses optional trailing `break:<kg·mm/s>` and `collide:<0|1>` tokens on a
+/// joint record. Absent tokens mean [`WorldJointSettings::default`].
+fn joint_settings(
+    fields: &[&str],
+    start: usize,
+    line: usize,
+) -> Result<crate::WorldJointSettings, SceneError> {
+    let mut settings = crate::WorldJointSettings::default();
+    let mut saw_break = false;
+    let mut saw_collide = false;
+    for token in &fields[start..] {
+        if let Some(value) = token.strip_prefix("break:") {
+            if saw_break {
+                return Err(parse_error(line, "duplicate `break:` on joint"));
+            }
+            let limit = value.parse::<i64>().map_err(|_| {
+                parse_error(line, format!("invalid joint break threshold `{value}`"))
+            })?;
+            settings.break_impulse = Some(limit);
+            saw_break = true;
+        } else if let Some(value) = token.strip_prefix("collide:") {
+            if saw_collide {
+                return Err(parse_error(line, "duplicate `collide:` on joint"));
+            }
+            settings.collide_connected = match value {
+                "0" => false,
+                "1" => true,
+                _ => {
+                    return Err(parse_error(
+                        line,
+                        format!("joint `collide:` must be 0 or 1, found `{value}`"),
+                    ))
+                }
+            };
+            saw_collide = true;
+        } else {
+            return Err(parse_error(
+                line,
+                format!("unknown joint setting `{token}`"),
+            ));
+        }
+    }
+    if !settings.is_valid() {
+        return Err(parse_error(line, "joint settings out of domain"));
+    }
+    Ok(settings)
 }

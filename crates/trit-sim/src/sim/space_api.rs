@@ -16,6 +16,7 @@ impl SpaceSim {
             mover_grid: Grid::new(cell_mm),
             last: SpaceStats::default(),
             contacts: Vec::new(),
+            ignored_pairs: Vec::new(),
         }
     }
 

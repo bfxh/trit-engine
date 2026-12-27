@@ -285,6 +285,9 @@ impl World {
                     if !interacts(local[i].layer, local[i].mask, local[j].layer, local[j].mask) {
                         continue;
                     }
+                    if self.joint_blocks_pair(zone.id, local[i].id, local[j].id) {
+                        continue;
+                    }
                     let axes_a = axes_millionths(local[i].orientation_q30);
                     let ext_a = rotated_extents_mm(local[i].half_mm, &axes_a);
                     let axes_b = axes_millionths(local[j].orientation_q30);

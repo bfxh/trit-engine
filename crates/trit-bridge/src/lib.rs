@@ -31,8 +31,11 @@
 //!   (boxes, capsules) and for an identity orientation; a rotated sphere's
 //!   anchors are passed through as local offsets. [`import_zone`] imports
 //!   every joint whose zone matches and records the handles in
-//!   [`ZoneImport::joints`]; physics joints hold no solved state, so the
-//!   export direction is the kind conversion.
+//!   [`ZoneImport::joints`]. Joint settings map `break_impulse`
+//!   (`kg·mm/s` ↔ N·s, `1000:1`) and `collide_connected` through
+//!   `joint_settings_to_physics` / `joint_settings_from_physics`; physics-only
+//!   hinge limits and motors are dropped on export. Physics joints hold no
+//!   solved state, so the export direction is the kind/settings conversion.
 //!
 //! Typical use: import a zone's bodies and statics into a fresh
 //! [`PhysicsWorld`], step it, then export the solved transforms back with
@@ -45,12 +48,12 @@
 #![deny(missing_docs)]
 
 use trit_physics::{
-    BodyDesc, BodyId, JointId, JointKind as PhysicsJointKind, PhysicsWorld, Quat, RigidBody,
-    Shape as PhysicsShape,
+    BodyDesc, BodyId, JointId, JointKind as PhysicsJointKind,
+    JointSettings as PhysicsJointSettings, PhysicsWorld, Quat, RigidBody, Shape as PhysicsShape,
 };
 use trit_world::{
     Body, JointKind as WorldJointKind, Shape as WorldShape, StaticBox, World, WorldJoint,
-    MAX_AXIS_MICRO, MAX_SPRING_DAMPING_NS_M, MAX_SPRING_STIFFNESS_N_M,
+    WorldJointSettings, MAX_AXIS_MICRO, MAX_SPRING_DAMPING_NS_M, MAX_SPRING_STIFFNESS_N_M,
 };
 
 /// Q30 one (`2^30`), the `trit-world` orientation scale.
@@ -370,12 +373,51 @@ pub fn joint_kind_from_physics(kind: &PhysicsJointKind) -> WorldJointKind {
     }
 }
 
+/// Physics joint settings for a world joint settings record.
+///
+/// `break_impulse` converts `kg·mm/s` to N·s by dividing by `1000`;
+/// `collide_connected` passes through. Hinge limits and motors have no integer
+/// authority-layer counterpart yet, so they are `None`.
+pub fn joint_settings_to_physics(settings: &WorldJointSettings) -> PhysicsJointSettings {
+    PhysicsJointSettings {
+        limits: None,
+        motor: None,
+        break_impulse: settings.break_impulse.map(|value| value as f64 / 1000.0),
+        collide_connected: settings.collide_connected,
+    }
+}
+
+/// World joint settings for a physics joint settings record.
+///
+/// `break_impulse` converts N·s to `kg·mm/s` rounded to the nearest integer;
+/// `None`, negative or non-finite thresholds become "never breaks".
+/// Physics-only hinge limits and motors are not representable in the integer
+/// authority layer and are dropped.
+pub fn joint_settings_from_physics(settings: &PhysicsJointSettings) -> WorldJointSettings {
+    let break_impulse = match settings.break_impulse {
+        Some(value) if value.is_finite() && value >= 0.0 => {
+            let scaled = (value * 1000.0).round();
+            Some(if scaled >= i64::MAX as f64 {
+                i64::MAX
+            } else {
+                scaled as i64
+            })
+        }
+        _ => None,
+    };
+    WorldJointSettings {
+        break_impulse,
+        collide_connected: settings.collide_connected,
+    }
+}
+
 /// Adds `joint` to `physics`, resolving its world body ids through the
 /// `(world body id, physics handle)` table returned by [`import_zone`] or
 /// [`import_body`].
 ///
 /// Returns `None` when either body is not in the table or the physics solver
-/// refuses the pair (same handle or out-of-range).
+/// refuses the pair (same handle or out-of-range). Both the joint kind and its
+/// break threshold and connected-body collision filter are imported.
 pub fn import_joint(
     physics: &mut PhysicsWorld,
     bodies: &[(u64, BodyId)],
@@ -389,7 +431,12 @@ pub fn import_joint(
     };
     let a = lookup(joint.a)?;
     let b = lookup(joint.b)?;
-    physics.add_joint(a, b, joint_kind_to_physics(&joint.kind))
+    physics.add_joint_with(
+        a,
+        b,
+        joint_kind_to_physics(&joint.kind),
+        joint_settings_to_physics(&joint.settings),
+    )
 }
 
 /// Handles of everything [`import_zone`] added: world body id → physics id,

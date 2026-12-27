@@ -2,7 +2,7 @@
 //! determinism and scene-text v13.
 
 use trit_spatial::{Aabb, Capsule};
-use trit_world::{FieldKind, FieldSpec, JointKind, World, SCENE_VERSION};
+use trit_world::{FieldKind, FieldSpec, JointKind, World, WorldJointSettings, SCENE_VERSION};
 
 fn sphere_radius() -> Capsule {
     Capsule::new(100, 0)
@@ -403,8 +403,8 @@ fn joint_solver_is_bit_deterministic() {
 }
 
 #[test]
-fn scene_text_v13_round_trips_every_joint_kind() {
-    assert_eq!(SCENE_VERSION, 14);
+fn scene_text_v15_round_trips_every_joint_kind() {
+    assert_eq!(SCENE_VERSION, 15);
     let mut world = World::new(2_000);
     let a = spawn_sphere(&mut world, 1, [0, 2_000, 0], 0);
     let b = spawn_sphere(&mut world, 1, [1_000, 2_000, 0], 1);
@@ -449,7 +449,7 @@ fn scene_text_v13_round_trips_every_joint_kind() {
         )
         .unwrap();
     let text = world.to_scene_text();
-    assert!(text.starts_with("trit-world 14\n"), "{text}");
+    assert!(text.starts_with("trit-world 15\n"), "{text}");
     assert!(text.contains("next 4 1 1 1 4\n"), "{text}");
     assert!(
         text.contains("joint 1 1 1 2 distance 1 2 3 -4 -5 -6 1000\n"),
@@ -490,7 +490,7 @@ body 1 1 100 100 100 0 1000 0 0 1000 0 0 0 0 1 1 65535 0 0 box spin:0:0:0 quat:0
     let world = World::from_scene_text(text).expect("v12 still loads");
     assert!(world.joints().is_empty());
     let upgraded = world.to_scene_text();
-    assert!(upgraded.starts_with("trit-world 14\n"), "{upgraded}");
+    assert!(upgraded.starts_with("trit-world 15\n"), "{upgraded}");
     assert!(upgraded.contains("next 2 1 1 1 1\n"), "{upgraded}");
 }
 
@@ -517,7 +517,8 @@ body 1 2 100 100 100 2000 1000 0 2000 1000 0 0 0 0 1 1 65535 0 0 box spin:0:0:0 
         (
             "2",
             "joint 1 1 1 2 distance 0 0 0 0 0 0\n",
-            "expected 13 fields",
+            // version 15: trailing settings are optional on every joint kind.
+            "expected at least 13 fields",
         ),
         // negative rest length
         (
@@ -571,6 +572,434 @@ body 1 2 100 100 100 2000 1000 0 2000 1000 0 0 0 0 1 1 65535 0 0 box spin:0:0:0 
         assert!(
             message.contains(needle),
             "wanted `{needle}`, got `{message}`"
+        );
+    }
+}
+
+fn rod_kind(rest_mm: i64) -> JointKind {
+    JointKind::Distance {
+        anchor_a_mm: [0; 3],
+        anchor_b_mm: [0; 3],
+        rest_mm,
+    }
+}
+
+fn two_body_rod(settings: WorldJointSettings) -> (World, u64, u64, u64) {
+    let mut world = World::new(2_000);
+    let a = spawn_sphere(&mut world, 1, [-500, 0, 0], 1);
+    let b = spawn_sphere(&mut world, 1, [500, 0, 0], 1);
+    let id = world
+        .add_joint_with_settings(1, a, b, rod_kind(1_000), settings)
+        .expect("rod");
+    (world, id, a, b)
+}
+
+#[test]
+fn joint_settings_defaults_validation_and_setter() {
+    let default = WorldJointSettings::default();
+    assert_eq!(default.break_impulse, None);
+    assert!(!default.collide_connected);
+    assert!(default.is_valid());
+    assert!(!WorldJointSettings {
+        break_impulse: Some(-1),
+        ..default
+    }
+    .is_valid());
+    assert!(WorldJointSettings {
+        break_impulse: Some(0),
+        ..default
+    }
+    .is_valid());
+
+    let mut world = World::new(2_000);
+    let a = spawn_sphere(&mut world, 1, [0, 0, 0], 1);
+    let b = spawn_sphere(&mut world, 1, [500, 0, 0], 1);
+    let first = world
+        .add_joint(1, a, b, rod_kind(500))
+        .expect("default rod");
+    assert_eq!(first, 1);
+    assert_eq!(world.joint(first).unwrap().settings, default);
+
+    let tuned = WorldJointSettings {
+        break_impulse: Some(750),
+        collide_connected: true,
+    };
+    let second = world
+        .add_joint_with_settings(1, a, b, rod_kind(500), tuned)
+        .expect("tuned rod");
+    assert_eq!(second, 2);
+    assert_eq!(world.joint(second).unwrap().settings, tuned);
+
+    let invalid = WorldJointSettings {
+        break_impulse: Some(-1),
+        ..default
+    };
+    let count = world.joint_count();
+    assert_eq!(
+        world.add_joint_with_settings(1, a, b, rod_kind(500), invalid),
+        None
+    );
+    assert_eq!(world.joint_count(), count);
+    assert!(!world.set_joint_settings(second, invalid));
+    assert!(!world.set_joint_settings(9_999, tuned));
+    assert_eq!(world.joint(second).unwrap().settings, tuned);
+
+    let updated = WorldJointSettings {
+        break_impulse: None,
+        collide_connected: true,
+    };
+    assert!(world.set_joint_settings(second, updated));
+    assert_eq!(world.joint(second).unwrap().settings, updated);
+    // Rejected adds did not consume an id.
+    let third = world.add_joint(1, a, b, rod_kind(500)).expect("third");
+    assert_eq!(third, 3);
+}
+
+#[test]
+fn distance_joint_breaks_above_its_threshold_and_not_at_it() {
+    // Equal unit masses moving apart at 800 mm/s relative: after the solver
+    // step the displacement is 7 mm per body and the reduced-mass load is
+    // max(800, 14·60)/2 = 420 kg·mm/s.
+    let mut breaks = two_body_rod(WorldJointSettings {
+        break_impulse: Some(419),
+        collide_connected: false,
+    });
+    let (ref mut world, id, a, b) = breaks;
+    world.set_velocity(1, a, [-400, 0, 0]);
+    world.set_velocity(1, b, [400, 0, 0]);
+    world.tick(DT);
+    assert!(world.joint(id).is_none(), "over-threshold rod must break");
+    assert_eq!(world.joint_count(), 0);
+    assert!(
+        distance(center(world, 1, a), center(world, 1, b)) > 1_010.0,
+        "a broken rod must stop constraining the bodies"
+    );
+
+    let (mut holds, id, a, b) = two_body_rod(WorldJointSettings {
+        break_impulse: Some(420),
+        collide_connected: false,
+    });
+    holds.set_velocity(1, a, [-400, 0, 0]);
+    holds.set_velocity(1, b, [400, 0, 0]);
+    holds.tick(DT);
+    assert!(
+        holds.joint(id).is_some(),
+        "a load equal to the threshold must not break the joint"
+    );
+    assert!(
+        (distance(center(&holds, 1, a), center(&holds, 1, b)) - 1_000.0).abs() <= 2.0,
+        "the intact rod still holds its rest length"
+    );
+
+    // A zero threshold breaks on any nonzero load but not on a quiet tick.
+    let mut quiet = World::new(2_000);
+    let qa = spawn_sphere(&mut quiet, 1, [-500, 0, 0], 1);
+    let qb = spawn_sphere(&mut quiet, 1, [500, 0, 0], 1);
+    let qid = quiet
+        .add_joint_with_settings(
+            1,
+            qa,
+            qb,
+            rod_kind(1_000),
+            WorldJointSettings {
+                break_impulse: Some(0),
+                collide_connected: false,
+            },
+        )
+        .expect("quiet rod");
+    quiet.tick(DT);
+    assert!(
+        quiet.joint(qid).is_some(),
+        "zero load must not trip Some(0)"
+    );
+}
+
+#[test]
+fn hinge_joint_breaks_above_its_threshold_and_not_at_it() {
+    fn hinge_setup(threshold: i64) -> (World, u64, u64) {
+        let mut world = World::new(2_000);
+        let post = spawn_sphere(&mut world, 1, [0, 1_000, 0], 0);
+        let door = world.spawn(
+            1,
+            Aabb::new([900, 900, -100], [1_100, 1_100, 100]),
+            [0, 0, 400],
+            2,
+        );
+        let id = world
+            .add_joint_with_settings(
+                1,
+                post,
+                door,
+                JointKind::Hinge {
+                    anchor_a_mm: [0; 3],
+                    anchor_b_mm: [-1_000, 0, 0],
+                    axis_a_micro: [0, 1_000_000, 0],
+                    axis_b_micro: [0, 1_000_000, 0],
+                },
+                WorldJointSettings {
+                    break_impulse: Some(threshold),
+                    collide_connected: false,
+                },
+            )
+            .expect("hinge");
+        (world, id, door)
+    }
+
+    // Pivot mass 0, door mass 2 moving 400 mm/s tangentially: after the solver
+    // step the displacement is 7 mm, so the load is max(400, 7·60)·2 = 840.
+    let (mut breaks, id, door) = hinge_setup(839);
+    breaks.tick(DT);
+    assert!(
+        breaks.joint(id).is_none(),
+        "over-threshold hinge must break"
+    );
+    let broken = breaks.zone(1).unwrap().body(door).unwrap();
+    assert_eq!(broken.velocity_mm_s, [0, 0, 400]);
+    assert!(broken.center_mm[2] > 0, "unhinged door keeps moving");
+
+    let (mut holds, id, door) = hinge_setup(840);
+    holds.tick(DT);
+    assert!(holds.joint(id).is_some(), "load 840 must not break at 840");
+    let held = holds.zone(1).unwrap().body(door).unwrap();
+    assert_eq!(held.center_mm, [1_000, 1_000, 0]);
+    assert_eq!(held.velocity_mm_s, [0, 0, 0]);
+}
+
+#[test]
+fn spring_joint_breaks_above_its_threshold_before_applying_force() {
+    fn spring_setup(threshold: i64) -> (World, u64, u64) {
+        let mut world = World::new(2_000);
+        let wall = spawn_sphere(&mut world, 1, [0, 2_000, 0], 0);
+        let ball = spawn_sphere(&mut world, 1, [0, 1_000, 0], 1);
+        let id = world
+            .add_joint_with_settings(
+                1,
+                wall,
+                ball,
+                JointKind::Spring {
+                    anchor_a_mm: [0; 3],
+                    anchor_b_mm: [0; 3],
+                    rest_mm: 500,
+                    stiffness_n_m: 100,
+                    damping_ns_m: 0,
+                },
+                WorldJointSettings {
+                    break_impulse: Some(threshold),
+                    collide_connected: false,
+                },
+            )
+            .expect("spring");
+        (world, id, ball)
+    }
+
+    // 100 N/m × 0.5 m extension = 50 N; over 1/60 s that is 833 kg·mm/s.
+    let (mut breaks, id, ball) = spring_setup(800);
+    breaks.tick(DT);
+    assert!(breaks.joint(id).is_none(), "over-threshold spring breaks");
+    assert_eq!(
+        breaks.zone(1).unwrap().body(ball).unwrap().velocity_mm_s,
+        [0, 0, 0],
+        "a broken spring must not apply its impulse"
+    );
+
+    let (mut holds, id, ball) = spring_setup(900);
+    holds.tick(DT);
+    assert!(holds.joint(id).is_some(), "below-threshold spring stays");
+    let velocity = holds.zone(1).unwrap().body(ball).unwrap().velocity_mm_s;
+    assert!(
+        velocity[1] > 0,
+        "intact spring pulls the ball up: {velocity:?}"
+    );
+}
+
+#[test]
+fn collide_connected_controls_sphere_contacts_and_runtime_update() {
+    let mut world = World::new(2_000);
+    let a = spawn_sphere(&mut world, 1, [0, 0, 0], 1);
+    let b = spawn_sphere(&mut world, 1, [150, 0, 0], 1);
+    // Zero-stiffness spring: only the contact filter acts.
+    let inert = JointKind::Spring {
+        anchor_a_mm: [0; 3],
+        anchor_b_mm: [0; 3],
+        rest_mm: 150,
+        stiffness_n_m: 0,
+        damping_ns_m: 0,
+    };
+    let id = world
+        .add_joint_with_settings(1, a, b, inert, WorldJointSettings::default())
+        .expect("spring");
+    for _ in 0..5 {
+        world.tick(DT);
+    }
+    assert_eq!(
+        center(&world, 1, a),
+        [0, 0, 0],
+        "default filter skips contact"
+    );
+    assert_eq!(center(&world, 1, b), [150, 0, 0]);
+
+    assert!(world.set_joint_settings(
+        id,
+        WorldJointSettings {
+            break_impulse: None,
+            collide_connected: true,
+        }
+    ));
+    world.tick(DT);
+    let separation = distance(center(&world, 1, a), center(&world, 1, b));
+    assert!(
+        separation > 151.0,
+        "collide_connected=true must let overlapping spheres push apart: {separation}"
+    );
+}
+
+#[test]
+fn collide_connected_controls_box_contacts_and_runtime_update() {
+    let mut world = World::new(2_000);
+    let a = world.spawn(1, Aabb::new([-50, -50, -50], [50, 50, 50]), [0, 0, 0], 1);
+    let b = world.spawn(1, Aabb::new([-10, -50, -50], [90, 50, 50]), [0, 0, 0], 1);
+    let inert = JointKind::Spring {
+        anchor_a_mm: [0; 3],
+        anchor_b_mm: [0; 3],
+        rest_mm: 40,
+        stiffness_n_m: 0,
+        damping_ns_m: 0,
+    };
+    let id = world
+        .add_joint_with_settings(1, a, b, inert, WorldJointSettings::default())
+        .expect("spring");
+    for _ in 0..5 {
+        world.tick(DT);
+    }
+    assert_eq!(center(&world, 1, a), [0, 0, 0], "filter skips OBB contact");
+    assert_eq!(center(&world, 1, b), [40, 0, 0]);
+
+    assert!(world.set_joint_settings(
+        id,
+        WorldJointSettings {
+            break_impulse: None,
+            collide_connected: true,
+        }
+    ));
+    world.tick(DT);
+    let separation = distance(center(&world, 1, a), center(&world, 1, b));
+    assert!(
+        separation > 41.0,
+        "collide_connected=true must let overlapping boxes separate: {separation}"
+    );
+}
+
+#[test]
+fn scene_text_v15_round_trips_joint_settings_and_rejects_bad_tokens() {
+    let mut world = World::new(2_000);
+    let a = spawn_sphere(&mut world, 1, [0, 2_000, 0], 1);
+    let b = spawn_sphere(&mut world, 1, [1_000, 2_000, 0], 1);
+    let c = spawn_sphere(&mut world, 1, [2_000, 2_000, 0], 1);
+    world
+        .add_joint_with_settings(
+            1,
+            a,
+            b,
+            rod_kind(1_000),
+            WorldJointSettings {
+                break_impulse: Some(1_234),
+                collide_connected: true,
+            },
+        )
+        .unwrap();
+    world
+        .add_joint_with_settings(
+            1,
+            b,
+            c,
+            JointKind::Hinge {
+                anchor_a_mm: [0; 3],
+                anchor_b_mm: [0; 3],
+                axis_a_micro: [0, 1_000_000, 0],
+                axis_b_micro: [0, 1_000_000, 0],
+            },
+            WorldJointSettings {
+                break_impulse: None,
+                collide_connected: true,
+            },
+        )
+        .unwrap();
+    world
+        .add_joint_with_settings(
+            1,
+            a,
+            c,
+            JointKind::Spring {
+                anchor_a_mm: [0; 3],
+                anchor_b_mm: [0; 3],
+                rest_mm: 2_000,
+                stiffness_n_m: 35,
+                damping_ns_m: 7,
+            },
+            WorldJointSettings {
+                break_impulse: Some(0),
+                collide_connected: false,
+            },
+        )
+        .unwrap();
+    let text = world.to_scene_text();
+    assert!(text.contains("break:1234 collide:1\n"), "{text}");
+    assert!(
+        text.contains("hinge 0 0 0 0 0 0 0 1000000 0 0 1000000 0 collide:1\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("spring 0 0 0 0 0 0 2000 35 7 break:0\n"),
+        "{text}"
+    );
+    let loaded = World::from_scene_text(&text).expect("v15 loads");
+    assert_eq!(loaded.joints(), world.joints());
+    assert_eq!(loaded.to_scene_text(), text);
+
+    // Older headers still load and default every joint's settings.
+    let v14 = "trit-world 14\ncell_mm 2000\nticks 0\nnext 3 1 1 1 2\nzone 1\n\
+body 1 1 100 100 100 0 1000 0 0 1000 0 0 0 0 1 1 65535 0 0 box spin:0:0:0 quat:0:0:0:1073741824\n\
+body 1 2 100 100 100 2000 1000 0 2000 1000 0 0 0 0 1 1 65535 0 0 box spin:0:0:0 quat:0:0:0:1073741824\n\
+joint 1 1 1 2 distance 0 0 0 0 0 0 2000\nend\n";
+    let old = World::from_scene_text(v14).expect("v14 with default joint loads");
+    assert_eq!(old.joints()[0].settings, WorldJointSettings::default());
+
+    let base = "trit-world 15\ncell_mm 2000\nticks 0\nnext 3 1 1 1 2\nzone 1\n\
+body 1 1 100 100 100 0 1000 0 0 1000 0 0 0 0 1 1 65535 0 0 box spin:0:0:0 quat:0:0:0:1073741824\n\
+body 1 2 100 100 100 2000 1000 0 2000 1000 0 0 0 0 1 1 65535 0 0 box spin:0:0:0 quat:0:0:0:1073741824\n\
+{joint}end\n";
+    let bad = [
+        (
+            "joint 1 1 1 2 distance 0 0 0 0 0 0 1000 bounce:1\n",
+            "unknown joint setting",
+        ),
+        (
+            "joint 1 1 1 2 distance 0 0 0 0 0 0 1000 break:10 break:20\n",
+            "duplicate `break:`",
+        ),
+        (
+            "joint 1 1 1 2 distance 0 0 0 0 0 0 1000 collide:1 collide:0\n",
+            "duplicate `collide:`",
+        ),
+        (
+            "joint 1 1 1 2 distance 0 0 0 0 0 0 1000 collide:2\n",
+            "must be 0 or 1",
+        ),
+        (
+            "joint 1 1 1 2 distance 0 0 0 0 0 0 1000 break:abc\n",
+            "invalid joint break threshold",
+        ),
+        (
+            "joint 1 1 1 2 distance 0 0 0 0 0 0 1000 break:-1\n",
+            "out of domain",
+        ),
+    ];
+    for (joint, needle) in bad {
+        let text = base.replacen("{joint}", joint, 1);
+        let error = World::from_scene_text(&text).expect_err(needle);
+        assert!(
+            format!("{error}").contains(needle),
+            "wanted `{needle}`, got `{error}`"
         );
     }
 }

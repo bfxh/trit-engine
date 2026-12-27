@@ -40,6 +40,33 @@ pub const MAX_SPRING_STIFFNESS_N_M: i64 = 1_000_000_000;
 /// Largest accepted spring damping, in N·s/m.
 pub const MAX_SPRING_DAMPING_NS_M: i64 = 1_000_000_000;
 
+/// Optional per-joint behavior for the integer authority layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorldJointSettings {
+    /// Break threshold in `kg·mm/s` (one N·s is `1000`). The joint is removed
+    /// in a tick whose constraint load exceeds this value; `None` never
+    /// breaks, and `Some(0)` breaks on any nonzero load. Must be `>= 0`.
+    pub break_impulse: Option<i64>,
+    /// Whether the two connected bodies still generate contacts with each
+    /// other. Default `false`, matching `trit-physics`: joint halves that
+    /// overlap at a pivot do not push each other apart.
+    pub collide_connected: bool,
+}
+
+impl WorldJointSettings {
+    /// Whether every setting is inside its documented domain.
+    pub fn is_valid(&self) -> bool {
+        match self.break_impulse {
+            Some(limit) => limit >= 0,
+            None => true,
+        }
+    }
+}
+
+fn exceeds_break(settings: &WorldJointSettings, load: i128) -> bool {
+    matches!(settings.break_impulse, Some(limit) if load > i128::from(limit))
+}
+
 /// What kind of constraint a [`WorldJoint`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JointKind {
@@ -145,15 +172,33 @@ pub struct WorldJoint {
     pub b: u64,
     /// Constraint parameters.
     pub kind: JointKind,
+    /// Break threshold and connected-body collision filter.
+    pub settings: WorldJointSettings,
 }
 
 impl World {
-    /// Adds a joint between bodies `a` and `b` of an existing `zone`.
+    /// Adds a joint between bodies `a` and `b` of an existing `zone` with
+    /// [`WorldJointSettings::default`].
     ///
     /// Returns `None` — without consuming an id or changing the world — when
     /// `zone` or either body is missing, `a == b`, or `kind` is out of domain.
     pub fn add_joint(&mut self, zone: u64, a: u64, b: u64, kind: JointKind) -> Option<u64> {
-        if a == b || !kind.is_valid() {
+        self.add_joint_with_settings(zone, a, b, kind, WorldJointSettings::default())
+    }
+
+    /// Adds a joint with explicit break threshold and collision filter.
+    ///
+    /// Same validation and id rules as [`World::add_joint`]; `settings` must
+    /// also pass [`WorldJointSettings::is_valid`].
+    pub fn add_joint_with_settings(
+        &mut self,
+        zone: u64,
+        a: u64,
+        b: u64,
+        kind: JointKind,
+        settings: WorldJointSettings,
+    ) -> Option<u64> {
+        if a == b || !kind.is_valid() || !settings.is_valid() {
             return None;
         }
         let source = self.zones.iter().find(|candidate| candidate.id == zone)?;
@@ -168,8 +213,24 @@ impl World {
             a,
             b,
             kind,
+            settings,
         });
         Some(id)
+    }
+
+    /// Replaces an existing joint's break threshold and collision filter.
+    /// `false` for a missing id or invalid settings.
+    pub fn set_joint_settings(&mut self, id: u64, settings: WorldJointSettings) -> bool {
+        if !settings.is_valid() {
+            return false;
+        }
+        match self.joints.iter_mut().find(|joint| joint.id == id) {
+            Some(joint) => {
+                joint.settings = settings;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Replaces an existing joint's parameters. `false` for a missing id or an
@@ -296,6 +357,7 @@ impl World {
             return;
         }
         let joints = self.joints.clone();
+        let mut broken = Vec::new();
         for joint in &joints {
             let JointKind::Spring {
                 anchor_a_mm,
@@ -334,6 +396,10 @@ impl World {
             if impulse == 0 {
                 continue;
             }
+            if exceeds_break(&joint.settings, impulse.abs()) {
+                broken.push(joint.id);
+                continue;
+            }
             // Body `a` is pulled toward `b` (+dir), body `b` toward `a` (-dir).
             for (body, sign) in [(a, 1i128), (b, -1i128)] {
                 if body.mass == 0 {
@@ -344,19 +410,67 @@ impl World {
                 self.add_body_velocity(joint.zone, body.id, delta);
             }
         }
+        for id in broken {
+            self.remove_joint(id);
+        }
+    }
+
+    /// Installs every non-colliding joint's body pair into its solver space so
+    /// the swept pass, push pass and contact observation skip them.
+    pub(super) fn sync_joint_contact_filters(&mut self) {
+        let mut pairs_by_zone: Vec<(u64, Vec<(u64, u64)>)> = self
+            .zones
+            .iter()
+            .map(|zone| (zone.id, Vec::new()))
+            .collect();
+        for joint in &self.joints {
+            if joint.settings.collide_connected {
+                continue;
+            }
+            let Some((_, pairs)) = pairs_by_zone
+                .iter_mut()
+                .find(|(zone, _)| *zone == joint.zone)
+            else {
+                continue;
+            };
+            let pair = if joint.a <= joint.b {
+                (joint.a, joint.b)
+            } else {
+                (joint.b, joint.a)
+            };
+            if !pairs.contains(&pair) {
+                pairs.push(pair);
+            }
+        }
+        for (zone, pairs) in pairs_by_zone {
+            if self.sim.space(zone).is_some() {
+                self.sim.space_mut(zone).set_ignored_pairs(pairs);
+            }
+        }
+    }
+
+    /// Whether a non-colliding joint in `zone` connects `a` and `b`.
+    pub(super) fn joint_blocks_pair(&self, zone: u64, a: u64, b: u64) -> bool {
+        self.joints.iter().any(|joint| {
+            joint.zone == zone
+                && !joint.settings.collide_connected
+                && ((joint.a == a && joint.b == b) || (joint.a == b && joint.b == a))
+        })
     }
 
     /// Projects every distance / hinge constraint once: positions first (mass
     /// weighted), then the relative velocity along the constraint axis.
     ///
-    /// Runs after the solver step and the contact passes; zones that had a
-    /// body moved get their body grid rebuilt so later queries see the new
-    /// boxes.
-    pub(super) fn solve_joint_constraints(&mut self) {
+    /// Joints whose load this tick exceeds `settings.break_impulse` are
+    /// skipped and removed without touching either body. Runs after the solver
+    /// step and the contact passes; zones that had a body moved get their body
+    /// grid rebuilt so later queries see the new boxes.
+    pub(super) fn solve_joint_constraints(&mut self, dt_ns: u64) {
         if self.joints.is_empty() {
             return;
         }
         let joints = self.joints.clone();
+        let mut broken = Vec::new();
         let mut touched: HashSet<u64> = HashSet::new();
         for joint in &joints {
             let (rest_mm,) = match joint.kind {
@@ -395,6 +509,28 @@ impl World {
             }
 
             let error = len - i128::from(rest_mm);
+            let rel =
+                [0, 1, 2].map(|axis| a.velocity_mm_s[axis] as i128 - b.velocity_mm_s[axis] as i128);
+            let vn = dot(rel, dir_q30) / Q30;
+            if dt_ns > 0 {
+                // Constraint load in kg·mm/s: the larger of the velocity
+                // impulse and the position-error impulse, scaled by the
+                // reduced mass (the movable mass when one side is immovable).
+                let (ma, mb) = (i128::from(a.mass), i128::from(b.mass));
+                let (num, mass_den) = match (ma, mb) {
+                    (0, 0) => (0, 1),
+                    (0, _) => (mb, 1),
+                    (_, 0) => (ma, 1),
+                    _ => (ma * mb, ma + mb),
+                };
+                let speed = vn.abs().max(error.abs() * NS_PER_S / i128::from(dt_ns));
+                let load = speed * num / mass_den;
+                if exceeds_break(&joint.settings, load) {
+                    broken.push(joint.id);
+                    continue;
+                }
+            }
+
             if error != 0 {
                 let mut delta_a = [0i128; 3];
                 let mut delta_b = [0i128; 3];
@@ -411,9 +547,6 @@ impl World {
             }
 
             // Remove the relative velocity along the constraint axis.
-            let rel =
-                [0, 1, 2].map(|axis| a.velocity_mm_s[axis] as i128 - b.velocity_mm_s[axis] as i128);
-            let vn = dot(rel, dir_q30) / Q30;
             if vn != 0 {
                 let mut dv_a = [0i128; 3];
                 let mut dv_b = [0i128; 3];
@@ -425,6 +558,9 @@ impl World {
                 self.add_body_velocity(joint.zone, joint.a, dv_a);
                 self.add_body_velocity(joint.zone, joint.b, dv_b);
             }
+        }
+        for id in broken {
+            self.remove_joint(id);
         }
         for zone in touched {
             if let Some(zone) = self.zones.iter_mut().find(|candidate| candidate.id == zone) {

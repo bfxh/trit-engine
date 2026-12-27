@@ -10,7 +10,7 @@ use trit_replay::{
     apply_command, digest_world, Replay, ReplayCommand, ReplayDivergence, ReplayEffect,
     ReplayEffectCounts, ReplayError, ReplayRecorder, WorldDigest, MAX_DT_NS, MAX_SIGNAL_BYTES,
 };
-use trit_world::{FieldKind, FieldSpec, JointKind, World, QUAT_ONE};
+use trit_world::{FieldKind, FieldSpec, JointKind, World, WorldJointSettings, QUAT_ONE};
 
 type FailureCase = (ReplayCommand, fn(&ReplayError) -> bool);
 
@@ -867,7 +867,7 @@ fn replay_seed_carries_force_fields_through_recording_and_playback() {
     assert_ne!(text0, text1, "the fields actually move the body");
     let replay = recorder.finish();
 
-    assert!(replay.initial_text().starts_with("trit-world 14\n"));
+    assert!(replay.initial_text().starts_with("trit-world 15\n"));
     assert!(
         replay
             .initial_text()
@@ -1116,6 +1116,123 @@ fn joint_commands_add_set_and_remove_joints_during_replay() {
 }
 
 #[test]
+fn joint_settings_commands_record_and_replay_cleanly() {
+    let mut world = build_world();
+    world.spawn(
+        1,
+        trit_world::Aabb::new([-525, 975, -25], [-475, 1_025, 25]),
+        [0; 3],
+        1,
+    );
+    world.spawn(
+        1,
+        trit_world::Aabb::new([475, 975, -25], [525, 1_025, 25]),
+        [0; 3],
+        1,
+    );
+    let mut recorder = ReplayRecorder::new(&world, DT).unwrap();
+    let distance = JointKind::Distance {
+        anchor_a_mm: [0; 3],
+        anchor_b_mm: [0; 3],
+        rest_mm: 1_000,
+    };
+    recorder
+        .step(
+            &mut world,
+            &[ReplayCommand::AddJoint {
+                zone: 1,
+                a: 1,
+                b: 2,
+                kind: distance,
+            }],
+        )
+        .unwrap();
+    let held = world.to_scene_text();
+    assert!(held.contains("joint 1 1 1 2 distance 0 0 0 0 0 0 1000\n"));
+
+    // Frame 1: pull the bodies apart and arm a break threshold lower than the
+    // resulting joint load; the joint breaks during the tick.
+    recorder
+        .step(
+            &mut world,
+            &[
+                ReplayCommand::SetVelocity {
+                    zone: 1,
+                    body: 1,
+                    velocity_mm_s: [-400, 0, 0],
+                },
+                ReplayCommand::SetVelocity {
+                    zone: 1,
+                    body: 2,
+                    velocity_mm_s: [400, 0, 0],
+                },
+                ReplayCommand::SetJointSettings {
+                    id: 1,
+                    settings: WorldJointSettings {
+                        break_impulse: Some(100),
+                        collide_connected: true,
+                    },
+                },
+            ],
+        )
+        .unwrap();
+    assert!(world.joint(1).is_none(), "threshold breaks the joint");
+    let broken = world.to_scene_text();
+    assert!(!broken.contains("joint "));
+
+    // Frame 2: a fresh joint with an unlimited threshold and filtered contacts
+    // survives the tick with its settings intact.
+    recorder
+        .step(
+            &mut world,
+            &[
+                ReplayCommand::AddJoint {
+                    zone: 1,
+                    a: 1,
+                    b: 2,
+                    kind: JointKind::Distance {
+                        anchor_a_mm: [0; 3],
+                        anchor_b_mm: [0; 3],
+                        rest_mm: 1_100,
+                    },
+                },
+                ReplayCommand::SetJointSettings {
+                    id: 2,
+                    settings: WorldJointSettings {
+                        break_impulse: None,
+                        collide_connected: true,
+                    },
+                },
+            ],
+        )
+        .unwrap();
+    let kept = world.to_scene_text();
+    assert!(kept.contains("joint 2 1 1 2 distance 0 0 0 0 0 0 1100 collide:1\n"));
+
+    let replay = recorder.finish();
+    let decoded = Replay::from_bytes(&replay.to_bytes()).unwrap();
+    assert_eq!(decoded, replay);
+    let mut played = decoded;
+    let mut texts = Vec::new();
+    let report = played
+        .play_with(|_, replayed| texts.push(replayed.to_scene_text()))
+        .unwrap();
+    assert!(report.is_clean(), "{report:?}");
+    assert_eq!(texts, vec![held, broken, kept]);
+    assert_eq!(
+        report.effects,
+        ReplayEffectCounts {
+            bodies_spawned: 0,
+            statics_added: 0,
+            fields_added: 0,
+            joints_added: 2,
+            changed: 4, // two SetVelocity, two SetJointSettings
+            signals: 0,
+        }
+    );
+}
+
+#[test]
 fn orientation_and_spin_commands_record_and_replay_cleanly() {
     let mut world = build_world();
     let mut recorder = ReplayRecorder::new(&world, DT).unwrap();
@@ -1160,7 +1277,7 @@ fn orientation_and_spin_commands_record_and_replay_cleanly() {
     assert_eq!(report.effects.bodies_spawned, 1);
     assert_eq!(report.effects.changed, 2, "orientation + spin");
 
-    // Both commands survive the version-4 binary codec.
+    // Both commands survive the version-5 binary codec.
     let decoded = Replay::from_bytes(&replay.to_bytes()).unwrap();
     assert_eq!(decoded, replay);
     assert!(decoded.play().unwrap().is_clean());

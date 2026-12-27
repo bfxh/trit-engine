@@ -66,7 +66,8 @@ pub use self::events::{
 };
 pub use self::fields::{FieldKind, FieldSpec, WindField, WorldField};
 pub use self::joints::{
-    JointKind, WorldJoint, MAX_AXIS_MICRO, MAX_SPRING_DAMPING_NS_M, MAX_SPRING_STIFFNESS_N_M,
+    JointKind, WorldJoint, WorldJointSettings, MAX_AXIS_MICRO, MAX_SPRING_DAMPING_NS_M,
+    MAX_SPRING_STIFFNESS_N_M,
 };
 use self::platform::*;
 pub use self::platform::{Platform, StuckBody, RIDE_SKIN_MM};

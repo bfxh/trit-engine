@@ -15,7 +15,7 @@
 //! Empty zones survive `World::to_scene_text`, so a replay rebuilt from the initial
 //! text has the same zones as the recorded world.
 
-use trit_world::{Aabb, Body, FieldSpec, JointKind, World, LAYER_DEFAULT};
+use trit_world::{Aabb, Body, FieldSpec, JointKind, World, WorldJointSettings, LAYER_DEFAULT};
 
 use crate::error::ReplayError;
 use crate::MAX_SIGNAL_BYTES;
@@ -38,7 +38,7 @@ pub const MAX_BOX_CELLS: u64 = 1_048_576;
 ///
 /// Not every command is available from the mod scripting language: `SetBodyAsset`,
 /// `AddStatic`, `RemoveStatic`, `AddField`, `SetField`, `RemoveField`, the
-/// joint commands `AddJoint`, `SetJoint`, `RemoveJoint`, and the orientation
+/// joint commands `AddJoint`, `SetJoint`, `SetJointSettings`, `RemoveJoint`, and the orientation
 /// commands `SetBodyOrientation`, `SetBodySpin` have no script opcode, but
 /// scripts can emit the other variants, which
 /// [`From<trit_mod::Command>`] converts (with `asset = 0` for `SpawnBox` and
@@ -182,6 +182,14 @@ pub enum ReplayCommand {
         id: u64,
         /// New constraint parameters.
         kind: JointKind,
+    },
+    /// Replace an existing joint's break threshold and connected-body collision
+    /// filter.
+    SetJointSettings {
+        /// Joint id; must exist.
+        id: u64,
+        /// New break threshold and collision filter.
+        settings: WorldJointSettings,
     },
     /// Remove an existing joint. The id counter is not decremented.
     RemoveJoint {
@@ -446,6 +454,17 @@ pub fn apply_command(
                 return Err(ReplayError::InvalidJoint);
             }
             if world.set_joint(*id, *kind) {
+                Ok(ReplayEffect::Changed)
+            } else {
+                Err(ReplayError::JointNotFound { id: *id })
+            }
+        }
+        ReplayCommand::SetJointSettings { id, settings } => {
+            joint_exists(world, *id)?;
+            if !settings.is_valid() {
+                return Err(ReplayError::InvalidJoint);
+            }
+            if world.set_joint_settings(*id, *settings) {
                 Ok(ReplayEffect::Changed)
             } else {
                 Err(ReplayError::JointNotFound { id: *id })

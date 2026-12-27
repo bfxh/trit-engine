@@ -111,7 +111,7 @@ impl SpaceSim {
         for (ia, ib) in self.mover_grid.pairs() {
             let a = &self.movers[ia as usize];
             let b = &self.movers[ib as usize];
-            if !a.interacts_with(b) {
+            if !a.interacts_with(b) || pair_is_ignored(&self.ignored_pairs, a.id, b.id) {
                 continue;
             }
             let (body, other, depth, axis, normal) =
@@ -278,7 +278,7 @@ impl SpaceSim {
             for (ia, ib) in pairs {
                 let (ia, ib) = (ia as usize, ib as usize);
                 let (a, b) = (&self.movers[ia], &self.movers[ib]);
-                if !a.interacts_with(b) {
+                if !a.interacts_with(b) || pair_is_ignored(&self.ignored_pairs, a.id, b.id) {
                     continue;
                 }
                 if a.shape.is_capsule() || b.shape.is_capsule() {

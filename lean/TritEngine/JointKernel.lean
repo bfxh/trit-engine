@@ -35,6 +35,16 @@ rational identities the integer code approximates (one truncation per division).
     with damping gives negative tension;
   - `spring_momentum_preserved`: the equal-and-opposite impulses divided by
     each mass leave `ma·va + mb·vb` unchanged.
+* **Break threshold and connected-pair filter** (round 121):
+  - `jointReducedMass` is symmetric in the two dynamic masses and
+    `joint_load_zero_when_static` gives zero load for a static constraint;
+  - `exceedsBreak` is the strict `limit < load` test used by
+    `joint_exceeds_break`: `break_at_threshold_false` (exactly at the limit
+    does not break) and `break_zero_limit_of_pos` (a positive load breaks a
+    zero threshold);
+  - `pairOrdered` is the canonical `(min, max)` body-pair key;
+    `pair_ordered_symmetric` shows the ignored-pair lookup is independent of
+    argument order.
 
 `isqrt` exactness, `i128` truncation and saturation are not modelled here; the
 Rust tests assert the integer bounds around these identities.
@@ -174,6 +184,54 @@ theorem spring_momentum_preserved {impulse ma mb : Rat} (hma : ma ≠ 0) (hmb : 
   have hb : mb * mb⁻¹ = 1 := Rat.mul_inv_cancel _ hmb
   grind
 
+/-- Reduced mass of two dynamic bodies along a joint constraint. -/
+def jointReducedMass (ma mb : Rat) : Rat := ma * mb / (ma + mb)
+
+/-- Maximum of two rationals as a plain comparison (avoids relying on `max`
+simplification lemmas in this toolchain). -/
+def maxQ (a b : Rat) : Rat := if a ≤ b then b else a
+
+/-- Joint load for a relative speed `vn`, positional error `error` divided by
+step time (`error · nsPerS / dt`) and reduced mass; mirrors the Rust formula
+`max(|vn|, |error|·NS_PER_S/dt) · reduced_mass`. -/
+def jointLoad (vn error nsPerS dt mass : Rat) : Rat :=
+  maxQ vn.abs (error.abs * nsPerS / dt) * mass
+
+/-- A joint breaks when its load is strictly greater than its threshold. -/
+def exceedsBreak (load limit : Rat) : Prop := limit < load
+
+/-- The canonical unordered body-pair key used by the connected-pair filter. -/
+def pairOrdered (a b : Nat) : Nat × Nat := (min a b, max a b)
+
+theorem reduced_mass_symmetric (ma mb : Rat) :
+    jointReducedMass ma mb = jointReducedMass mb ma := by
+  unfold jointReducedMass
+  grind
+
+theorem joint_load_zero_when_static (nsPerS dt mass : Rat) :
+    jointLoad 0 0 nsPerS dt mass = 0 := by
+  unfold jointLoad maxQ
+  have hzero : (0 : Rat) / dt = 0 := by
+    rw [Rat.div_def, Rat.zero_mul]
+  simp [hzero]
+
+theorem break_strictly_above_iff {load limit : Rat} :
+    exceedsBreak load limit ↔ limit < load := Iff.rfl
+
+theorem break_at_threshold_false (limit : Rat) : ¬ exceedsBreak limit limit := by
+  unfold exceedsBreak
+  grind
+
+theorem break_zero_limit_of_pos {load : Rat} (h : 0 < load) :
+    exceedsBreak load 0 := by
+  unfold exceedsBreak
+  grind
+
+theorem pair_ordered_symmetric (a b : Nat) :
+    pairOrdered a b = pairOrdered b a := by
+  unfold pairOrdered
+  simp [Nat.min_comm, Nat.max_comm]
+
 #print axioms joint_projection_closes_gap
 #print axioms joint_projection_com
 #print axioms joint_hinge_closes_gap
@@ -186,5 +244,11 @@ theorem spring_momentum_preserved {impulse ma mb : Rat} (hma : ma ≠ 0) (hmb : 
 #print axioms spring_compressed_pushes_apart
 #print axioms spring_damping_opposes_approach
 #print axioms spring_momentum_preserved
+#print axioms reduced_mass_symmetric
+#print axioms joint_load_zero_when_static
+#print axioms break_strictly_above_iff
+#print axioms break_at_threshold_false
+#print axioms break_zero_limit_of_pos
+#print axioms pair_ordered_symmetric
 
 end TritEngine.JointKernel

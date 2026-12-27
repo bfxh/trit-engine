@@ -162,6 +162,9 @@ impl World {
                     if !interacts(local[i].layer, local[i].mask, other.layer, other.mask) {
                         continue;
                     }
+                    if self.joint_blocks_pair(zone.id, local[i].id, other.id) {
+                        continue;
+                    }
                     let radius_a = local[i].sphere_radius_mm().unwrap_or(0);
                     let radius_b = other.sphere_radius_mm().unwrap_or(0);
                     if radius_a <= 0 || radius_b <= 0 {

@@ -37,7 +37,8 @@
   - 位置投影（`Distance` / `Hinge` 共用）：`joint_projection_closes_gap`（质量加权投影后间距恰好等于 `rest`）、`joint_hinge_closes_gap`（`rest = 0` 时两端锚点重合）、`joint_projection_com`（投影前后 `ma·pa + mb·pb` 不变，质心不动）、`joint_projection_fixed_a` / `joint_projection_fixed_b`（一端 `mass = 0` 固定时权重 `0/1` 或 `1/0`，只移动可动体且间距仍为 `rest`）；
   - 速度投影：`joint_velocity_zero`（沿约束轴相对速度归零）、`joint_velocity_momentum`（沿轴动量 `ma·va + mb·vb` 守恒）；
   - 弹簧（`F = k·extension − c·vrel`）：`spring_zero_at_rest`（静止在 rest 长度时无冲量）、`spring_stretched_pulls_together`（拉伸时张力为正，a 被拉向 b）、`spring_compressed_pushes_apart`（压缩时张力为负，两体被推开）、`spring_damping_opposes_approach`（rest 长度下靠近时阻尼给负张力）、`spring_momentum_preserved`（等大反向冲量按质量除后总动量不变）。
-  - 未建模：`isqrt` 精确性、`i128` 截断与饱和（由 Rust 单测断言整数界）。
+  - 断裂阈值与连接体过滤（第 121 轮）：`reduced_mass_symmetric`（两动态体约化质量 `ma·mb/(ma+mb)` 对两端对称）、`joint_load_zero_when_static`（零相对速度且零位置误差时载荷为零）、`break_strictly_above_iff`（`exceedsBreak` 即严格 `limit < load`）、`break_at_threshold_false`（恰好等于阈值不断裂）、`break_zero_limit_of_pos`（正载荷会击穿零阈值）、`pair_ordered_symmetric`（`(min, max)` 连接体对键与参数顺序无关，对应 `ignored_pairs` 的对称查询）。
+  - 未建模：`isqrt` 精确性、`i128` 截断与饱和、`solve_joint_constraints` 的整数除法取整（由 Rust 单测断言整数界）。
 
 - 接触求解器内核（第 113 轮，`TritEngine/ContactKernel.lean`，对应 `crates/trit-physics/src/world/solver.rs`）：
   - Split-impulse 位置修正（精确有理数模型）：`split_push_lands_at_slop`（`0 ≤ c ≤ 1` 时推力后的穿透落在 `[slop, pen]`，不过冲不加深）、`split_push_zero_at_slop`（`pen = slop` 时推力为零）、`split_push_com`（按逆质量 `ia/ib` 分配冲量，质量加权中心 `xa/ia + xb/ib` 不变）、`split_push_fixed_a` / `split_push_fixed_b`（一端逆质量为零时该端不动，另一端恰好移动 `excess·correction`）；

@@ -328,4 +328,23 @@ pub struct SpaceSim {
     pub(super) last: SpaceStats,
     /// Touching pairs after the last step, sorted; empty unless contacts are on.
     pub(super) contacts: Vec<Contact>,
+    /// Sorted, deduplicated `(min_id, max_id)` body pairs that neither collide
+    /// nor push each other. Empty by default; a joint with
+    /// `collide_connected = false` installs its pair here through
+    /// `set_ignored_pairs`.
+    pub(super) ignored_pairs: Vec<(u64, u64)>,
+}
+
+/// Canonical pair key, lower id first.
+pub(super) fn pair_key(a: u64, b: u64) -> (u64, u64) {
+    if a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+/// Whether `a` and `b` are in the sorted ignored-pair table.
+pub(super) fn pair_is_ignored(pairs: &[(u64, u64)], a: u64, b: u64) -> bool {
+    !pairs.is_empty() && pairs.binary_search(&pair_key(a, b)).is_ok()
 }

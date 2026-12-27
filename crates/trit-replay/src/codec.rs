@@ -1,13 +1,13 @@
 //! Versioned binary persistence for [`Replay`].
 //!
-//! # Format (version 4)
+//! # Format (version 5)
 //!
 //! All integer fields are little-endian. The file starts with a 22-byte header:
 //!
 //! | Offset | Size | Field |
 //! |--------|------|-------|
 //! | 0      | 10   | magic `TRITREPLAY` (ASCII) |
-//! | 10     | 4    | format version (`u32`, currently `4`) |
+//! | 10     | 4    | format version (`u32`, currently `5`) |
 //! | 14     | 8    | checksum: FNV-1a 64 of every byte after this field |
 //! | 22     | ...  | payload |
 //!
@@ -15,8 +15,8 @@
 //! tags; a version-1 file (which cannot contain those tags) still decodes.
 //! Version 3 adds three joint command tags; a version-1 or version-2 file
 //! (which cannot contain them) still decodes. Version 4 adds two body
-//! orientation command tags (`SetBodyOrientation`, `SetBodySpin`); older
-//! files decode unchanged.
+//! orientation command tags (`SetBodyOrientation`, `SetBodySpin`). Version 5
+//! adds `SetJointSettings` (tag `17`); older files decode unchanged.
 //!
 //! Payload, in order:
 //!
@@ -43,7 +43,10 @@
 //!   - `14` `RemoveJoint` (v3): `id u64`;
 //!   - `15` `SetBodyOrientation` (v4): `zone u64`, `body u64`,
 //!     `orientation_q30 [i32; 4]`;
-//!   - `16` `SetBodySpin` (v4): `zone u64`, `body u64`, `spin_mrad_s [i64; 3]`.
+//!   - `16` `SetBodySpin` (v4): `zone u64`, `body u64`, `spin_mrad_s [i64; 3]`;
+//!   - `17` `SetJointSettings` (v5): `id u64`, `has_break u8` (`0` or `1`),
+//!     `break_impulse i64` (must be `0` when `has_break` is `0`),
+//!     `collide_connected u8` (`0` or `1`).
 //!
 //! A joint spec is `kind u8`, then `i64` parameters:
 //! - kind `1` distance: `anchor_a [i64; 3]`, `anchor_b [i64; 3]`, `rest_mm`;
@@ -75,7 +78,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use trit_world::{FieldKind, FieldSpec, JointKind, WindField, World};
+use trit_world::{FieldKind, FieldSpec, JointKind, WindField, World, WorldJointSettings};
 
 use crate::command::ReplayCommand;
 use crate::digest::{digest_text, fnv1a_64, WorldDigest};
@@ -89,10 +92,10 @@ use crate::{
 /// File magic: `TRITREPLAY`.
 pub(crate) const MAGIC: &[u8; 10] = b"TRITREPLAY";
 /// The format version this crate writes.
-pub(crate) const FORMAT_VERSION: u32 = 4;
+pub(crate) const FORMAT_VERSION: u32 = 5;
 /// Oldest format version this crate still decodes (version 1 has no field or
 /// joint commands, version 2 no joint commands, version 3 no orientation
-/// commands).
+/// commands, version 4 no joint settings).
 pub(crate) const MIN_FORMAT_VERSION: u32 = 1;
 /// Magic (10) + version (4) + checksum (8).
 pub(crate) const HEADER_LEN: usize = 10 + 4 + 8;
@@ -116,6 +119,7 @@ const TAG_SET_JOINT: u8 = 13;
 const TAG_REMOVE_JOINT: u8 = 14;
 const TAG_SET_BODY_ORIENTATION: u8 = 15;
 const TAG_SET_BODY_SPIN: u8 = 16;
+const TAG_SET_JOINT_SETTINGS: u8 = 17;
 
 const JOINT_KIND_DISTANCE: u8 = 1;
 const JOINT_KIND_HINGE: u8 = 2;
@@ -169,6 +173,7 @@ pub(crate) fn command_encoded_len(command: &ReplayCommand) -> usize {
         ReplayCommand::RemoveField { .. } => 1 + 8,
         ReplayCommand::AddJoint { kind, .. } => 1 + 8 + 8 + 8 + joint_kind_encoded_len(kind),
         ReplayCommand::SetJoint { kind, .. } => 1 + 8 + joint_kind_encoded_len(kind),
+        ReplayCommand::SetJointSettings { .. } => 1 + 8 + 1 + 8 + 1,
         ReplayCommand::RemoveJoint { .. } => 1 + 8,
         ReplayCommand::Signal(text) => 1 + 4 + text.len(),
     }
@@ -414,6 +419,13 @@ fn encode_command(out: &mut Vec<u8>, command: &ReplayCommand) {
             push_u64(out, *id);
             encode_joint_kind(out, kind);
         }
+        ReplayCommand::SetJointSettings { id, settings } => {
+            out.push(TAG_SET_JOINT_SETTINGS);
+            push_u64(out, *id);
+            out.push(u8::from(settings.break_impulse.is_some()));
+            push_i64(out, settings.break_impulse.unwrap_or(0));
+            out.push(u8::from(settings.collide_connected));
+        }
         ReplayCommand::RemoveJoint { id } => {
             out.push(TAG_REMOVE_JOINT);
             push_u64(out, *id);
@@ -588,6 +600,9 @@ fn decode_command(cursor: &mut Cursor<'_>, version: u32) -> Result<ReplayCommand
     if version < 4 && tag >= TAG_SET_BODY_ORIENTATION {
         return Err(ReplayError::UnknownCommandTag(tag));
     }
+    if version < 5 && tag >= TAG_SET_JOINT_SETTINGS {
+        return Err(ReplayError::UnknownCommandTag(tag));
+    }
     match tag {
         TAG_SPAWN_BOX => Ok(ReplayCommand::SpawnBox {
             zone: cursor.u64()?,
@@ -655,6 +670,31 @@ fn decode_command(cursor: &mut Cursor<'_>, version: u32) -> Result<ReplayCommand
             id: cursor.u64()?,
             kind: decode_joint_kind(cursor)?,
         }),
+        TAG_SET_JOINT_SETTINGS => {
+            let id = cursor.u64()?;
+            let has_break = match cursor.u8()? {
+                0 => false,
+                1 => true,
+                other => return Err(ReplayError::InvalidJointFlag(other)),
+            };
+            let break_impulse = cursor.i64()?;
+            let collide_connected = match cursor.u8()? {
+                0 => false,
+                1 => true,
+                other => return Err(ReplayError::InvalidJointFlag(other)),
+            };
+            if !has_break && break_impulse != 0 {
+                return Err(ReplayError::InvalidJointSettings);
+            }
+            let settings = WorldJointSettings {
+                break_impulse: has_break.then_some(break_impulse),
+                collide_connected,
+            };
+            if !settings.is_valid() {
+                return Err(ReplayError::InvalidJointSettings);
+            }
+            Ok(ReplayCommand::SetJointSettings { id, settings })
+        }
         TAG_REMOVE_JOINT => Ok(ReplayCommand::RemoveJoint { id: cursor.u64()? }),
         TAG_SIGNAL => {
             let len = cursor.u32()? as usize;

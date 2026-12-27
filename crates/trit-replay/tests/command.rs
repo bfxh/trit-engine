@@ -5,8 +5,8 @@ use trit_replay::{
     MAX_SIGNAL_BYTES,
 };
 use trit_world::{
-    FieldKind, FieldSpec, JointKind, World, IDENTITY_ORIENTATION_Q30, LAYER_DEFAULT,
-    MAX_BODY_SPIN_MRAD_S, QUAT_ONE,
+    FieldKind, FieldSpec, JointKind, World, WorldJointSettings, IDENTITY_ORIENTATION_Q30,
+    LAYER_DEFAULT, MAX_BODY_SPIN_MRAD_S, QUAT_ONE,
 };
 
 fn world_with_zones() -> World {
@@ -767,6 +767,83 @@ fn joint_commands_add_set_and_remove_with_explicit_effects() {
         ReplayEffect::Joint(2),
         "removed ids are not reused"
     );
+}
+
+#[test]
+fn set_joint_settings_command_validates_and_updates() {
+    let mut world = world_with_zones();
+    apply_command(&mut world, &spawn_box(1, [0, 0, 0])).unwrap();
+    apply_command(&mut world, &spawn_box(1, [300, 0, 0])).unwrap();
+    apply_command(
+        &mut world,
+        &ReplayCommand::AddJoint {
+            zone: 1,
+            a: 1,
+            b: 2,
+            kind: JointKind::Distance {
+                anchor_a_mm: [0, 0, 0],
+                anchor_b_mm: [0, 0, 0],
+                rest_mm: 300,
+            },
+        },
+    )
+    .unwrap();
+    let before = world.to_scene_text();
+    let before_digest = digest_world(&world);
+
+    let settings = WorldJointSettings {
+        break_impulse: Some(500),
+        collide_connected: true,
+    };
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetJointSettings { id: 1, settings },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_eq!(world.joint(1).unwrap().settings, settings);
+    assert_ne!(digest_world(&world), before_digest);
+    let updated = world.to_scene_text();
+    assert!(updated.contains("distance 0 0 0 0 0 0 300 break:500 collide:1\n"));
+
+    // Clearing the settings removes the trailing tokens again.
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetJointSettings {
+                id: 1,
+                settings: WorldJointSettings::default(),
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_eq!(
+        world.joint(1).unwrap().settings,
+        WorldJointSettings::default()
+    );
+    assert_eq!(world.to_scene_text(), before);
+
+    // Invalid settings and missing joints leave the world unchanged.
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetJointSettings {
+            id: 1,
+            settings: WorldJointSettings {
+                break_impulse: Some(-1),
+                collide_connected: false,
+            },
+        },
+        |error| matches!(error, ReplayError::InvalidJoint),
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetJointSettings { id: 9, settings },
+        |error| matches!(error, ReplayError::JointNotFound { id: 9 }),
+    );
+    assert_eq!(world.to_scene_text(), before);
 }
 
 #[test]

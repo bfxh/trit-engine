@@ -16,6 +16,9 @@ impl World {
         // Spring joints add their velocity delta before anything moves, like
         // fields do. Distance and hinge joints are projected after the step.
         self.apply_joint_forces(dt_ns);
+        // Refresh which body pairs are connected by a non-colliding joint
+        // before the solver's swept/push/contact passes see them.
+        self.sync_joint_contact_filters();
         // The edits made since the previous tick become this tick's record, the
         // same one-tick shape contacts use: a tick that saw no edits reports none.
         self.static_sweeps = std::mem::take(&mut self.pending_sweeps);
@@ -77,7 +80,7 @@ impl World {
         self.grid_updates += updates;
         self.apply_static_contacts();
         self.apply_sphere_contacts();
-        self.solve_joint_constraints();
+        self.solve_joint_constraints(dt_ns);
         if dt_ns > 0 {
             self.resolve_obb_contacts();
         }

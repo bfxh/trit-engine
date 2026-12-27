@@ -30,6 +30,8 @@ pub(super) const WORLD_HEADER_V13: &str = "trit-world 13";
 
 pub(super) const WORLD_HEADER_V14: &str = "trit-world 14";
 
+pub(super) const WORLD_HEADER_V15: &str = "trit-world 15";
+
 /// Current world scene-text version written by [`World::to_scene_text`].
 ///
 /// Version 2 adds explicit `zone` records, so an empty zone (one with only a
@@ -62,8 +64,11 @@ pub(super) const WORLD_HEADER_V14: &str = "trit-world 14";
 /// capsules now have angular dynamics, so a rotated or spinning box survives
 /// a save; versions 1-13 files with a box/capsule spin or orientation are
 /// still rejected only when the format itself did not allow them (v8+ loads
-/// them for every shape).
-pub const SCENE_VERSION: u32 = 14;
+/// them for every shape). Version 15 appends optional joint settings after the
+/// parameters: `break:<kg·mm/s>` (break threshold; absent = unbreakable) and
+/// `collide:1` (connected bodies still collide; absent = they skip contacts).
+/// Versions 1-14 load with default joint settings; the next save writes 15.
+pub const SCENE_VERSION: u32 = 15;
 
 pub(super) const SET_HEADER: &str = "trit-scenes 1";
 
