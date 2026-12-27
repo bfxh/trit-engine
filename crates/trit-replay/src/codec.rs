@@ -1,13 +1,13 @@
 //! Versioned binary persistence for [`Replay`].
 //!
-//! # Format (version 6)
+//! # Format (version 7)
 //!
 //! All integer fields are little-endian. The file starts with a 22-byte header:
 //!
 //! | Offset | Size | Field |
 //! |--------|------|-------|
 //! | 0      | 10   | magic `TRITREPLAY` (ASCII) |
-//! | 10     | 4    | format version (`u32`, currently `6`) |
+//! | 10     | 4    | format version (`u32`, currently `7`) |
 //! | 14     | 8    | checksum: FNV-1a 64 of every byte after this field |
 //! | 22     | ...  | payload |
 //!
@@ -18,7 +18,8 @@
 //! orientation command tags (`SetBodyOrientation`, `SetBodySpin`). Version 5
 //! adds `SetJointSettings` (tag `17`); older files decode unchanged. Version 6
 //! extends that command with optional hinge limits and a motor; version-5
-//! files decode with those two fields absent.
+//! files decode with those two fields absent. Version 7 adds
+//! `SetJointAngle` (tag `18`); older files decode unchanged.
 //!
 //! Payload, in order:
 //!
@@ -51,7 +52,9 @@
 //!     `collide_connected u8` (`0` or `1`). Version 6 appends `has_limits u8`,
 //!     `limit_min i64`, `limit_max i64` (both `0` when absent), `has_motor u8`,
 //!     `motor_target_mrad_s i64`, `motor_max_torque_mnm i64` (both `0` when
-//!     absent).
+//!     absent);
+//!   - `18` `SetJointAngle` (v7): `id u64`, `angle_urad i64` (cumulative
+//!     relative hinge angle in microradians).
 //!
 //! A joint spec is `kind u8`, then `i64` parameters:
 //! - kind `1` distance: `anchor_a [i64; 3]`, `anchor_b [i64; 3]`, `rest_mm`;
@@ -99,10 +102,11 @@ use crate::{
 /// File magic: `TRITREPLAY`.
 pub(crate) const MAGIC: &[u8; 10] = b"TRITREPLAY";
 /// The format version this crate writes.
-pub(crate) const FORMAT_VERSION: u32 = 6;
+pub(crate) const FORMAT_VERSION: u32 = 7;
 /// Oldest format version this crate still decodes (version 1 has no field or
 /// joint commands, version 2 no joint commands, version 3 no orientation
-/// commands, version 4 no joint settings, version 5 no hinge limits/motors).
+/// commands, version 4 no joint settings, version 5 no hinge limits/motors,
+/// version 6 no cumulative hinge angle command).
 pub(crate) const MIN_FORMAT_VERSION: u32 = 1;
 /// Magic (10) + version (4) + checksum (8).
 pub(crate) const HEADER_LEN: usize = 10 + 4 + 8;
@@ -127,6 +131,7 @@ const TAG_REMOVE_JOINT: u8 = 14;
 const TAG_SET_BODY_ORIENTATION: u8 = 15;
 const TAG_SET_BODY_SPIN: u8 = 16;
 const TAG_SET_JOINT_SETTINGS: u8 = 17;
+const TAG_SET_JOINT_ANGLE: u8 = 18;
 
 const JOINT_KIND_DISTANCE: u8 = 1;
 const JOINT_KIND_HINGE: u8 = 2;
@@ -181,6 +186,7 @@ pub(crate) fn command_encoded_len(command: &ReplayCommand) -> usize {
         ReplayCommand::AddJoint { kind, .. } => 1 + 8 + 8 + 8 + joint_kind_encoded_len(kind),
         ReplayCommand::SetJoint { kind, .. } => 1 + 8 + joint_kind_encoded_len(kind),
         ReplayCommand::SetJointSettings { .. } => 1 + 8 + 1 + 8 + 1 + 1 + 8 + 8 + 1 + 8 + 8,
+        ReplayCommand::SetJointAngle { .. } => 1 + 8 + 8,
         ReplayCommand::RemoveJoint { .. } => 1 + 8,
         ReplayCommand::Signal(text) => 1 + 4 + text.len(),
     }
@@ -444,6 +450,11 @@ fn encode_command(out: &mut Vec<u8>, command: &ReplayCommand) {
             push_i64(out, motor.target_velocity_mrad_s);
             push_i64(out, motor.max_torque_mnm);
         }
+        ReplayCommand::SetJointAngle { id, angle_urad } => {
+            out.push(TAG_SET_JOINT_ANGLE);
+            push_u64(out, *id);
+            push_i64(out, *angle_urad);
+        }
         ReplayCommand::RemoveJoint { id } => {
             out.push(TAG_REMOVE_JOINT);
             push_u64(out, *id);
@@ -621,6 +632,9 @@ fn decode_command(cursor: &mut Cursor<'_>, version: u32) -> Result<ReplayCommand
     if version < 5 && tag >= TAG_SET_JOINT_SETTINGS {
         return Err(ReplayError::UnknownCommandTag(tag));
     }
+    if version < 7 && tag >= TAG_SET_JOINT_ANGLE {
+        return Err(ReplayError::UnknownCommandTag(tag));
+    }
     match tag {
         TAG_SPAWN_BOX => Ok(ReplayCommand::SpawnBox {
             zone: cursor.u64()?,
@@ -742,6 +756,10 @@ fn decode_command(cursor: &mut Cursor<'_>, version: u32) -> Result<ReplayCommand
             }
             Ok(ReplayCommand::SetJointSettings { id, settings })
         }
+        TAG_SET_JOINT_ANGLE => Ok(ReplayCommand::SetJointAngle {
+            id: cursor.u64()?,
+            angle_urad: cursor.i64()?,
+        }),
         TAG_REMOVE_JOINT => Ok(ReplayCommand::RemoveJoint { id: cursor.u64()? }),
         TAG_SIGNAL => {
             let len = cursor.u32()? as usize;

@@ -2,7 +2,7 @@
 //! `export_zone` handoff between the integer world and `trit-physics`.
 
 use trit_bridge::{export_zone, import_zone, quat_from_q30, quat_to_q30};
-use trit_physics::PhysicsWorld;
+use trit_physics::{PhysicsWorld, Quat};
 use trit_world::{
     Aabb, Capsule, FieldKind, FieldSpec, JointKind, World, WorldJointSettings, LAYER_DEFAULT,
 };
@@ -666,4 +666,85 @@ fn hinge_limit_position_projection_matches_between_layers() {
             pb.position()
         );
     }
+}
+
+#[test]
+fn hinge_limits_beyond_pi_match_between_layers() {
+    let mut world = World::new(2_000);
+    let anchor = world.spawn(ZONE, cube([0, 0, 0], 50), [0; 3], 0);
+    let rotor = world.spawn(ZONE, cube([0, 0, 0], 100), [0; 3], 2);
+    let wrapped = 5.0 - std::f64::consts::TAU;
+    let start = Quat::from_axis_angle([0.0, 1.0, 0.0], wrapped);
+    assert!(world.set_body_orientation_q30(ZONE, rotor, quat_to_q30(start)));
+    let settings = WorldJointSettings {
+        limits_urad: Some([5_000_000, 7_000_000]),
+        collide_connected: false,
+        ..WorldJointSettings::default()
+    };
+    let joint = world
+        .add_joint_with_settings(
+            ZONE,
+            anchor,
+            rotor,
+            JointKind::Hinge {
+                anchor_a_mm: [0; 3],
+                anchor_b_mm: [0; 3],
+                axis_a_micro: [0, 1_000_000, 0],
+                axis_b_micro: [0, 1_000_000, 0],
+            },
+            settings,
+        )
+        .expect("hinge");
+    assert!(world.set_joint_angle(joint, 5_000_000));
+    assert!(world.set_body_spin(ZONE, rotor, [0, 6_000, 0]));
+
+    let mut physics = PhysicsWorld::new([0.0; 3]);
+    let imported = import_zone(&mut physics, &world, ZONE);
+    let protor = physics_body_id(&imported.bodies, rotor);
+    let pjoint = imported
+        .joints
+        .iter()
+        .find(|(id, _)| *id == joint)
+        .map(|(_, handle)| *handle)
+        .expect("imported hinge");
+    assert!(
+        (physics.hinge_angle_cumulative(pjoint).expect("angle") - 5.0).abs() < 1.0e-4,
+        "import carries the selected 5 rad branch"
+    );
+    assert!(physics.set_joint_angle(pjoint, 5.0));
+    physics
+        .body_mut(protor)
+        .set_angular_velocity([0.0, 6.0, 0.0]);
+
+    let mut max_world = f64::MIN;
+    let mut max_physics = f64::MIN;
+    for _ in 0..120 {
+        world.tick(DT_NS);
+        physics.step(DT);
+        let w = world.hinge_angle_urad(joint).expect("angle") as f64 / 1_000_000.0;
+        let p = physics.hinge_angle_cumulative(pjoint).expect("angle");
+        max_world = max_world.max(w);
+        max_physics = max_physics.max(p);
+        assert!(
+            w <= 7.2 && p <= 7.2,
+            "both upper stops hold the cumulative angle: world={w} physics={p}"
+        );
+    }
+    let w = world.hinge_angle_urad(joint).expect("angle") as f64 / 1_000_000.0;
+    let p = physics.hinge_angle_cumulative(pjoint).expect("angle");
+    println!(
+        "beyond-pi limits: world={w:.4} (max {max_world:.4}) physics={p:.4} (max {max_physics:.4})"
+    );
+    assert!(
+        max_world > 6.5 && max_physics > 6.5,
+        "both layers turn past π before the stop: world={max_world} physics={max_physics}"
+    );
+    assert!(
+        (5.0..=7.05).contains(&w) && (5.0..=7.05).contains(&p),
+        "both layers rest inside the beyond-π range: world={w} physics={p}"
+    );
+    assert!(
+        (max_world - max_physics).abs() < 0.08,
+        "both layers reach the same beyond-π stop: world={max_world} physics={max_physics}"
+    );
 }

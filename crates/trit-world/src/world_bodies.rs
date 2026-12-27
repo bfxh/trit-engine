@@ -212,6 +212,8 @@ impl World {
             return false;
         }
         self.sim.space_mut(zone).remove_body(id);
+        self.sleeping.remove(&(zone, id));
+        self.sleep_idle.remove(&(zone, id));
         self.remove_joints_touching(zone, id);
         // Queries read the body grid; leaving the dead box there would hand out
         // an index that no longer exists until the next tick rebuild.
@@ -244,6 +246,7 @@ impl World {
         };
         if found {
             self.sim.space_mut(zone).set_body_filter(id, layer, mask);
+            self.note_activity(zone, id);
         }
         found
     }
@@ -275,6 +278,7 @@ impl World {
         };
         if found {
             self.sim.space_mut(zone).set_static_filter(id, layer, mask);
+            self.wake_zone(zone);
         }
         found
     }
@@ -293,7 +297,12 @@ impl World {
                 None => false,
             }
         };
-        found && self.sim.space_mut(zone).set_velocity(id, velocity_mm_s)
+        found && self.sim.space_mut(zone).set_velocity(id, velocity_mm_s) && {
+            if velocity_mm_s != [0; 3] {
+                self.note_activity(zone, id);
+            }
+            true
+        }
     }
 
     /// Set a body's angular velocity, milliradians per second, world axes.
@@ -314,6 +323,9 @@ impl World {
             return false;
         };
         body.angular_velocity_mrad_s = spin;
+        if spin != [0; 3] {
+            self.note_activity(zone, id);
+        }
         true
     }
 
@@ -352,6 +364,7 @@ impl World {
         // made between this call and the next tick must still find it.
         if found {
             self.rebuild_body_grid(zone);
+            self.note_activity(zone, id);
         }
         found
     }
@@ -391,6 +404,7 @@ impl World {
         let delta = angular_delta_mrad(body, torque_impulse.map(i128::from));
         let spin = [0, 1, 2].map(|axis| body.angular_velocity_mrad_s[axis] as i128 + delta[axis]);
         body.angular_velocity_mrad_s = clamp_spin(spin);
+        self.note_activity(zone, id);
         true
     }
 
@@ -442,6 +456,9 @@ impl World {
             velocity
         };
         self.sim.space_mut(zone).set_velocity(id, updated);
+        if updated != [0; 3] {
+            self.note_activity(zone, id);
+        }
         true
     }
 
@@ -471,6 +488,9 @@ impl World {
             Shape::Box => self.sim.space_mut(zone).teleport_body(id, aabb),
         };
         self.rebuild_body_grid(zone);
+        if moved {
+            self.note_activity(zone, id);
+        }
         moved
     }
 
@@ -524,6 +544,9 @@ impl World {
             Shape::Box => self.sim.space_mut(zone).teleport_body(id, aabb),
         };
         self.rebuild_body_grid(zone);
+        if changed {
+            self.note_activity(zone, id);
+        }
         changed
     }
 }

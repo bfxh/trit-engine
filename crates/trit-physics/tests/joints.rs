@@ -376,6 +376,54 @@ fn hinge_limit_position_pass_pulls_a_deep_overshoot_back_to_the_stop() {
 }
 
 #[test]
+fn deep_hinge_limit_overshoot_does_not_inject_velocity_or_energy() {
+    let mut world = PhysicsWorld::new([0.0; 3]);
+    let post = world.add_fixed(Shape::cube(0.05), [0.0; 3]);
+    let arm = world.add_body(
+        BodyDesc::dynamic(Shape::cuboid([0.5, 0.1, 0.1]))
+            .at([0.0; 3])
+            .with_mass(1.0)
+            .with_rotation(Quat::from_axis_angle([0.0, 1.0, 0.0], -1.3)),
+    );
+    let joint = world
+        .add_joint_with(
+            post,
+            arm,
+            JointKind::hinge([0.0; 3], [0.0; 3], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]),
+            JointSettings {
+                limits: Some([-0.5, 0.5]),
+                ..JointSettings::default()
+            },
+        )
+        .expect("hinge");
+    assert!(world.kinetic_energy() < 1.0e-12);
+    for _ in 0..12 {
+        world.step(1.0 / 60.0);
+        assert!(
+            world.kinetic_energy() < 1.0e-9,
+            "deep limit projection injected kinetic energy: {}",
+            world.kinetic_energy()
+        );
+        let body = world.body(arm);
+        assert!(
+            body.linear_velocity().iter().all(|v| v.abs() < 1.0e-9),
+            "position-only limit projection must not inject linear velocity: {:?}",
+            body.linear_velocity()
+        );
+        assert!(
+            body.angular_velocity().iter().all(|w| w.abs() < 1.0e-9),
+            "limit stop must not keep a Baumgarte velocity bias: {:?}",
+            body.angular_velocity()
+        );
+    }
+    let angle = world.hinge_angle(joint).unwrap();
+    assert!(
+        (-0.5 - 2.0e-3..=0.5 + 2.0e-3).contains(&angle),
+        "deep overshoot should be projected back inside the stops: {angle}"
+    );
+}
+
+#[test]
 fn hinge_actuator_warm_start_keeps_a_motor_holding_without_sag() {
     let mut world = PhysicsWorld::new([0.0; 3]);
     let post = world.add_fixed(Shape::cube(0.05), [0.0; 3]);
@@ -838,5 +886,88 @@ fn hinge_antiparallel_axes_realign_without_singularity() {
     assert!(
         axis[1] > 0.9999,
         "anti-parallel hinge did not realign: {axis:?}"
+    );
+}
+
+#[test]
+fn hinge_cumulative_angle_keeps_counting_past_one_turn() {
+    let mut world = PhysicsWorld::new([0.0; 3]);
+    let post = world.add_fixed(Shape::cube(0.05), [0.0; 3]);
+    let rotor = world.add_body(BodyDesc::dynamic(Shape::cuboid([0.2, 0.1, 0.1])).with_mass(1.0));
+    let joint = world
+        .add_joint(
+            post,
+            rotor,
+            JointKind::hinge([0.0; 3], [0.0; 3], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]),
+        )
+        .expect("hinge");
+    world.body_mut(rotor).set_angular_velocity([0.0, 12.0, 0.0]);
+    let mut wrapped_max = 0.0f64;
+    for _ in 0..60 {
+        world.step(1.0 / 60.0);
+        let wrapped = world.hinge_angle(joint).unwrap();
+        wrapped_max = wrapped_max.max(wrapped.abs());
+    }
+    let cumulative = world.hinge_angle_cumulative(joint).unwrap();
+    assert!(
+        cumulative > std::f64::consts::TAU + 1.5,
+        "cumulative angle should pass one turn: {cumulative}"
+    );
+    assert!(
+        wrapped_max <= std::f64::consts::PI + 1.0e-6,
+        "wrapped query stays in [-π, π]: {wrapped_max}"
+    );
+    // Selecting a different turn moves only the cumulative branch.
+    assert!(world.set_joint_angle(joint, cumulative + std::f64::consts::TAU));
+    let shifted = world.hinge_angle_cumulative(joint).unwrap();
+    assert!(
+        (shifted - (cumulative + std::f64::consts::TAU)).abs() < 1.0e-6,
+        "set_joint_angle selects turn k: {shifted}"
+    );
+    assert!(!world.set_joint_angle(joint, f64::NAN));
+}
+
+#[test]
+fn hinge_limits_beyond_pi_hold_the_cumulative_angle() {
+    let mut world = PhysicsWorld::new([0.0; 3]);
+    let post = world.add_fixed(Shape::cube(0.05), [0.0; 3]);
+    let rotor = world.add_body(BodyDesc::dynamic(Shape::cuboid([0.2, 0.1, 0.1])).with_mass(1.0));
+    let settings = JointSettings {
+        limits: Some([5.0, 7.0]),
+        ..JointSettings::default()
+    };
+    let joint = world
+        .add_joint_with(
+            post,
+            rotor,
+            JointKind::hinge([0.0; 3], [0.0; 3], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]),
+            settings,
+        )
+        .expect("hinge");
+    let wrapped = 5.0 - std::f64::consts::TAU;
+    world
+        .body_mut(rotor)
+        .set_rotation(Quat::from_axis_angle([0.0, 1.0, 0.0], wrapped));
+    assert!(world.set_joint_angle(joint, 5.0));
+    assert!((world.hinge_angle_cumulative(joint).unwrap() - 5.0).abs() < 1.0e-6);
+    world.body_mut(rotor).set_angular_velocity([0.0, 6.0, 0.0]);
+    let mut max_seen = f64::MIN;
+    for _ in 0..180 {
+        world.step(1.0 / 60.0);
+        let angle = world.hinge_angle_cumulative(joint).unwrap();
+        max_seen = max_seen.max(angle);
+        assert!(
+            angle <= 7.15,
+            "upper stop at 7 rad must hold a cumulative-angle hinge: {angle}"
+        );
+    }
+    let end = world.hinge_angle_cumulative(joint).unwrap();
+    assert!(
+        (6.95..=7.05).contains(&end) || (5.0..=7.05).contains(&end),
+        "hinge should rest on or inside the beyond-π range: {end}"
+    );
+    assert!(
+        max_seen > 6.5,
+        "the hinge must turn past π before the upper stop catches it: {max_seen}"
     );
 }

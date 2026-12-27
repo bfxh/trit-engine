@@ -116,6 +116,7 @@ const CORDIC_ATAN_URAD: [i64; 20] = [
 ];
 /// `π` in microradians, rounded to the nearest integer.
 const PI_URAD: i128 = 3_141_593;
+const TWO_PI_URAD: i128 = 6_283_186;
 
 /// A hinge motor in the integer authority layer.
 ///
@@ -289,6 +290,10 @@ pub struct WorldJoint {
     pub kind: JointKind,
     /// Break threshold and connected-body collision filter.
     pub settings: WorldJointSettings,
+    /// Cumulative relative hinge angle in microradians (unwrapped about the
+    /// hinge axis, so it may exceed `[-π, π]`). Always `0` on non-hinge
+    /// joints. Used by hinge limits so stops can sit beyond one turn.
+    pub angle_urad: i64,
 }
 
 impl World {
@@ -317,9 +322,13 @@ impl World {
             return None;
         }
         let source = self.zones.iter().find(|candidate| candidate.id == zone)?;
-        if source.body(a).is_none() || source.body(b).is_none() {
-            return None;
-        }
+        let body_a = *source.body(a)?;
+        let body_b = *source.body(b)?;
+        let initial_angle = if matches!(kind, JointKind::Hinge { .. }) {
+            hinge_angle_of_bodies(&body_a, &body_b, &kind).unwrap_or(0)
+        } else {
+            0
+        };
         let id = self.next_joint;
         self.next_joint = self.next_joint.saturating_add(1);
         self.joints.push(WorldJoint {
@@ -329,7 +338,10 @@ impl World {
             b,
             kind,
             settings,
+            angle_urad: initial_angle,
         });
+        self.wake_body_island(zone, a);
+        self.wake_body_island(zone, b);
         Some(id)
     }
 
@@ -339,10 +351,19 @@ impl World {
         if !settings.is_valid() {
             return false;
         }
-        match self.joints.iter_mut().find(|joint| joint.id == id) {
-            Some(joint) => {
+        let target = self
+            .joints
+            .iter_mut()
+            .find(|joint| joint.id == id)
+            .map(|joint| {
                 joint.settings = settings;
+                (joint.zone, joint.a, joint.b)
+            });
+        match target {
+            Some((zone, a, b)) => {
                 self.joint_warm.remove(&id);
+                self.wake_body_island(zone, a);
+                self.wake_body_island(zone, b);
                 true
             }
             None => false,
@@ -350,15 +371,60 @@ impl World {
     }
 
     /// Replaces an existing joint's parameters. `false` for a missing id or an
-    /// out-of-domain `kind`.
+    /// out-of-domain `kind`. A hinge's cumulative angle is reset to the
+    /// current wrapped pose of the new hinge frame; non-hinge joints reset the
+    /// stored angle to `0`.
     pub fn set_joint(&mut self, id: u64, kind: JointKind) -> bool {
         if !kind.is_valid() {
             return false;
         }
+        let Some((zone, a, b)) = self
+            .joints
+            .iter()
+            .find(|joint| joint.id == id)
+            .map(|joint| (joint.zone, joint.a, joint.b))
+        else {
+            return false;
+        };
+        let angle = if matches!(kind, JointKind::Hinge { .. }) {
+            self.joint_bodies(zone, a, b)
+                .and_then(|[body_a, body_b]| hinge_angle_of_bodies(&body_a, &body_b, &kind))
+                .unwrap_or(0)
+        } else {
+            0
+        };
         match self.joints.iter_mut().find(|joint| joint.id == id) {
             Some(joint) => {
                 joint.kind = kind;
+                joint.angle_urad = angle;
                 self.joint_warm.remove(&id);
+                self.wake_body_island(zone, a);
+                self.wake_body_island(zone, b);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Sets a hinge's cumulative relative angle in microradians and clears its
+    /// warm cache. Returns `false` for a missing or non-hinge joint. The next
+    /// tick unwraps the measured body pose relative to this value, so setting
+    /// it to `wrapped + k·2π` selects turn `k`.
+    pub fn set_joint_angle(&mut self, id: u64, angle_urad: i64) -> bool {
+        let target = self
+            .joints
+            .iter_mut()
+            .find(|joint| joint.id == id)
+            .filter(|joint| matches!(joint.kind, JointKind::Hinge { .. }))
+            .map(|joint| {
+                joint.angle_urad = angle_urad;
+                (joint.zone, joint.a, joint.b)
+            });
+        match target {
+            Some((zone, a, b)) => {
+                self.joint_warm.remove(&id);
+                self.wake_body_island(zone, a);
+                self.wake_body_island(zone, b);
                 true
             }
             None => false,
@@ -389,13 +455,40 @@ impl World {
         self.joints.iter().find(|joint| joint.id == id)
     }
 
-    /// Relative hinge angle of body `b` with respect to body `a` about `a`'s
-    /// hinge axis, in microradians in `[-π, π]`. `None` for a missing or
-    /// non-hinge joint, a missing body, or a degenerate axis.
+    /// Cumulative relative hinge angle of body `b` with respect to body `a`
+    /// about `a`'s hinge axis, in microradians. The wrapped `[-π, π]` pose is
+    /// unwrapped to the branch closest to the stored cumulative angle, so a
+    /// hinge that has turned past a full revolution reports angles outside
+    /// `[-π, π]`. `None` for a missing or non-hinge joint, a missing body, or a
+    /// degenerate axis.
     pub fn hinge_angle_urad(&self, id: u64) -> Option<i64> {
         let joint = self.joint(id)?;
+        if !matches!(joint.kind, JointKind::Hinge { .. }) {
+            return None;
+        }
         let [a, b] = self.joint_bodies(joint.zone, joint.a, joint.b)?;
-        hinge_angle_of_bodies(&a, &b, &joint.kind)
+        let wrapped = hinge_angle_of_bodies(&a, &b, &joint.kind)?;
+        Some(unwrap_angle_urad(wrapped, joint.angle_urad))
+    }
+
+    /// Re-anchors a hinge's stored cumulative angle to the current wrapped
+    /// body pose (nearest turn). Called at the start and end of every hinge
+    /// solve so teleports/rotations between ticks and the split position pass
+    /// keep the cumulative angle in sync without ever jumping a full turn.
+    fn refresh_hinge_angle(&mut self, id: u64) -> Option<i64> {
+        let (zone, a, b, kind, reference) = self
+            .joints
+            .iter()
+            .find(|joint| joint.id == id)
+            .filter(|joint| matches!(joint.kind, JointKind::Hinge { .. }))
+            .map(|joint| (joint.zone, joint.a, joint.b, joint.kind, joint.angle_urad))?;
+        let [body_a, body_b] = self.joint_bodies(zone, a, b)?;
+        let wrapped = hinge_angle_of_bodies(&body_a, &body_b, &kind)?;
+        let updated = unwrap_angle_urad(wrapped, reference);
+        if let Some(joint) = self.joints.iter_mut().find(|joint| joint.id == id) {
+            joint.angle_urad = updated;
+        }
+        Some(updated)
     }
 
     /// Number of joints in the world.
@@ -526,6 +619,11 @@ impl World {
             if stiffness_n_m == 0 && damping_ns_m == 0 {
                 continue;
             }
+            if self.joint_endpoint_inactive(joint.zone, joint.a)
+                && self.joint_endpoint_inactive(joint.zone, joint.b)
+            {
+                continue;
+            }
             let Some([a, b]) = self.joint_bodies(joint.zone, joint.a, joint.b) else {
                 continue;
             };
@@ -632,6 +730,13 @@ impl World {
         let Some(frame0) = hinge_frame(&a0, &b0, &joint.kind) else {
             return false;
         };
+        // Re-anchor the stored cumulative angle to the pose entering this
+        // tick, then unwrap every limit read to that branch. A stop beyond
+        // `[-π, π]` (or a hinge that has turned past a full turn) is compared
+        // against the cumulative angle, not the wrapped one.
+        let current_angle = self
+            .refresh_hinge_angle(joint.id)
+            .unwrap_or(joint.angle_urad);
         let (anchor_a, anchor_b) = joint.kind.anchors_mm();
 
         if dt_ns > 0 {
@@ -675,11 +780,10 @@ impl World {
         let (_, axis_arm_b) = world_anchor(&b0, anchor_b);
         let k_axis = angular_axis_inv_scaled_at_point(&a0, axis_arm_a, axis)
             + angular_axis_inv_scaled_at_point(&b0, axis_arm_b, axis);
-        let angle = i128::from(frame0.angle_urad);
-        let limit_bias = |penetration: i128| -> i128 {
-            (penetration * NS_PER_S / (BAUMGARTE_DEN * i128::from(dt_ns) * 1_000))
-                .min(MAX_ANGULAR_BIAS_MRAD_S)
-        };
+        let angle = i128::from(unwrap_angle_urad(frame0.angle_urad, current_angle));
+        // Limits are velocity-only rows: the split position projection above
+        // (and in the next tick) removes the penetration without injecting a
+        // Baumgarte velocity that would add energy to a resting stop.
         let motor_cap = joint.settings.motor.map_or(0, |motor| {
             i128::from(motor.max_torque_mnm) * i128::from(dt_ns) / 1_000_000
         });
@@ -854,8 +958,7 @@ impl World {
                                 return false;
                             };
                             let w_rel = hinge_relative_spin(&a_now, &b_now, axis);
-                            let raw =
-                                ((limit_bias(lower_penetration) - w_rel) * Q30 / k_axis).max(0);
+                            let raw = ((-w_rel) * Q30 / k_axis).max(0);
                             let new_total = (lower_total + raw).max(0);
                             let delta = new_total - lower_total;
                             if delta != 0 {
@@ -884,8 +987,7 @@ impl World {
                                 return false;
                             };
                             let w_rel = hinge_relative_spin(&a_now, &b_now, axis);
-                            let raw =
-                                (-(w_rel + limit_bias(upper_penetration)) * Q30 / k_axis).min(0);
+                            let raw = (-w_rel * Q30 / k_axis).min(0);
                             let new_total = (upper_total + raw).min(0);
                             let delta = new_total - upper_total;
                             if delta != 0 {
@@ -966,7 +1068,7 @@ impl World {
             if self.correct_hinge_alignment_position(joint) {
                 sweep = true;
             }
-            if self.correct_hinge_limits_position(joint) {
+            if self.correct_hinge_limits_position(joint, current_angle) {
                 sweep = true;
             }
             if !sweep {
@@ -977,6 +1079,10 @@ impl World {
         if moved {
             touched.insert(joint.zone);
         }
+        // Store the post-projection cumulative angle so limits and the public
+        // `hinge_angle_urad` report the branch the split pass left the hinge
+        // on, not the pre-correction wrapped pose.
+        self.refresh_hinge_angle(joint.id);
         false
     }
 
@@ -1063,7 +1169,7 @@ impl World {
     /// above the upper stop). Like the alignment split pass it changes neither
     /// velocities nor the break budget, so a hard stop does not inject bounce
     /// velocity.
-    fn correct_hinge_limits_position(&mut self, joint: &WorldJoint) -> bool {
+    fn correct_hinge_limits_position(&mut self, joint: &WorldJoint, angle_reference: i64) -> bool {
         let Some([min, max]) = joint.settings.limits_urad else {
             return false;
         };
@@ -1076,7 +1182,7 @@ impl World {
         let Some(frame) = hinge_frame(&a, &b, &joint.kind) else {
             return false;
         };
-        let angle = i128::from(frame.angle_urad);
+        let angle = i128::from(unwrap_angle_urad(frame.angle_urad, angle_reference));
         let desired = if angle < i128::from(min) {
             i128::from(min) - angle
         } else if angle > i128::from(max) {
@@ -1346,6 +1452,11 @@ impl World {
             if matches!(joint.kind, JointKind::Spring { .. }) {
                 continue;
             }
+            if self.joint_endpoint_inactive(joint.zone, joint.a)
+                && self.joint_endpoint_inactive(joint.zone, joint.b)
+            {
+                continue;
+            }
             if matches!(joint.kind, JointKind::Hinge { .. }) {
                 let mut load_scaled = 0i128;
                 if self.solve_hinge_constraints(joint, dt_ns, &mut load_scaled, &mut touched) {
@@ -1456,7 +1567,11 @@ fn point_velocity(body: &crate::Body, arm: [i128; 3]) -> [i128; 3] {
 
 /// Effective inverse mass at a point anchor along a Q30 unit axis, scaled by
 /// Q30 (`1/kg · Q30`): `Q30/m + (r × t)ᵀ I⁻¹ (r × t) · Q30`.
-fn point_axis_inv_scaled(body: &crate::Body, arm: [i128; 3], axis_q30: [i128; 3]) -> i128 {
+pub(crate) fn point_axis_inv_scaled(
+    body: &crate::Body,
+    arm: [i128; 3],
+    axis_q30: [i128; 3],
+) -> i128 {
     let mut k = if body.mass > 0 {
         Q30 / i128::from(body.mass)
     } else {
@@ -1552,7 +1667,7 @@ fn normalize_axis_micro(axis: [i64; 3]) -> Option<[i128; 3]> {
 }
 
 /// The deterministic tangent basis `trit-physics` derives from a hinge axis.
-fn tangent_basis_q30(axis: [i128; 3]) -> [[i128; 3]; 2] {
+pub(crate) fn tangent_basis_q30(axis: [i128; 3]) -> [[i128; 3]; 2] {
     let helper = if axis[0].abs() * 1000 > 577 * Q30 {
         [0, Q30, 0]
     } else {
@@ -1591,8 +1706,26 @@ fn hinge_frame(a: &crate::Body, b: &crate::Body, kind: &JointKind) -> Option<Hin
     })
 }
 
-fn hinge_angle_of_bodies(a: &crate::Body, b: &crate::Body, kind: &JointKind) -> Option<i64> {
+pub(crate) fn hinge_angle_of_bodies(
+    a: &crate::Body,
+    b: &crate::Body,
+    kind: &JointKind,
+) -> Option<i64> {
     hinge_frame(a, b, kind).map(|frame| frame.angle_urad)
+}
+
+/// Unwraps a wrapped `[-π, π]` hinge angle to the `2π` branch closest to
+/// `reference`. Exact half-turn ties round away from zero.
+pub(crate) fn unwrap_angle_urad(wrapped: i64, reference: i64) -> i64 {
+    let diff = i128::from(reference) - i128::from(wrapped);
+    let half = TWO_PI_URAD / 2;
+    let turns = if diff >= 0 {
+        (diff + half) / TWO_PI_URAD
+    } else {
+        -((-diff + half) / TWO_PI_URAD)
+    };
+    (i128::from(wrapped) + turns * TWO_PI_URAD).clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+        as i64
 }
 
 fn hinge_relative_spin(a: &crate::Body, b: &crate::Body, axis: [i128; 3]) -> i128 {
@@ -1665,7 +1798,7 @@ fn budget_angular_impulse(
 }
 
 /// Largest integer `r` with `r * r <= n`; `0` for `n <= 0`.
-fn isqrt(n: i128) -> i128 {
+pub(crate) fn isqrt(n: i128) -> i128 {
     if n <= 0 {
         return 0;
     }

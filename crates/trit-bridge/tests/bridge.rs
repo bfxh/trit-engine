@@ -560,9 +560,72 @@ fn import_zone_brings_joints_into_physics() {
         b: 123_456,
         kind: rod,
         settings: trit_world::WorldJointSettings::default(),
+        angle_urad: 0,
     };
     assert!(trit_bridge::import_joint(&mut physics, &imported.bodies, &stray).is_none());
     assert_eq!(physics.joint_count(), 1);
+}
+
+#[test]
+fn cumulative_hinge_angle_maps_between_world_and_physics() {
+    use trit_bridge::{
+        export_joint_angle_to_world, export_zone_joints, joint_angle_from_physics,
+        joint_angle_to_physics,
+    };
+    use trit_world::JointKind as WorldJoint;
+
+    assert_eq!(joint_angle_to_physics(1_500_000), 1.5);
+    assert_eq!(joint_angle_from_physics(-1.5), -1_500_000);
+    assert_eq!(joint_angle_from_physics(f64::NAN), 0);
+
+    let mut world = World::new(2_000);
+    let post = world.spawn(1, cube([0, 1_000, 0], [100, 100, 100]), [0; 3], 0);
+    let arm = world.spawn(1, cube([800, 1_000, 0], [100, 100, 100]), [0; 3], 1);
+    let hinge = WorldJoint::Hinge {
+        anchor_a_mm: [0; 3],
+        anchor_b_mm: [-800, 0, 0],
+        axis_a_micro: [0, 1_000_000, 0],
+        axis_b_micro: [0, 1_000_000, 0],
+    };
+    let world_joint = world.add_joint(1, post, arm, hinge).expect("hinge");
+    // Bodies stay on wrapped 0; select turn 1 (2π).
+    assert!(world.set_joint_angle(world_joint, 6_283_186));
+    let mut physics = PhysicsWorld::new([0.0; 3]);
+    let imported = import_zone(&mut physics, &world, 1);
+    assert_eq!(imported.joints.len(), 1);
+    let (imported_world_id, handle) = imported.joints[0];
+    assert_eq!(imported_world_id, world_joint);
+    let carried = physics.hinge_angle_cumulative(handle).expect("hinge angle");
+    assert!(
+        (carried - std::f64::consts::TAU).abs() < 1.0e-4,
+        "import carries the selected turn: {carried}"
+    );
+
+    // Rotate physics body B by 0.5 rad and declare turn 1 + 0.5 rad; the
+    // export writes the full cumulative angle back, not just 0.5.
+    physics
+        .body_mut(imported.bodies[1].1)
+        .set_rotation(Quat::from_axis_angle([0.0, 1.0, 0.0], 0.5));
+    assert!(physics.set_joint_angle(handle, std::f64::consts::TAU + 0.5));
+    assert!(export_joint_angle_to_world(
+        &mut world,
+        world_joint,
+        &physics,
+        handle
+    ));
+    let exported = world.joint(world_joint).expect("world joint").angle_urad;
+    let expected = ((std::f64::consts::TAU + 0.5) * 1_000_000.0).round() as i64;
+    assert!(
+        (exported - expected).abs() <= 50,
+        "export carries cumulative angle: {exported} vs {expected}"
+    );
+    assert_eq!(
+        export_zone_joints(&mut world, &imported.joints, &physics),
+        1
+    );
+    assert!(!export_joint_angle_to_world(
+        &mut world, 99, &physics, handle
+    ));
 }
 
 #[test]

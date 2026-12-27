@@ -110,6 +110,10 @@ impl World {
             joints: Vec::new(),
             next_joint: 1,
             joint_warm: std::collections::BTreeMap::new(),
+            obb_warm: std::collections::BTreeMap::new(),
+            sleep_enabled: false,
+            sleeping: std::collections::BTreeSet::new(),
+            sleep_idle: std::collections::BTreeMap::new(),
         }
     }
 

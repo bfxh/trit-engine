@@ -8,3 +8,5 @@ mod solver_sphere;
 mod solver_spin;
 mod solver_static;
 mod solver_step;
+
+pub(crate) use solver_obb::ObbWarmContact;

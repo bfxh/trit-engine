@@ -92,6 +92,11 @@
   - 限位 warm-start 释放：`releaseLimit`、`warm_limit_kept_when_penetrating`、`warm_limit_released_when_clear` 说明缓存单边冲量只在停止位仍被穿透时重放，限位解除即归零。
   - 未建模：Q30 整数限位换算、`correct_hinge_limits_position` 的整数截断、禁用 `warm_start` 的缓存清空路径、断裂预算、`axis_ok` 轴变化失效与锚点/对齐 sweep 耦合（由 Rust 单测与跨层 parity 覆盖）。
 
+- 铰链累计角与零偏置限位内核（第 126 轮，`TritEngine/JointKernel.lean`，对应 `trit-world/src/joints.rs` 的 `unwrap_angle_urad` / `solve_hinge_constraints` 与 `trit-physics/src/joint.rs` 的 `unwrap_hinge_angle` / 限位速度行）：
+  - 累计角提升：`liftAngle` 把 wrapped 读数加整数个周期（Rust 中为 `2π`）；`lift_one_turn_shift` 说明多计一圈恰好多一个周期，`lift_wrap_plus_period` 说明读数向回绕一个周期可由少计一圈抵消（累计角与表示无关），`lift_recovers_reading_one_turn_below` 说明绕到 `target − 2π` 的读数抬升一圈后恢复为真正的累计角 `target`（超 `π` 限位不再误判）。
+  - 零偏置限位速度不等式：`lower_limit_zero_bias_no_impulse_at_rest`、`lower_limit_zero_bias_no_impulse_when_separating`、`upper_limit_zero_bias_no_impulse_when_separating` 说明静止或已在分离方向的物体不会收到限位冲量；`lower_limit_zero_bias_stops_approach`、`upper_limit_zero_bias_stops_approach` 说明仅把接近速度精确压到 0，不再留下 Baumgarte `±bias` 速度；`zero_bias_deep_overshoot_lands_without_velocity` 把两者与第 125 轮 split 位置投影合成：静止深穿透首 tick 不注入速度，位置投影一步落到停止位。
+  - 未建模：trit-world 整数解缠的 `i128` 最近 `2π` 取整与半圈远离零 tie、限位方向 `Q30` 换算截断与 `i64` 饱和、`trit-physics` `f64` 位置修正系数（由 Rust 单测与跨层 parity 覆盖）。
+
 以上定理都在各自文件末尾 `#print axioms` 自检，只依赖 `propext` / `Classical.choice` / `Quot.sound`（或零公理），没有 `sorry`。
 
 ## 未验证

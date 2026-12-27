@@ -67,6 +67,7 @@ impl World {
         self.sim
             .space_mut(zone)
             .add_static_capsule_id_filtered(id, center, capsule, layer, mask);
+        self.wake_zone(zone);
         id
     }
 
@@ -96,6 +97,7 @@ impl World {
         // test caught: the body sailed through at 3.4 m.
         self.sim.space_mut(zone).add_static_id(id, aabb);
         self.sim.space_mut(zone).set_static_filter(id, layer, mask);
+        self.wake_zone(zone);
         id
     }
 
@@ -200,6 +202,7 @@ impl World {
         self.static_assets.remove(&id);
         self.static_rolling_grips.remove(&id);
         self.static_prev.remove(&id);
+        self.wake_zone(zone);
         true
     }
 
@@ -265,6 +268,7 @@ impl World {
         self.static_prev.remove(&id);
         self.pending_sweeps.extend(sweeps);
         self.sim.space_mut(zone).set_static_aabb(id, new_aabb);
+        self.wake_zone(zone);
         true
     }
 

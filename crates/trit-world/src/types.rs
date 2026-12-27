@@ -124,6 +124,16 @@ pub struct World {
     /// Runtime solver state only: never serialized, dropped when a joint is
     /// removed or edited.
     pub(super) joint_warm: std::collections::BTreeMap<u64, crate::joints::JointWarmState>,
+    /// Warm-start impulses for OBB contacts, keyed by `(zone, body_a, body_b)`
+    /// (a static wall uses body id 0 for `a`). Runtime solver state only.
+    pub(super) obb_warm:
+        std::collections::BTreeMap<(u64, u64, u64), crate::world_solver::ObbWarmContact>,
+    /// Whether low-speed bodies are allowed to fall asleep (opt-in, off by default).
+    pub(super) sleep_enabled: bool,
+    /// Bodies currently asleep, keyed by `(zone, body_id)`. Runtime state only.
+    pub(super) sleeping: std::collections::BTreeSet<(u64, u64)>,
+    /// Consecutive low-speed ticks per body, keyed by `(zone, body_id)`. Runtime state only.
+    pub(super) sleep_idle: std::collections::BTreeMap<(u64, u64), u32>,
 }
 
 /// One scene: statics, bodies, broad phase.

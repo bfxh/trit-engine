@@ -467,7 +467,7 @@ fn joint_solver_is_bit_deterministic() {
 
 #[test]
 fn scene_text_v15_round_trips_every_joint_kind() {
-    assert_eq!(SCENE_VERSION, 16);
+    assert_eq!(SCENE_VERSION, 17);
     let mut world = World::new(2_000);
     let a = spawn_sphere(&mut world, 1, [0, 2_000, 0], 0);
     let b = spawn_sphere(&mut world, 1, [1_000, 2_000, 0], 1);
@@ -512,14 +512,14 @@ fn scene_text_v15_round_trips_every_joint_kind() {
         )
         .unwrap();
     let text = world.to_scene_text();
-    assert!(text.starts_with("trit-world 16\n"), "{text}");
+    assert!(text.starts_with("trit-world 17\n"), "{text}");
     assert!(text.contains("next 4 1 1 1 4\n"), "{text}");
     assert!(
         text.contains("joint 1 1 1 2 distance 1 2 3 -4 -5 -6 1000\n"),
         "{text}"
     );
     assert!(
-        text.contains("joint 2 1 2 3 hinge 4 0 0 -4 0 0 0 1000000 0 0 0 1000000\n"),
+        text.contains("joint 2 1 2 3 hinge 4 0 0 -4 0 0 0 1000000 0 0 0 1000000 angle:0\n"),
         "{text}"
     );
     assert!(
@@ -553,7 +553,7 @@ body 1 1 100 100 100 0 1000 0 0 1000 0 0 0 0 1 1 65535 0 0 box spin:0:0:0 quat:0
     let world = World::from_scene_text(text).expect("v12 still loads");
     assert!(world.joints().is_empty());
     let upgraded = world.to_scene_text();
-    assert!(upgraded.starts_with("trit-world 16\n"), "{upgraded}");
+    assert!(upgraded.starts_with("trit-world 17\n"), "{upgraded}");
     assert!(upgraded.contains("next 2 1 1 1 1\n"), "{upgraded}");
 }
 
@@ -1073,11 +1073,11 @@ fn scene_text_v16_round_trips_joint_settings_and_rejects_bad_tokens() {
         )
         .unwrap();
     let text = world.to_scene_text();
-    assert!(text.starts_with("trit-world 16\n"), "{text}");
+    assert!(text.starts_with("trit-world 17\n"), "{text}");
     assert!(text.contains("break:1234 collide:1\n"), "{text}");
     assert!(
         text.contains(
-            "hinge 0 0 0 0 0 0 0 1000000 0 0 1000000 0 collide:1 limits:-1000:2000 motor:1500:2500\n"
+            "hinge 0 0 0 0 0 0 0 1000000 0 0 1000000 0 collide:1 limits:-1000:2000 motor:1500:2500 angle:0\n"
         ),
         "{text}"
     );
@@ -1111,7 +1111,7 @@ joint 1 1 1 2 distance 0 0 0 0 0 0 2000 break:50 collide:1\nend\n";
         }
     );
 
-    let base = "trit-world 16\ncell_mm 2000\nticks 0\nnext 3 1 1 1 2\nzone 1\n\
+    let base = "trit-world 17\ncell_mm 2000\nticks 0\nnext 3 1 1 1 2\nzone 1\n\
 body 1 1 100 100 100 0 1000 0 0 1000 0 0 0 0 1 1 65535 0 0 box spin:0:0:0 quat:0:0:0:1073741824\n\
 body 1 2 100 100 100 2000 1000 0 2000 1000 0 0 0 0 1 1 65535 0 0 box spin:0:0:0 quat:0:0:0:1073741824\n\
 {joint}end\n";
@@ -1482,6 +1482,65 @@ fn hinge_limit_position_projection_pulls_a_deep_overshoot_back_to_the_stop() {
 }
 
 #[test]
+fn deep_hinge_limit_overshoot_does_not_inject_velocity_or_energy() {
+    let (mut world, id, door) = hinged_door(WorldJointSettings {
+        limits_urad: Some([-50_000, 50_000]),
+        motor: None,
+        break_impulse: None,
+        collide_connected: false,
+    });
+    // Start 0.9 rad past the lower stop: pure position error, zero velocity.
+    let half = -0.5_f64;
+    let scale = (1i64 << 30) as f64;
+    let s = (half.sin() * scale).round() as i32;
+    let w = (half.cos() * scale).round() as i32;
+    assert!(world.set_body_orientation_q30(1, door, [0, s, 0, w]));
+    let before = world.hinge_angle_urad(id).expect("hinge angle");
+    assert!(
+        before < -850_000,
+        "setup should be deep past the stop: {before}"
+    );
+    assert_eq!(
+        world
+            .zone(1)
+            .unwrap()
+            .body(door)
+            .unwrap()
+            .angular_velocity_mrad_s,
+        [0; 3]
+    );
+
+    world.tick(DT);
+    let after = world.hinge_angle_urad(id).expect("hinge angle");
+    let body = *world.zone(1).unwrap().body(door).unwrap();
+    assert!(
+        (-51_000..=51_000).contains(&after),
+        "the position pass pulls the door back to the stop: {after}"
+    );
+    // The removed Baumgarte velocity bias means a position-only correction
+    // does not leave spin behind. Any residual would inject energy every tick
+    // the door remains past the stop.
+    assert_eq!(
+        body.angular_velocity_mrad_s, [0; 3],
+        "deep limit position correction must not inject angular velocity"
+    );
+    assert_eq!(body.velocity_mm_s, [0; 3], "no linear velocity injected");
+    let energy = world
+        .zone(1)
+        .unwrap()
+        .bodies()
+        .iter()
+        .map(|body| {
+            let v = body.velocity_mm_s;
+            let w_spin = body.angular_velocity_mrad_s;
+            (v.iter().map(|x| x * x).sum::<i64>() + w_spin.iter().map(|x| x * x).sum::<i64>())
+                as i128
+        })
+        .sum::<i128>();
+    assert_eq!(energy, 0, "no kinetic energy injected by the limit stop");
+}
+
+#[test]
 fn hinge_limits_stop_rotation_and_push_back_inside_the_range() {
     let (mut unconstrained, _, _unconstrained_door) = hinged_door(WorldJointSettings {
         limits_urad: None,
@@ -1771,4 +1830,162 @@ fn hinge_antiparallel_axes_recover_to_alignment() {
             "hinge drifted at tick {tick}: {c:?}"
         );
     }
+}
+
+#[test]
+fn hinge_cumulative_angle_keeps_counting_past_one_turn() {
+    let (mut world, id, _door) = hinged_door(WorldJointSettings {
+        limits_urad: None,
+        motor: Some(trit_world::WorldJointMotor {
+            target_velocity_mrad_s: 1_000,
+            max_torque_mnm: 1_000,
+        }),
+        break_impulse: None,
+        collide_connected: false,
+    });
+    assert_eq!(world.hinge_angle_urad(id), Some(0));
+    let mut previous = 0i64;
+    for tick in 0..600 {
+        world.tick(DT);
+        let angle = world.hinge_angle_urad(id).expect("hinge angle");
+        assert!(
+            angle + 50_000 >= previous,
+            "cumulative angle jumped backwards at tick {tick}: {previous} -> {angle}"
+        );
+        previous = angle;
+    }
+    let end = world.hinge_angle_urad(id).expect("hinge angle");
+    assert!(
+        end > 6_500_000 && end < 11_000_000,
+        "motor should carry the cumulative angle past 2π (wrapped query would stay in ±π): {end}"
+    );
+    // Selecting another branch with the setter moves the reported cumulative
+    // angle by whole turns without moving the bodies.
+    assert!(world.set_joint_angle(id, end + 2 * 6_283_186));
+    let shifted = world.hinge_angle_urad(id).expect("hinge angle");
+    assert!(
+        (shifted - (end + 2 * 6_283_186)).abs() <= 2,
+        "set_joint_angle selects turn k: {shifted}"
+    );
+}
+
+#[test]
+fn hinge_limits_beyond_pi_hold_the_cumulative_angle() {
+    let (mut world, id, door) = hinged_door(WorldJointSettings {
+        limits_urad: Some([5_000_000, 7_000_000]),
+        motor: Some(trit_world::WorldJointMotor {
+            target_velocity_mrad_s: 1_000,
+            max_torque_mnm: 100_000,
+        }),
+        break_impulse: None,
+        collide_connected: false,
+    });
+    // Place the door on the wrapped equivalent of 5 rad (-1.283 rad) and
+    // select turn 1 so the lower stop starts exactly at the pose.
+    let wrapped = (5_000_000 - 6_283_186) as f64 / 1_000_000.0;
+    let half = wrapped / 2.0;
+    let scale = (1i64 << 30) as f64;
+    let s = (half.sin() * scale).round() as i32;
+    let w = (half.cos() * scale).round() as i32;
+    assert!(world.set_body_orientation_q30(1, door, [0, s, 0, w]));
+    assert!(world.set_joint_angle(id, 5_000_000));
+    assert!(
+        (world.hinge_angle_urad(id).expect("angle") - 5_000_000).abs() <= 3_000,
+        "setup selects the 5 rad branch"
+    );
+    let mut max_seen = i64::MIN;
+    for tick in 0..600 {
+        world.tick(DT);
+        let angle = world.hinge_angle_urad(id).expect("hinge angle");
+        max_seen = max_seen.max(angle);
+        assert!(
+            angle <= 7_300_000,
+            "upper stop at 7 rad must hold a cumulative-angle hinge at tick {tick}: {angle}"
+        );
+    }
+    let end = world.hinge_angle_urad(id).expect("hinge angle");
+    assert!(
+        (6_500_000..=7_050_000).contains(&end),
+        "motor should settle against the beyond-π upper stop near 7 rad: {end}"
+    );
+    assert!(
+        max_seen >= 6_500_000,
+        "limit must let the hinge turn past π before stopping: max={max_seen}"
+    );
+    assert!(world.joint(id).is_some(), "unbroken beyond-π hinge stays");
+}
+
+#[test]
+fn hinge_cumulative_angle_round_trips_scene_v17_and_v16_falls_back_to_pose() {
+    let (mut world, id, door) = hinged_door(WorldJointSettings {
+        limits_urad: Some([5_000_000, 7_000_000]),
+        motor: None,
+        break_impulse: None,
+        collide_connected: false,
+    });
+    let target = 7_500_000i64;
+    // Pose the door at the wrapped equivalent of 7.5 rad, then declare turn 1.
+    let wrapped = (target - 6_283_186) as f64 / 1_000_000.0;
+    let half = wrapped / 2.0;
+    let scale = (1i64 << 30) as f64;
+    let s = (half.sin() * scale).round() as i32;
+    let w = (half.cos() * scale).round() as i32;
+    assert!(world.set_body_orientation_q30(1, door, [0, s, 0, w]));
+    assert!(world.set_joint_angle(id, target));
+    assert!(
+        (world.hinge_angle_urad(id).expect("angle") - target).abs() <= 3_000,
+        "setup selects the 7.5 rad branch"
+    );
+    let text = world.to_scene_text();
+    assert!(text.starts_with("trit-world 17\n"), "{text}");
+    let joint_line = text
+        .lines()
+        .find(|line| line.starts_with("joint "))
+        .expect("hinge joint record");
+    let encoded_angle: i64 = joint_line
+        .split("angle:")
+        .nth(1)
+        .and_then(|tail| tail.split_whitespace().next())
+        .and_then(|token| token.parse().ok())
+        .expect("v17 hinge record carries `angle:`");
+    assert!(
+        (encoded_angle - target).abs() <= 3_000,
+        "v17 hinge record carries the explicit cumulative angle: {encoded_angle}"
+    );
+    let loaded = World::from_scene_text(&text).expect("v17 loads");
+    let loaded_joint = loaded.joint(id).expect("loaded hinge");
+    assert_eq!(loaded_joint.kind, world.joint(id).unwrap().kind);
+    assert_eq!(loaded_joint.settings, world.joint(id).unwrap().settings);
+    assert!(
+        (loaded_joint.angle_urad - encoded_angle).abs() <= 2,
+        "stored angle round-trips: {} vs {encoded_angle}",
+        loaded_joint.angle_urad
+    );
+    assert!(
+        (loaded.hinge_angle_urad(id).expect("angle") - target).abs() <= 3_000,
+        "saved cumulative angle survives reload"
+    );
+
+    // A v16 save has no `angle:` token: its hinge starts on the branch nearest
+    // the current wrapped pose, not at zero.
+    let (mut quarter, quarter_id, quarter_door) = hinged_door(WorldJointSettings::default());
+    let half = std::f64::consts::FRAC_PI_4;
+    let scale = (1i64 << 30) as f64;
+    let s = (half.sin() * scale).round() as i32;
+    let w = (half.cos() * scale).round() as i32;
+    assert!(quarter.set_body_orientation_q30(1, quarter_door, [0, s, 0, w]));
+    let v17 = quarter.to_scene_text();
+    let expected = quarter.hinge_angle_urad(quarter_id).expect("angle");
+    assert!(
+        (expected - 1_570_796).abs() <= 2_500,
+        "quarter turn encoded in v17 save: {expected}"
+    );
+    let mut v16 = v17.replacen("trit-world 17", "trit-world 16", 1);
+    v16 = v16.replace(&format!(" angle:{expected}"), "");
+    let old = World::from_scene_text(&v16).expect("v16 loads");
+    let recovered = old.hinge_angle_urad(quarter_id).expect("angle");
+    assert!(
+        (recovered - expected).abs() <= 2_500,
+        "v16 fallback starts from the wrapped body pose: {recovered} vs {expected}"
+    );
 }

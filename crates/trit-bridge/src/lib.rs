@@ -286,6 +286,21 @@ fn non_negative_to_i64(value: f64, max: i64) -> i64 {
     }
 }
 
+/// Cumulative hinge angle from world microradians to physics radians.
+pub fn joint_angle_to_physics(angle_urad: i64) -> f64 {
+    angle_urad as f64 / 1_000_000.0
+}
+
+/// Cumulative hinge angle from physics radians to world microradians
+/// (rounded; non-finite input becomes `0`).
+pub fn joint_angle_from_physics(angle_rad: f64) -> i64 {
+    if angle_rad.is_finite() {
+        scaled_round_to_i64(angle_rad, 1_000_000.0)
+    } else {
+        0
+    }
+}
+
 /// Physics joint kind for a world joint kind.
 ///
 /// Anchors convert millimetres → metres as raw offsets, the rest length
@@ -474,12 +489,20 @@ pub fn import_joint(
     };
     let a = lookup(joint.a)?;
     let b = lookup(joint.b)?;
-    physics.add_joint_with(
+    let handle = physics.add_joint_with(
         a,
         b,
         joint_kind_to_physics(&joint.kind),
         joint_settings_to_physics(&joint.settings),
-    )
+    );
+    if let Some(handle) = handle {
+        if matches!(joint.kind, WorldJointKind::Hinge { .. }) {
+            // Carry the cumulative turn (`wrapped + k·2π`), not just the wrapped
+            // pose the physics constructor derives from the bodies.
+            physics.set_joint_angle(handle, joint_angle_to_physics(joint.angle_urad));
+        }
+    }
+    handle
 }
 
 /// Handles of everything [`import_zone`] added: world body id → physics id,
@@ -603,6 +626,40 @@ pub fn export_zone(
         }
         let rigid = physics.body(physics_id);
         if export_body_to_world(world, zone, body_id, rigid) {
+            written += 1;
+        }
+    }
+    written
+}
+
+/// Writes a solved physics hinge's cumulative angle back into `world` as the
+/// integer joint's cumulative microradian angle (`set_joint_angle`), keeping
+/// the turn count across the bridge. Returns `false` when either handle is
+/// missing/non-hinge or the world rejects the id.
+pub fn export_joint_angle_to_world(
+    world: &mut World,
+    world_joint_id: u64,
+    physics: &PhysicsWorld,
+    physics_joint: JointId,
+) -> bool {
+    let Some(angle_rad) = physics.hinge_angle_cumulative(physics_joint) else {
+        return false;
+    };
+    world.set_joint_angle(world_joint_id, joint_angle_from_physics(angle_rad))
+}
+
+/// Writes every cumulative hinge angle listed in `joints` (as returned by
+/// [`ZoneImport::joints`]) back into `world` and returns how many were
+/// written. Pairs whose world or physics joint is missing/non-hinge are
+/// skipped.
+pub fn export_zone_joints(
+    world: &mut World,
+    joints: &[(u64, JointId)],
+    physics: &PhysicsWorld,
+) -> usize {
+    let mut written = 0;
+    for &(world_joint_id, physics_joint) in joints {
+        if export_joint_angle_to_world(world, world_joint_id, physics, physics_joint) {
             written += 1;
         }
     }

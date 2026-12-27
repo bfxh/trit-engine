@@ -17,7 +17,7 @@ use crate::body::{BodyDesc, RigidBody};
 use crate::field::{FieldId, ForceField};
 use crate::joint::{
     hinge_angle_of, solve_hinge_actuators, solve_joint_positions, solve_joint_velocities,
-    solve_springs, warm_start_hinge_actuators, Joint, JointId, JointKind, JointSettings,
+    solve_springs, unwrap_hinge_angle, warm_start_joints, Joint, JointId, JointKind, JointSettings,
     JointSolveState, JointWarmState,
 };
 use crate::math::{add, dot, is_finite3, length_sq, scale, Vec3};
@@ -362,11 +362,19 @@ impl PhysicsWorld {
             return None;
         }
         let id = JointId(self.joints.len());
+        let angle_rad = if matches!(kind, JointKind::Hinge { .. }) {
+            hinge_angle_of(&self.bodies[a.index()], &self.bodies[b.index()], &kind)
+                .map(|(angle, _)| angle)
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
         self.joints.push(Joint {
             a,
             b,
             kind,
             settings,
+            angle_rad,
         });
         self.joint_warm.push(JointWarmState::default());
         Some(id)
@@ -392,8 +400,9 @@ impl PhysicsWorld {
         &self.broken
     }
 
-    /// Current hinge angle of joint `id` in radians (body B relative to body A
-    /// about A's hinge axis), or `None` for a non-hinge or unknown joint.
+    /// Current wrapped hinge angle of joint `id` in radians (body B relative
+    /// to body A about A's hinge axis, in `[-π, π]`), or `None` for a
+    /// non-hinge or unknown joint.
     pub fn hinge_angle(&self, id: JointId) -> Option<f64> {
         let joint = self.joints.get(id.0)?;
         let a = self.bodies.get(joint.a.index())?;
@@ -401,14 +410,81 @@ impl PhysicsWorld {
         hinge_angle_of(a, b, &joint.kind).map(|(angle, _)| angle)
     }
 
-    /// Replaces an existing joint's kind, keeping its body pair.
-    ///
-    /// Returns `false` for an out-of-range handle.
-    pub fn set_joint(&mut self, id: JointId, kind: JointKind) -> bool {
+    /// Cumulative relative hinge angle of joint `id` in radians: the
+    /// wrapped pose unwrapped to the branch closest to the joint's stored
+    /// cumulative angle, so it keeps counting past `±π`. `None` for a
+    /// non-hinge or unknown joint.
+    pub fn hinge_angle_cumulative(&self, id: JointId) -> Option<f64> {
+        let joint = self.joints.get(id.0)?;
+        let a = self.bodies.get(joint.a.index())?;
+        let b = self.bodies.get(joint.b.index())?;
+        let (wrapped, _) = hinge_angle_of(a, b, &joint.kind)?;
+        Some(unwrap_hinge_angle(wrapped, joint.angle_rad))
+    }
+
+    /// Sets a hinge's stored cumulative angle in radians and clears its warm
+    /// cache. Returns `false` for an out-of-range handle, a non-hinge joint
+    /// or a non-finite angle.
+    pub fn set_joint_angle(&mut self, id: JointId, angle_rad: f64) -> bool {
+        if !angle_rad.is_finite() {
+            return false;
+        }
         let Some(joint) = self.joints.get_mut(id.0) else {
             return false;
         };
-        joint.kind = kind;
+        if !matches!(joint.kind, JointKind::Hinge { .. }) {
+            return false;
+        }
+        joint.angle_rad = angle_rad;
+        if let Some(warm) = self.joint_warm.get_mut(id.0) {
+            *warm = JointWarmState::default();
+        }
+        true
+    }
+
+    /// Unwraps every hinge's stored cumulative angle to the branch closest to
+    /// the current body pose, keeping external rotations/teleports and the
+    /// split position pass in sync without jumping a full turn.
+    fn refresh_joint_angles(&mut self) {
+        for joint in &mut self.joints {
+            if !matches!(joint.kind, JointKind::Hinge { .. }) {
+                continue;
+            }
+            let Some(a) = self.bodies.get(joint.a.index()) else {
+                continue;
+            };
+            let Some(b) = self.bodies.get(joint.b.index()) else {
+                continue;
+            };
+            if let Some((wrapped, _)) = hinge_angle_of(a, b, &joint.kind) {
+                joint.angle_rad = unwrap_hinge_angle(wrapped, joint.angle_rad);
+            }
+        }
+    }
+
+    /// Replaces an existing joint's kind, keeping its body pair. A hinge's
+    /// cumulative angle is reset to the current wrapped pose of the new
+    /// hinge frame; non-hinge joints reset the stored angle to `0`.
+    ///
+    /// Returns `false` for an out-of-range handle.
+    pub fn set_joint(&mut self, id: JointId, kind: JointKind) -> bool {
+        let Some(joint) = self.joints.get(id.0).copied() else {
+            return false;
+        };
+        let angle_rad = if matches!(kind, JointKind::Hinge { .. }) {
+            self.bodies
+                .get(joint.a.index())
+                .zip(self.bodies.get(joint.b.index()))
+                .and_then(|(a, b)| hinge_angle_of(a, b, &kind))
+                .map(|(angle, _)| angle)
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        if let Some(joint) = self.joints.get_mut(id.0) {
+            joint.kind = kind;
+            joint.angle_rad = angle_rad;
+        }
         if let Some(warm) = self.joint_warm.get_mut(id.0) {
             *warm = JointWarmState::default();
         }
@@ -676,6 +752,9 @@ impl PhysicsWorld {
     fn step_once(&mut self, dt: f64) -> StepStats {
         let dynamic_bodies = self.bodies.iter().filter(|b| b.is_active()).count();
         let broken_before = self.broken.len();
+        if !self.joints.is_empty() {
+            self.refresh_joint_angles();
+        }
         let mut joint_states = vec![JointSolveState::default(); self.joints.len()];
         if self.config.warm_start {
             for (index, state) in joint_states.iter_mut().enumerate() {
@@ -683,6 +762,9 @@ impl PhysicsWorld {
                     state.motor_impulse = warm.motor_impulse;
                     state.limit_lower = warm.limit_lower;
                     state.limit_upper = warm.limit_upper;
+                    state.anchor_impulse = warm.anchor_impulse;
+                    state.align_impulse = warm.align_impulse;
+                    state.align_axis = warm.align_axis;
                 }
             }
         }
@@ -731,7 +813,7 @@ impl PhysicsWorld {
         if self.config.warm_start {
             warm_start_manifolds(&mut self.bodies, &mut manifolds, &self.contact_cache);
             if !self.joints.is_empty() {
-                warm_start_hinge_actuators(&mut self.bodies, &self.joints, dt, &mut joint_states);
+                warm_start_joints(&mut self.bodies, &self.joints, dt, &mut joint_states);
             }
         }
 
@@ -744,7 +826,14 @@ impl PhysicsWorld {
             }
             if !self.joints.is_empty() {
                 solve_joint_velocities(&mut self.bodies, &self.joints, dt, &mut joint_states);
-                solve_hinge_actuators(&mut self.bodies, &self.joints, dt, &mut joint_states);
+                let use_limit_bias = self.config.position_correction <= 0.0;
+                solve_hinge_actuators(
+                    &mut self.bodies,
+                    &self.joints,
+                    dt,
+                    &mut joint_states,
+                    use_limit_bias,
+                );
             }
         }
 
@@ -782,6 +871,9 @@ impl PhysicsWorld {
                     motor_impulse: state.motor_impulse,
                     limit_lower: state.limit_lower,
                     limit_upper: state.limit_upper,
+                    anchor_impulse: state.anchor_impulse,
+                    align_impulse: state.align_impulse,
+                    align_axis: state.align_axis,
                 })
                 .collect();
         } else {
@@ -838,6 +930,9 @@ impl PhysicsWorld {
                     );
                 }
             }
+        }
+        if !self.joints.is_empty() {
+            self.refresh_joint_angles();
         }
         // 8. Break joints whose accumulated constraint impulse exceeded their
         //    threshold; removed joints are reported through `broken_joints`.
@@ -968,5 +1063,84 @@ mod joint_warm_tests {
         world.config.warm_start = false;
         world.step(1.0 / 60.0);
         assert!(world.joint_warm.is_empty());
+    }
+
+    #[test]
+    fn hinge_anchor_and_alignment_warm_cache_populates_from_tilt() {
+        let mut world = PhysicsWorld::new([0.0; 3]);
+        let post = world.add_fixed(Shape::cube(0.05), [0.0; 3]);
+        let arm = world.add_body(
+            BodyDesc::dynamic(Shape::cuboid([0.5, 0.1, 0.1]))
+                .at([0.5, 0.0, 0.0])
+                .with_mass(1.0),
+        );
+        world
+            .add_joint(
+                post,
+                arm,
+                JointKind::hinge([0.0; 3], [-0.5, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]),
+            )
+            .expect("hinge");
+        // Tilt the arm so the axis-alignment rows carry real impulses.
+        world
+            .body_mut(arm)
+            .set_rotation(crate::math::Quat::from_axis_angle([1.0, 0.0, 0.0], 0.2));
+        world.body_mut(arm).set_linear_velocity([0.0, 0.0, 2.0]);
+        world.step(1.0 / 60.0);
+        let warm = world.joint_warm[0];
+        assert!(
+            warm.anchor_impulse.iter().any(|value| value.abs() > 1.0e-6),
+            "hinge anchor rows should cache an impulse: {warm:?}"
+        );
+        assert!(
+            warm.align_impulse.iter().any(|value| value.abs() > 1.0e-6),
+            "hinge alignment rows should cache an impulse: {warm:?}"
+        );
+        assert!(
+            warm.align_axis[1] > 0.8,
+            "alignment cache stores the hinge axis: {warm:?}"
+        );
+        // Replaying the cached anchor/alignment rows stays finite and bounded.
+        world.step(1.0 / 60.0);
+        let body = world.body(arm);
+        assert!(
+            body.linear_velocity()
+                .iter()
+                .chain(body.angular_velocity().iter())
+                .all(|value| value.is_finite() && value.abs() < 100.0),
+            "warm-started hinge stays bounded"
+        );
+    }
+
+    #[test]
+    fn distance_joint_warm_cache_replays_axial_impulse() {
+        let mut world = PhysicsWorld::new([0.0; 3]);
+        let a = world.add_body(BodyDesc::dynamic(Shape::cube(0.1)).with_mass(1.0));
+        let b = world.add_body(
+            BodyDesc::dynamic(Shape::cube(0.1))
+                .at([1.2, 0.0, 0.0])
+                .with_mass(1.0),
+        );
+        world
+            .add_joint(a, b, JointKind::distance([0.0; 3], [0.0; 3], 1.0))
+            .expect("distance");
+        world.body_mut(b).set_linear_velocity([2.0, 0.0, 0.0]);
+        world.step(1.0 / 60.0);
+        let warm = world.joint_warm[0];
+        assert!(
+            warm.anchor_impulse[0].abs() > 1.0e-6,
+            "distance rod should cache its axial impulse: {warm:?}"
+        );
+        assert_eq!(warm.anchor_impulse[1], 0.0);
+        assert_eq!(warm.anchor_impulse[2], 0.0);
+        world.step(1.0 / 60.0);
+        let distance = crate::math::length(crate::math::sub(
+            world.body(b).position(),
+            world.body(a).position(),
+        ));
+        assert!(
+            (distance - 1.0).abs() < 0.05,
+            "warm-started rod keeps its rest length: {distance}"
+        );
     }
 }

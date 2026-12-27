@@ -317,30 +317,49 @@ impl World {
         let id = self.next_field;
         self.next_field = self.next_field.saturating_add(1);
         self.fields.push(WorldField { id, zone, spec });
+        self.wake_zone(zone);
         id
     }
 
     /// Replaces an existing field's parameters (including its enabled flag).
     pub fn set_field(&mut self, id: u64, spec: FieldSpec) -> bool {
-        match self.fields.iter_mut().find(|field| field.id == id) {
+        let zone = match self.fields.iter_mut().find(|field| field.id == id) {
             Some(field) => {
                 field.spec = spec;
-                true
+                Some(field.zone)
             }
-            None => false,
+            None => None,
+        };
+        if let Some(zone) = zone {
+            self.wake_zone(zone);
+            true
+        } else {
+            false
         }
     }
 
     /// Removes a field by id. Remaining ids keep their order and meaning.
     pub fn remove_field(&mut self, id: u64) -> bool {
+        let zone = self
+            .fields
+            .iter()
+            .find(|field| field.id == id)
+            .map(|field| field.zone);
         let before = self.fields.len();
         self.fields.retain(|field| field.id != id);
+        if let Some(zone) = zone {
+            self.wake_zone(zone);
+        }
         self.fields.len() != before
     }
 
     /// Removes every field; the next [`World::add_field`] id keeps increasing.
     pub fn clear_fields(&mut self) {
+        let zones: Vec<u64> = self.fields.iter().map(|field| field.zone).collect();
         self.fields.clear();
+        for zone in zones {
+            self.wake_zone(zone);
+        }
     }
 
     /// All fields in ascending id order.
@@ -378,6 +397,9 @@ impl World {
                 let Some(body) = zone.bodies.iter().find(|body| body.id == id) else {
                     continue;
                 };
+                if self.sleeping.contains(&(zone.id, id)) {
+                    continue;
+                }
                 let mut total = [0i128; 3];
                 for spec in &specs {
                     let delta = spec.velocity_delta(body.center_mm, body.velocity_mm_s, dt_ns);
@@ -397,7 +419,12 @@ impl World {
             }
         }
         for (zone, id, velocity) in updates {
-            self.set_velocity(zone, id, velocity);
+            if let Some(zone_ref) = self.zones.iter_mut().find(|candidate| candidate.id == zone) {
+                if let Some(body) = zone_ref.bodies.iter_mut().find(|body| body.id == id) {
+                    body.velocity_mm_s = velocity;
+                }
+            }
+            self.sim.space_mut(zone).set_velocity(id, velocity);
         }
     }
 }

@@ -95,6 +95,11 @@ pub struct WorldStats {
     pub grid_rebuilds: u64,
     /// Body boxes patched into zone grids incrementally by this tick.
     pub grid_updates: u64,
+    /// Bodies asleep at the end of this tick.
+    pub sleeping_bodies: u64,
+    /// Body iterations skipped because the body was asleep (contacts, spin
+    /// integration, joints, OBB contacts, grid patch and support passes).
+    pub solver_skipped: u64,
     /// The solver's own counters for the step.
     pub solver: StepStats,
 }

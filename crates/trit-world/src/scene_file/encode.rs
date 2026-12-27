@@ -310,6 +310,10 @@ pub(super) fn write_world_lines(world: &World, out: &mut String) {
                 motor.target_velocity_mrad_s, motor.max_torque_mnm
             ));
         }
+        if matches!(joint.kind, crate::JointKind::Hinge { .. }) {
+            let angle = world.hinge_angle_urad(joint.id).unwrap_or(joint.angle_urad);
+            line.push_str(&format!(" angle:{angle}"));
+        }
         let _ = writeln!(out, "{line}");
     }
 

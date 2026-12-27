@@ -99,3 +99,64 @@ fn two_overlapping_boxes_separate_along_sat_normal() {
     assert_eq!(pa[1], 0);
     assert_eq!(pb[1], 0);
 }
+
+#[test]
+fn rotated_box_contact_friction_damps_tangential_slide() {
+    let mut world = World::new(2_000);
+    world.add_static(1, floor());
+    let id = world.spawn(1, Aabb::cube([0, 150, 0], 100), [0, 0, 0], 1);
+    assert!(world.set_body_half_keep_feet(1, id, [200, 100, 100]));
+    assert!(world.set_body_orientation_q30(1, id, turn_z_45()));
+    assert!(world.teleport_body(1, id, [0, 150, 0]));
+    assert!(world.set_velocity(1, id, [1_000, -1_000, 0]));
+    world.tick(16_666_666);
+    let body = *world.zone(1).unwrap().body(id).unwrap();
+    assert!(
+        body.velocity_mm_s[0] < 960,
+        "Coulomb friction must damp tangential slide: v={:?}",
+        body.velocity_mm_s
+    );
+    assert!(
+        body.velocity_mm_s[0] > 700,
+        "friction cone is bounded (0.5), not sticking unconditionally: v={:?}",
+        body.velocity_mm_s
+    );
+    // Linear vertical velocity stays negative because the off-centre normal
+    // impulse turns part of the closing speed into spin; the contact point's
+    // relative normal velocity is what the row drives to zero.
+    assert!(
+        body.velocity_mm_s[1].abs() <= 200,
+        "normal impulse participates in the coupled response: v={:?}",
+        body.velocity_mm_s
+    );
+}
+
+#[test]
+fn rotated_box_resting_contact_is_stable_across_ticks() {
+    let mut world = World::new(2_000);
+    world.add_static(1, floor());
+    let id = world.spawn(1, Aabb::cube([0, 150, 0], 100), [0, -400, 0], 1);
+    assert!(world.set_body_half_keep_feet(1, id, [200, 100, 100]));
+    assert!(world.set_body_orientation_q30(1, id, turn_z_45()));
+    assert!(world.teleport_body(1, id, [0, 150, 0]));
+    assert!(world.set_velocity(1, id, [0, -400, 0]));
+    for _ in 0..6 {
+        world.tick(16_666_666);
+    }
+    let body = *world.zone(1).unwrap().body(id).unwrap();
+    assert!(
+        (205..=220).contains(&body.center_mm[1]),
+        "contact stays resting: y={}",
+        body.center_mm[1]
+    );
+    assert!(
+        body.velocity_mm_s[1].abs() <= 20,
+        "warm-started contact keeps vertical velocity small: v={:?}",
+        body.velocity_mm_s
+    );
+    assert!(
+        body.angular_velocity_mrad_s[2].abs() <= 300,
+        "resting corner does not keep injecting unbounded spin: w={:?}",
+        body.angular_velocity_mrad_s
+    );
+}

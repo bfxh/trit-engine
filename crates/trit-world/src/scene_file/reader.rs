@@ -34,6 +34,8 @@ pub(super) const WORLD_HEADER_V15: &str = "trit-world 15";
 
 pub(super) const WORLD_HEADER_V16: &str = "trit-world 16";
 
+pub(super) const WORLD_HEADER_V17: &str = "trit-world 17";
+
 /// Current world scene-text version written by [`World::to_scene_text`].
 ///
 /// Version 2 adds explicit `zone` records, so an empty zone (one with only a
@@ -74,7 +76,12 @@ pub(super) const WORLD_HEADER_V16: &str = "trit-world 16";
 /// `a`'s hinge axis) and `motor:<target_mrad_s>:<max_torque_mnm>` (target
 /// relative angular velocity and torque cap). Versions 1-15 load with default
 /// joint settings (no limits, no motor); the next save writes 16.
-pub const SCENE_VERSION: u32 = 16;
+/// Version 17 appends `angle:<urad>` to hinge joint records: the cumulative
+/// unwrapped hinge angle in microradians (may exceed `[-π, π]`, so stops can
+/// sit beyond one turn). Versions 1-16 load; a v16-or-older hinge without an
+/// angle token starts from its current wrapped body pose. The next save
+/// writes 17.
+pub const SCENE_VERSION: u32 = 17;
 
 pub(super) const SET_HEADER: &str = "trit-scenes 1";
 

@@ -67,6 +67,10 @@ pub struct SetStats {
     pub grid_rebuilds: u64,
     /// Body boxes patched into zone grids incrementally by this tick.
     pub grid_updates: u64,
+    /// Bodies asleep at the end of this tick, summed across scenes.
+    pub sleeping_bodies: u64,
+    /// Body iterations skipped as asleep, summed across scenes.
+    pub solver_skipped: u64,
     /// The solver's counters, summed across scenes.
     pub solver: StepStats,
 }
@@ -190,6 +194,8 @@ impl WorldSet {
             stats.bodies += scene.bodies;
             stats.grid_rebuilds += scene.grid_rebuilds;
             stats.grid_updates += scene.grid_updates;
+            stats.sleeping_bodies += scene.sleeping_bodies;
+            stats.solver_skipped += scene.solver_skipped;
             stats.solver.spaces += scene.solver.spaces;
             stats.solver.bodies += scene.solver.bodies;
             stats.solver.slides += scene.solver.slides;

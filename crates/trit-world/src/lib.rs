@@ -38,6 +38,7 @@ mod platform;
 mod rotating_cast;
 mod scene_file;
 mod set;
+mod sleep;
 mod sweep;
 mod sweep_math;
 mod types;
@@ -72,6 +73,7 @@ pub use self::joints::{
 use self::platform::*;
 pub use self::platform::{Platform, StuckBody, RIDE_SKIN_MM};
 pub use self::set::{SetStats, WorldSet};
+pub use self::sleep::{SLEEP_ANGULAR_SPEED_MRAD_S, SLEEP_LINEAR_SPEED_MM_S, SLEEP_TICKS};
 use self::sweep::*;
 pub use self::types::{
     Body, HitTarget, RayHit, World, Zone, ZoneOverlap, DEFAULT_STATIC_ROLLING_GRIP_PERMILLE,

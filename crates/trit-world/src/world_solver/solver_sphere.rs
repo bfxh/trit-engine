@@ -133,7 +133,7 @@ impl World {
             let mut start_grid = Grid::new(zone.grid.cell_mm());
             let mut sphere_indices: Vec<usize> = Vec::new();
             for (index, body) in local.iter().enumerate() {
-                if !body.is_sphere() || body.mass == 0 {
+                if !body.is_sphere() || body.mass == 0 || self.is_sleeping(zone.id, body.id) {
                     continue;
                 }
                 let radius = body.sphere_radius_mm().unwrap_or(0);

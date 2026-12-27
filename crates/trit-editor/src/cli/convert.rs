@@ -13,7 +13,7 @@ pub(super) fn detect_kind(text: &str) -> Result<FileKind, String> {
         Ok(FileKind::World)
     } else {
         Err(format!(
-            "unrecognized header {first:?} (expected {SCENE_HEADER:?}, {PREFAB_HEADER:?} or \"trit-world 16\")"
+            "unrecognized header {first:?} (expected {SCENE_HEADER:?}, {PREFAB_HEADER:?} or \"trit-world 17\")"
         ))
     }
 }

@@ -90,6 +90,9 @@ impl World {
                 continue;
             };
             for body in &zone_ref.bodies {
+                if self.sleeping.contains(&(platform.zone, body.id)) {
+                    continue;
+                }
                 if !interacts(wall.layer(), wall.mask(), body.layer, body.mask) {
                     continue;
                 }
@@ -148,9 +151,13 @@ impl World {
     /// Contact impulses and the angular impulse API are what change the spin;
     /// this step only integrates it.
     pub(super) fn integrate_spins(&mut self, dt_ns: u64) {
+        let sleeping = &self.sleeping;
         for zone in &mut self.zones {
             for body in &mut zone.bodies {
                 body.prev_orientation_q30 = body.orientation_q30;
+                if sleeping.contains(&(zone.id, body.id)) {
+                    continue;
+                }
                 if body.angular_velocity_mrad_s != [0; 3] {
                     body.orientation_q30 = integrate_orientation(
                         body.orientation_q30,
@@ -186,6 +193,9 @@ impl World {
                 continue;
             };
             for (body_index, body) in zone.bodies.iter_mut().enumerate() {
+                if self.sleeping.contains(&(zone.id, body.id)) {
+                    continue;
+                }
                 let Some(previous) = saved.get(body_index) else {
                     continue;
                 };

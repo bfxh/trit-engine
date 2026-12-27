@@ -101,13 +101,13 @@ fn a_static_capsule_cap_also_turns_sliding_into_rolling() {
 
 #[test]
 fn scene_version_twelve_keeps_the_static_rolling_grip() {
-    assert_eq!(SCENE_VERSION, 16);
+    assert_eq!(SCENE_VERSION, 17);
     let mut world = World::new(2_000);
     let floor = box_floor(&mut world);
     assert!(world.set_static_rolling_grip(1, floor, 600));
 
     let text = world.to_scene_text();
-    assert!(text.starts_with("trit-world 16\n"), "{text}");
+    assert!(text.starts_with("trit-world 17\n"), "{text}");
     assert!(text.contains("box grip:600"), "{text}");
 
     let loaded = World::from_scene_text(&text).expect("v10 loads");
@@ -122,7 +122,7 @@ static 1 1 -5000 -200 -5000 5000 0 5000 1 65535 0 box\nend\n";
     let mut world = World::from_scene_text(old).expect("v9 loads");
     assert_eq!(world.static_rolling_grip(1), Some(1_000));
     let upgraded = world.to_scene_text();
-    assert!(upgraded.starts_with("trit-world 16\n"), "{upgraded}");
+    assert!(upgraded.starts_with("trit-world 17\n"), "{upgraded}");
     assert!(upgraded.contains("box grip:1000"), "{upgraded}");
     world.tick(100_000_000);
 }

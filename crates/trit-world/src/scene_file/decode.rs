@@ -65,7 +65,7 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
     let mut field_ids = HashSet::new();
     let mut world_fields: Vec<WorldField> = Vec::new();
     let mut joint_ids = HashSet::new();
-    let mut world_joints: Vec<(usize, crate::WorldJoint)> = Vec::new();
+    let mut world_joints: Vec<(usize, crate::WorldJoint, bool)> = Vec::new();
     let mut platforms: Vec<(usize, Platform)> = Vec::new();
 
     loop {
@@ -555,7 +555,8 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
                     "spring" => 15,
                     _ => unreachable!("every known kind returned above"),
                 };
-                let settings = joint_settings(&fields, base, line)?;
+                let is_hinge = matches!(kind, crate::JointKind::Hinge { .. });
+                let (settings, angle_urad) = joint_settings(&fields, base, line, is_hinge)?;
                 world_joints.push((
                     line,
                     crate::WorldJoint {
@@ -565,7 +566,9 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
                         b,
                         kind,
                         settings,
+                        angle_urad: angle_urad.unwrap_or(0),
                     },
+                    angle_urad.is_some(),
                 ));
             }
             "bounds" => {
@@ -624,14 +627,14 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
     world.next_joint = next_joint;
     world_fields.sort_unstable_by_key(|field| field.id);
     world.fields = world_fields;
-    for (line, joint) in world_joints {
+    for (line, mut joint, explicit_angle) in world_joints {
         let Some(zone) = world.zone(joint.zone) else {
             return Err(parse_error(
                 line,
                 format!("joint {} is in missing zone {}", joint.id, joint.zone),
             ));
         };
-        if zone.body(joint.a).is_none() || zone.body(joint.b).is_none() {
+        let (Some(body_a), Some(body_b)) = (zone.body(joint.a), zone.body(joint.b)) else {
             return Err(parse_error(
                 line,
                 format!(
@@ -639,6 +642,13 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
                     joint.id, joint.zone
                 ),
             ));
+        };
+        // Older scene versions have no `angle:` token: start the cumulative
+        // hinge angle at the current wrapped body pose instead of zero, so a
+        // v16 save of a pre-rotated hinge keeps its pose.
+        if !explicit_angle && matches!(joint.kind, crate::JointKind::Hinge { .. }) {
+            joint.angle_urad =
+                crate::joints::hinge_angle_of_bodies(body_a, body_b, &joint.kind).unwrap_or(0);
         }
         world.joints.push(joint);
     }
@@ -690,19 +700,23 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
 }
 
 /// Parses optional trailing joint settings: `break:<kg·mm/s>`,
-/// `collide:<0|1>`, `limits:<min_urad>:<max_urad>` and
-/// `motor:<target_mrad_s>:<max_torque_mnm>`. Absent tokens mean
-/// [`WorldJointSettings::default`].
+/// `collide:<0|1>`, `limits:<min_urad>:<max_urad>`,
+/// `motor:<target_mrad_s>:<max_torque_mnm>` and (hinge only, v17+)
+/// `angle:<urad>`. Absent tokens mean [`WorldJointSettings::default`] and
+/// `None` for the cumulative angle.
 fn joint_settings(
     fields: &[&str],
     start: usize,
     line: usize,
-) -> Result<crate::WorldJointSettings, SceneError> {
+    is_hinge: bool,
+) -> Result<(crate::WorldJointSettings, Option<i64>), SceneError> {
     let mut settings = crate::WorldJointSettings::default();
+    let mut angle_urad = None;
     let mut saw_break = false;
     let mut saw_collide = false;
     let mut saw_limits = false;
     let mut saw_motor = false;
+    let mut saw_angle = false;
     for token in &fields[start..] {
         if let Some(value) = token.strip_prefix("break:") {
             if saw_break {
@@ -767,6 +781,18 @@ fn joint_settings(
                 max_torque_mnm,
             });
             saw_motor = true;
+        } else if let Some(value) = token.strip_prefix("angle:") {
+            if !is_hinge {
+                return Err(parse_error(line, "`angle:` is only valid on a hinge joint"));
+            }
+            if saw_angle {
+                return Err(parse_error(line, "duplicate `angle:` on joint"));
+            }
+            let angle = value
+                .parse::<i64>()
+                .map_err(|_| parse_error(line, format!("invalid joint angle `{value}`")))?;
+            angle_urad = Some(angle);
+            saw_angle = true;
         } else {
             return Err(parse_error(
                 line,
@@ -777,5 +803,5 @@ fn joint_settings(
     if !settings.is_valid() {
         return Err(parse_error(line, "joint settings out of domain"));
     }
-    Ok(settings)
+    Ok((settings, angle_urad))
 }

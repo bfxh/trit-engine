@@ -89,6 +89,22 @@ rational identities the integer code approximates (one truncation per division).
     `warm_limit_released_when_clear`: a cached one-sided limit impulse is
     replayed only while its stop is still penetrated, so the actuator
     warm-start cache cannot push past a cleared limit.
+* **Cumulative hinge angle lift and zero-bias limits** (round 126):
+  - `liftAngle` lifts a wrapped reading by whole `2π` turns (`lift_one_turn_shift`,
+    `lift_wrap_plus_period`: wrapping by one period is absorbed by one fewer
+    counted turn, so the cumulative angle is representation-independent);
+    `lift_recovers_reading_one_turn_below` recovers a limit angle beyond `π`
+    (e.g. `6.5 − 2π` lifted once is `6.5`), which the wrapped comparison missed;
+  - zero-bias limit rows are pure one-sided velocity projections:
+    `lower_limit_zero_bias_no_impulse_at_rest` /
+    `lower_limit_zero_bias_no_impulse_when_separating` and
+    `upper_limit_zero_bias_no_impulse_when_separating` show an already-resting
+    or separating body gets no impulse, while
+    `lower_limit_zero_bias_stops_approach` / `upper_limit_zero_bias_stops_approach`
+    remove the approach to exactly zero spin (no Baumgarte `±bias` leftover);
+  - `zero_bias_deep_overshoot_lands_without_velocity`: a body at rest deep past
+    a stop receives no velocity impulse, and the round-125 split position pass
+    lands the angle exactly on the stop without injecting energy.
 
 `isqrt` exactness, `i128` truncation and saturation are not modelled here; the
 Rust tests assert the integer bounds around these identities.
@@ -795,6 +811,139 @@ theorem warm_limit_released_when_clear {penetrating : Prop} [Decidable penetrati
   unfold releaseLimit
   simp [h]
 
+/-! ### Round 126: cumulative hinge angle lift and zero-bias limits -/
+
+/-- Lift a wrapped hinge reading by `turn` whole periods (`2π` in Rust). -/
+def liftAngle (wrapped period : Rat) (turn : Int) : Rat :=
+  wrapped + (turn : Rat) * period
+
+/-- Adding one whole turn to the lift adds exactly one period. -/
+theorem lift_one_turn_shift (wrapped period : Rat) (turn : Int) :
+    liftAngle wrapped period (turn + 1) = liftAngle wrapped period turn + period := by
+  unfold liftAngle
+  push_cast
+  grind
+
+/-- Wrapping the reading by one period is absorbed by one fewer counted turn:
+the physical cumulative angle is unchanged. -/
+theorem lift_wrap_plus_period (wrapped period : Rat) (turn : Int) :
+    liftAngle (wrapped + period) period turn = liftAngle wrapped period (turn + 1) := by
+  rw [lift_one_turn_shift]
+  unfold liftAngle
+  grind
+
+/-- A reading wrapped below the lower stop (`target - period`) lifted by one
+turn recovers the true cumulative angle inside limits beyond `π`. -/
+theorem lift_recovers_reading_one_turn_below {target period : Rat} :
+    liftAngle (target - period) period 1 = target := by
+  unfold liftAngle
+  push_cast
+  grind
+
+/-- With zero bias, the lower limit impulse at rest is zero: position error
+never creates a velocity. -/
+theorem lower_limit_zero_bias_no_impulse_at_rest (q30 k : Rat) :
+    lowerLimitImpulse 0 0 q30 k = 0 := by
+  unfold lowerLimitImpulse maxQ
+  have hz : (0 - 0) * q30 / k = 0 := by
+    rw [Rat.div_def]
+    grind
+  rw [hz]
+  simp
+
+/-- With zero bias and the relative spin already separating (`0 ≤ w`), the
+lower stop applies no impulse. -/
+theorem lower_limit_zero_bias_no_impulse_when_separating {w q30 k : Rat}
+    (hw : 0 ≤ w) (hq : 0 < q30) (hk : 0 < k) :
+    lowerLimitImpulse 0 w q30 k = 0 := by
+  have hneg : (-w) * q30 ≤ 0 :=
+    TritEngine.Gravity.mul_nonpos_of_nonpos_pos (by grind) hq
+  have hle : (-w) * q30 / k ≤ 0 := by
+    rw [Rat.div_def]
+    exact TritEngine.Gravity.mul_nonpos_of_nonpos_pos hneg (Rat.inv_pos.mpr hk)
+  have hx : (0 - w) * q30 / k = (-w) * q30 / k := by grind
+  unfold lowerLimitImpulse maxQ
+  rw [hx]
+  by_cases h0 : (0 : Rat) ≤ (-w) * q30 / k
+  · have hz : (-w) * q30 / k = 0 := by grind
+    simp [hz]
+  · simp [h0]
+
+/-- With zero bias and approaching the lower stop (`w ≤ 0`), the velocity
+inequality removes the approach and leaves zero relative spin — no bias term
+adds a separating velocity. -/
+theorem lower_limit_zero_bias_stops_approach {w q30 k : Rat}
+    (hw : w ≤ 0) (hq : 0 < q30) (hk : 0 < k) :
+    applyHingeImpulse w (lowerLimitImpulse 0 w q30 k) q30 k = 0 := by
+  have hqne : q30 ≠ 0 := by grind
+  have hkne : k ≠ 0 := by grind
+  have hnonneg : 0 ≤ (-w) * q30 / k :=
+    TritEngine.NsWind.rat_div_nonneg (Rat.mul_nonneg (by grind) (by grind)) hk
+  have hx : (0 - w) * q30 / k = (-w) * q30 / k := by grind
+  unfold lowerLimitImpulse maxQ applyHingeImpulse
+  rw [hx, ite_eq_left hnonneg]
+  rw [Rat.div_def, Rat.div_def]
+  have hqinv : q30 * q30⁻¹ = 1 := Rat.mul_inv_cancel _ hqne
+  have hkinv : k * k⁻¹ = 1 := Rat.mul_inv_cancel _ hkne
+  grind
+
+/-- With zero bias and the relative spin already separating (`w ≤ 0`), the
+upper stop applies no impulse. -/
+theorem upper_limit_zero_bias_no_impulse_when_separating {w q30 k : Rat}
+    (hw : w ≤ 0) (hq : 0 < q30) (hk : 0 < k) :
+    upperLimitImpulse 0 w q30 k = 0 := by
+  have hnonneg : 0 ≤ (-w) * q30 / k :=
+    TritEngine.NsWind.rat_div_nonneg (Rat.mul_nonneg (by grind) (by grind)) hk
+  have hx : -(w + 0) * q30 / k = (-w) * q30 / k := by grind
+  unfold upperLimitImpulse minQ
+  rw [hx]
+  simp [hnonneg]
+
+/-- With zero bias and approaching the upper stop (`0 ≤ w`), the velocity
+inequality removes the approach and leaves zero relative spin. -/
+theorem upper_limit_zero_bias_stops_approach {w q30 k : Rat}
+    (hw : 0 ≤ w) (hq : 0 < q30) (hk : 0 < k) :
+    applyHingeImpulse w (upperLimitImpulse 0 w q30 k) q30 k = 0 := by
+  have hqne : q30 ≠ 0 := by grind
+  have hkne : k ≠ 0 := by grind
+  have hnonneg : 0 ≤ w * q30 / k :=
+    TritEngine.NsWind.rat_div_nonneg (Rat.mul_nonneg hw (by grind)) hk
+  have hle : -(w * q30 / k) ≤ 0 := by grind
+  have hmin : minQ 0 (-(w * q30 / k)) = -(w * q30 / k) := by
+    unfold minQ
+    by_cases hle0 : 0 ≤ -(w * q30 / k)
+    · simp [hle0]; grind
+    · simp [hle0]
+  have hx : -(w + 0) * q30 / k = -(w * q30 / k) := by grind
+  unfold upperLimitImpulse applyHingeImpulse
+  rw [hx, hmin]
+  rw [Rat.div_def, Rat.div_def]
+  have hqinv : q30 * q30⁻¹ = 1 := Rat.mul_inv_cancel _ hqne
+  have hkinv : k * k⁻¹ = 1 := Rat.mul_inv_cancel _ hkne
+  grind
+
+/-- Zero-bias limit pair: a body at rest deep past the lower stop gets no
+velocity impulse, and the split position pass lands the angle exactly on the
+stop without injecting energy. -/
+theorem zero_bias_deep_overshoot_lands_without_velocity {angle min max q30 k : Rat}
+    (h : angle < min) :
+    applyHingeImpulse 0 (lowerLimitImpulse 0 0 q30 k) q30 k = 0 ∧
+      angle + limitPositionDelta angle min max = min := by
+  refine ⟨?_, lower_limit_position_delta_lands_on_min h⟩
+  rw [lower_limit_zero_bias_no_impulse_at_rest]
+  unfold applyHingeImpulse
+  simp [Rat.div_def]
+  grind
+
+#print axioms lift_one_turn_shift
+#print axioms lift_wrap_plus_period
+#print axioms lift_recovers_reading_one_turn_below
+#print axioms lower_limit_zero_bias_no_impulse_at_rest
+#print axioms lower_limit_zero_bias_no_impulse_when_separating
+#print axioms lower_limit_zero_bias_stops_approach
+#print axioms upper_limit_zero_bias_no_impulse_when_separating
+#print axioms upper_limit_zero_bias_stops_approach
+#print axioms zero_bias_deep_overshoot_lands_without_velocity
 #print axioms joint_projection_closes_gap
 #print axioms joint_projection_com
 #print axioms joint_hinge_closes_gap

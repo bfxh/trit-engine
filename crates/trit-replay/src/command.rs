@@ -191,6 +191,15 @@ pub enum ReplayCommand {
         /// New break threshold and collision filter.
         settings: WorldJointSettings,
     },
+    /// Replace an existing hinge joint's cumulative angle in microradians,
+    /// selecting the turn for the next tick (`wrapped + k·2π`). Rejects
+    /// missing and non-hinge joints.
+    SetJointAngle {
+        /// Hinge joint id; must exist and be a hinge.
+        id: u64,
+        /// Cumulative relative hinge angle in microradians.
+        angle_urad: i64,
+    },
     /// Remove an existing joint. The id counter is not decremented.
     RemoveJoint {
         /// Joint id; must exist.
@@ -468,6 +477,14 @@ pub fn apply_command(
                 Ok(ReplayEffect::Changed)
             } else {
                 Err(ReplayError::JointNotFound { id: *id })
+            }
+        }
+        ReplayCommand::SetJointAngle { id, angle_urad } => {
+            joint_exists(world, *id)?;
+            if world.set_joint_angle(*id, *angle_urad) {
+                Ok(ReplayEffect::Changed)
+            } else {
+                Err(ReplayError::InvalidJoint)
             }
         }
         ReplayCommand::RemoveJoint { id } => {

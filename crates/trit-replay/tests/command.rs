@@ -770,6 +770,80 @@ fn joint_commands_add_set_and_remove_with_explicit_effects() {
 }
 
 #[test]
+fn set_joint_angle_selects_hinge_turn_and_validates() {
+    let mut world = world_with_zones();
+    apply_command(&mut world, &spawn_box(1, [0, 0, 0])).unwrap();
+    apply_command(&mut world, &spawn_box(1, [300, 0, 0])).unwrap();
+    let hinge = JointKind::Hinge {
+        anchor_a_mm: [0, 0, 0],
+        anchor_b_mm: [-300, 0, 0],
+        axis_a_micro: [0, 1_000_000, 0],
+        axis_b_micro: [0, 1_000_000, 0],
+    };
+    apply_command(
+        &mut world,
+        &ReplayCommand::AddJoint {
+            zone: 1,
+            a: 1,
+            b: 2,
+            kind: hinge,
+        },
+    )
+    .unwrap();
+    assert_eq!(world.hinge_angle_urad(1), Some(0));
+    let turn = 6_283_186i64;
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetJointAngle {
+                id: 1,
+                angle_urad: turn,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_eq!(
+        world.hinge_angle_urad(1),
+        Some(turn),
+        "the setter selects the same wrapped pose on turn 1"
+    );
+    assert!(
+        world.to_scene_text().contains(&format!("angle:{turn}")),
+        "the selected turn reaches the scene record"
+    );
+
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetJointAngle {
+            id: 9,
+            angle_urad: turn,
+        },
+        |error| matches!(error, ReplayError::JointNotFound { id: 9 }),
+    );
+    apply_command(
+        &mut world,
+        &ReplayCommand::SetJoint {
+            id: 1,
+            kind: JointKind::Distance {
+                anchor_a_mm: [0, 0, 0],
+                anchor_b_mm: [0, 0, 0],
+                rest_mm: 300,
+            },
+        },
+    )
+    .unwrap();
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetJointAngle {
+            id: 1,
+            angle_urad: turn,
+        },
+        |error| matches!(error, ReplayError::InvalidJoint),
+    );
+}
+
+#[test]
 fn set_joint_settings_command_validates_and_updates() {
     let mut world = world_with_zones();
     apply_command(&mut world, &spawn_box(1, [0, 0, 0])).unwrap();

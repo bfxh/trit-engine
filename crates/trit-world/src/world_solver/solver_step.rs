@@ -6,6 +6,9 @@ impl World {
     /// Advance every zone by `dt_ns`, then patch its grid for the bodies whose
     /// bounds changed (or rebuild it fully when the body table changed).
     pub fn tick(&mut self, dt_ns: u64) -> WorldStats {
+        // A moving platform must wake its sleeping riders before the carry, or
+        // the carry would teleport an asleep body and leave its velocity zero.
+        self.wake_platform_riders();
         // Platforms move first: a rider has to be carried before the solver
         // integrates it, or every lift starts with the body one delta inside the
         // floor and the step spends itself depenetrating.
@@ -37,6 +40,7 @@ impl World {
         let mut rebuilds = 0u64;
         let mut updates = 0u64;
         let mut bodies = 0u64;
+        let mut disturbed: Vec<(u64, u64)> = Vec::new();
         for zone in &mut self.zones {
             let Some(space) = self.sim.space(zone.id) else {
                 continue;
@@ -45,10 +49,19 @@ impl World {
                 let Some(mover) = space.mover(body.id) else {
                     continue;
                 };
-                body.prev_center_mm = body.center_mm;
+                let was_asleep = self.sleeping.contains(&(zone.id, body.id));
+                let old_center = body.center_mm;
+                body.prev_center_mm = old_center;
                 body.center_mm = mover.body().center();
                 body.velocity_mm_s = mover.velocity();
                 body.stuck_ticks = mover.blocked_ticks();
+                if was_asleep
+                    && (body.center_mm != old_center
+                        || body.velocity_mm_s != [0; 3]
+                        || body.angular_velocity_mrad_s != [0; 3])
+                {
+                    disturbed.push((zone.id, body.id));
+                }
                 bodies += 1;
             }
             // Incremental broad phase: when the body table kept the same ids
@@ -70,12 +83,23 @@ impl World {
                 rebuilds += 1;
             } else {
                 for (index, body) in zone.bodies.iter().enumerate() {
+                    // A sleeping body's box did not change; leave its grid slot
+                    // untouched and count the skipped iteration.
+                    if self.sleeping.contains(&(zone.id, body.id)) {
+                        continue;
+                    }
                     if zone.grid.update(index as u32, body.broad_aabb()) {
                         updates += 1;
                     }
                 }
             }
         }
+        for (zone, id) in disturbed {
+            self.wake_body_island(zone, id);
+        }
+        // An awake dynamic body sweeping into a sleeper wakes that island
+        // before the contact/OBB passes would otherwise ignore it.
+        self.wake_sleepers_touched();
         self.grid_rebuilds += rebuilds;
         self.grid_updates += updates;
         self.apply_static_contacts();
@@ -100,11 +124,18 @@ impl World {
         self.rebuild_support(support_before, dt_ns > 0);
         self.integrate_spin_changes(dt_ns, &before_support);
         self.observe_triggers();
+        // Six body-level solver stages (grid patch, static contacts, sphere
+        // contacts, spin integration, OBB contacts, support rebuild) skipped
+        // one iteration for every body that stayed asleep through this tick.
+        let skipped = self.sleeping.len() as u64 * 6;
+        self.update_sleep();
         let stats = WorldStats {
             ticks: self.ticks,
             bodies,
             grid_rebuilds: rebuilds,
             grid_updates: updates,
+            sleeping_bodies: self.sleeping.len() as u64,
+            solver_skipped: skipped,
             solver,
         };
         self.last_stats = Some(stats);
@@ -132,7 +163,7 @@ impl World {
     /// box rider's centre must stay over the disc so it cannot overhang; a
     /// capsule rider's centre may sit outside the disc because its bottom sphere
     /// still reaches the cap.
-    pub(super) fn rides_platform(body: &Body, platform: &StaticBox) -> bool {
+    pub(crate) fn rides_platform(body: &Body, platform: &StaticBox) -> bool {
         let top = platform.aabb();
         let aabb = body.broad_aabb();
         match platform.shape() {

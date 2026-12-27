@@ -236,7 +236,7 @@ impl World {
         let mut driven: Vec<(u64, u64, [i64; 3], [i64; 3])> = Vec::new();
         for zone in &self.zones {
             for body in &zone.bodies {
-                if body.mass == 0 {
+                if body.mass == 0 || self.is_sleeping(zone.id, body.id) {
                     continue;
                 }
                 // Use the pre-solver centre: a body may have rolled or slid a

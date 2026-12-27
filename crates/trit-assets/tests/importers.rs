@@ -162,7 +162,7 @@ fn level_importer_world_roundtrip_auto_and_explicit() {
     let body = world.spawn(1, Aabb::new([-10, 10, -10], [10, 30, 10]), [0, 0, 0], 1);
     assert_eq!(body, 1);
     let text = world.to_scene_text();
-    assert!(text.starts_with("trit-world 16\n"));
+    assert!(text.starts_with("trit-world 17\n"));
 
     let artifacts = run(&registry, "level", text.as_bytes(), &[]).expect("auto world");
     assert_eq!(artifacts.len(), 1);
