@@ -17,7 +17,8 @@ use crate::body::{BodyDesc, RigidBody};
 use crate::field::{FieldId, ForceField};
 use crate::joint::{
     hinge_angle_of, solve_hinge_actuators, solve_joint_positions, solve_joint_velocities,
-    solve_springs, Joint, JointId, JointKind, JointSettings, JointSolveState,
+    solve_springs, warm_start_hinge_actuators, Joint, JointId, JointKind, JointSettings,
+    JointSolveState, JointWarmState,
 };
 use crate::math::{add, dot, is_finite3, length_sq, scale, Vec3};
 use crate::shape::Shape;
@@ -245,6 +246,9 @@ pub struct PhysicsWorld {
     /// Contact impulses of the previous step, used to warm-start the solver
     /// when [`SolverConfig::warm_start`] is on.
     contact_cache: Vec<CachedManifold>,
+    /// Hinge motor/limit impulses of the previous step, parallel to `joints`
+    /// and used to warm-start the actuator rows under the same switch.
+    joint_warm: Vec<JointWarmState>,
     step_index: u64,
 }
 
@@ -264,6 +268,7 @@ impl PhysicsWorld {
             config: SolverConfig::default(),
             contacts: Vec::new(),
             contact_cache: Vec::new(),
+            joint_warm: Vec::new(),
             step_index: 0,
         }
     }
@@ -363,6 +368,7 @@ impl PhysicsWorld {
             kind,
             settings,
         });
+        self.joint_warm.push(JointWarmState::default());
         Some(id)
     }
 
@@ -374,6 +380,9 @@ impl PhysicsWorld {
             return false;
         };
         joint.settings = settings;
+        if let Some(warm) = self.joint_warm.get_mut(id.0) {
+            *warm = JointWarmState::default();
+        }
         true
     }
 
@@ -400,6 +409,9 @@ impl PhysicsWorld {
             return false;
         };
         joint.kind = kind;
+        if let Some(warm) = self.joint_warm.get_mut(id.0) {
+            *warm = JointWarmState::default();
+        }
         true
     }
 
@@ -409,12 +421,16 @@ impl PhysicsWorld {
             return false;
         }
         self.joints.swap_remove(id.0);
+        if id.0 < self.joint_warm.len() {
+            self.joint_warm.swap_remove(id.0);
+        }
         true
     }
 
     /// Removes every joint.
     pub fn clear_joints(&mut self) {
         self.joints.clear();
+        self.joint_warm.clear();
     }
 
     /// All joints in id order.
@@ -661,6 +677,15 @@ impl PhysicsWorld {
         let dynamic_bodies = self.bodies.iter().filter(|b| b.is_active()).count();
         let broken_before = self.broken.len();
         let mut joint_states = vec![JointSolveState::default(); self.joints.len()];
+        if self.config.warm_start {
+            for (index, state) in joint_states.iter_mut().enumerate() {
+                if let Some(warm) = self.joint_warm.get(index) {
+                    state.motor_impulse = warm.motor_impulse;
+                    state.limit_lower = warm.limit_lower;
+                    state.limit_upper = warm.limit_upper;
+                }
+            }
+        }
 
         // 1. Force fields: sampled in ascending body index, then field id
         //    order, and added as central forces for this step's integration.
@@ -705,6 +730,9 @@ impl PhysicsWorld {
         //     starts from last step's answer instead of from zero.
         if self.config.warm_start {
             warm_start_manifolds(&mut self.bodies, &mut manifolds, &self.contact_cache);
+            if !self.joints.is_empty() {
+                warm_start_hinge_actuators(&mut self.bodies, &self.joints, dt, &mut joint_states);
+            }
         }
 
         // 4. Sequential impulse solver: contacts first, then joints in
@@ -743,6 +771,22 @@ impl PhysicsWorld {
                     .collect(),
             })
             .collect();
+
+        // 5a. Cache this step's joint actuator impulses for the next step's
+        //     warm start; joints that break below are filtered out with their
+        //     cache entries.
+        if self.config.warm_start {
+            self.joint_warm = joint_states
+                .iter()
+                .map(|state| JointWarmState {
+                    motor_impulse: state.motor_impulse,
+                    limit_lower: state.limit_lower,
+                    limit_upper: state.limit_upper,
+                })
+                .collect();
+        } else {
+            self.joint_warm.clear();
+        }
 
         // 5b. Cache this step's solved impulses for the next step's warm
         //     start (body-local anchors were stored at contact detection).
@@ -798,7 +842,9 @@ impl PhysicsWorld {
         // 8. Break joints whose accumulated constraint impulse exceeded their
         //    threshold; removed joints are reported through `broken_joints`.
         if !self.joints.is_empty() {
+            let old_warm = std::mem::take(&mut self.joint_warm);
             let mut kept = Vec::with_capacity(self.joints.len());
+            let mut kept_warm = Vec::with_capacity(old_warm.len());
             for (index, joint) in self.joints.drain(..).enumerate() {
                 let state = &joint_states[index];
                 let broke = state.broken
@@ -811,9 +857,15 @@ impl PhysicsWorld {
                     self.broken.push(joint);
                 } else {
                     kept.push(joint);
+                    if let Some(warm) = old_warm.get(index) {
+                        kept_warm.push(*warm);
+                    }
                 }
             }
             self.joints = kept;
+            if self.config.warm_start {
+                self.joint_warm = kept_warm;
+            }
         }
         // 9. Sleeping islands: an island whose dynamic bodies all stayed
         //    under the speed thresholds for `sleep_time` falls asleep as one.
@@ -850,4 +902,71 @@ pub fn mm_to_meters(position: [i64; 3]) -> Vec3 {
         position[1] as f64 / 1000.0,
         position[2] as f64 / 1000.0,
     ]
+}
+
+#[cfg(test)]
+mod joint_warm_tests {
+    use super::*;
+    use crate::joint::JointMotor;
+
+    fn hinge_world() -> (PhysicsWorld, JointId, BodyId) {
+        let mut world = PhysicsWorld::new([0.0; 3]);
+        let post = world.add_fixed(Shape::cube(0.05), [0.0; 3]);
+        let arm = world.add_body(
+            BodyDesc::dynamic(Shape::cuboid([0.5, 0.1, 0.1]))
+                .at([0.5, 0.0, 0.0])
+                .with_mass(1.0),
+        );
+        let settings = JointSettings {
+            limits: Some([-0.5, 0.5]),
+            motor: Some(JointMotor {
+                target_velocity: 0.0,
+                max_torque: 100.0,
+            }),
+            ..JointSettings::default()
+        };
+        let joint = world
+            .add_joint_with(
+                post,
+                arm,
+                JointKind::hinge([0.0; 3], [-0.5, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]),
+                settings,
+            )
+            .expect("hinge");
+        world.body_mut(arm).set_angular_velocity([0.0, 5.0, 0.0]);
+        (world, joint, arm)
+    }
+
+    #[test]
+    fn joint_warm_cache_is_populated_and_cleared_on_mutation() {
+        let (mut world, joint, _arm) = hinge_world();
+        assert_eq!(world.joint_warm.len(), 1);
+        world.step(1.0 / 60.0);
+        let warm = world.joint_warm[0];
+        assert!(
+            warm.motor_impulse != 0.0,
+            "motor should leave a cached braking impulse: {warm:?}"
+        );
+
+        // Changing settings, changing kind, removing and clearing all drop
+        // the cached actuator impulse.
+        assert!(world.set_joint_settings(joint, JointSettings::default()));
+        assert_eq!(world.joint_warm[0].motor_impulse, 0.0);
+        world.step(1.0 / 60.0);
+        assert!(world.set_joint(joint, JointKind::distance([0.0; 3], [0.0; 3], 1.0)));
+        assert_eq!(world.joint_warm[0].motor_impulse, 0.0);
+        assert!(world.remove_joint(joint));
+        assert!(world.joint_warm.is_empty());
+
+        let (mut world, joint, _) = hinge_world();
+        world.clear_joints();
+        assert!(world.joints.is_empty() && world.joint_warm.is_empty());
+        assert!(!world.remove_joint(joint));
+
+        // With warm starting disabled the cache stays empty.
+        let (mut world, _, _) = hinge_world();
+        world.config.warm_start = false;
+        world.step(1.0 / 60.0);
+        assert!(world.joint_warm.is_empty());
+    }
 }

@@ -336,6 +336,82 @@ fn joint_solver_is_bit_deterministic() {
 }
 
 #[test]
+fn hinge_limit_position_pass_pulls_a_deep_overshoot_back_to_the_stop() {
+    let mut world = PhysicsWorld::new([0.0; 3]);
+    let post = world.add_fixed(Shape::cube(0.05), [0.0; 3]);
+    let arm = world.add_body(
+        BodyDesc::dynamic(Shape::cuboid([0.5, 0.1, 0.1]))
+            .at([0.0; 3])
+            .with_mass(1.0)
+            .with_rotation(Quat::from_axis_angle([0.0, 1.0, 0.0], -0.8)),
+    );
+    let settings = JointSettings {
+        limits: Some([-0.5, 0.5]),
+        ..JointSettings::default()
+    };
+    let joint = world
+        .add_joint_with(
+            post,
+            arm,
+            JointKind::hinge([0.0; 3], [0.0; 3], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]),
+            settings,
+        )
+        .expect("hinge");
+    assert!((world.hinge_angle(joint).unwrap() + 0.8).abs() < 1.0e-9);
+
+    for _ in 0..12 {
+        world.step(1.0 / 60.0);
+    }
+    let angle = world.hinge_angle(joint).unwrap();
+    assert!(
+        (-0.5 - 2.0e-3..=0.5 + 2.0e-3).contains(&angle),
+        "deep overshoot should be projected back inside the stops, got {angle}"
+    );
+    let body = world.body(arm);
+    assert!(
+        body.position().iter().all(|value| value.abs() < 1.0e-6),
+        "pure rotation projection must not translate the body: {:?}",
+        body.position()
+    );
+}
+
+#[test]
+fn hinge_actuator_warm_start_keeps_a_motor_holding_without_sag() {
+    let mut world = PhysicsWorld::new([0.0; 3]);
+    let post = world.add_fixed(Shape::cube(0.05), [0.0; 3]);
+    let arm = world.add_body(
+        BodyDesc::dynamic(Shape::cuboid([0.5, 0.1, 0.1]))
+            .at([0.0; 3])
+            .with_mass(1.0),
+    );
+    let settings = JointSettings {
+        motor: Some(JointMotor {
+            target_velocity: 0.0,
+            max_torque: 100.0,
+        }),
+        ..JointSettings::default()
+    };
+    let joint = world
+        .add_joint_with(
+            post,
+            arm,
+            JointKind::hinge([0.0; 3], [0.0; 3], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]),
+            settings,
+        )
+        .expect("hinge");
+    world.body_mut(arm).set_angular_velocity([0.0, 5.0, 0.0]);
+    for _ in 0..20 {
+        world.step(1.0 / 60.0);
+    }
+    let spin = world.body(arm).angular_velocity()[1];
+    assert!(
+        spin.abs() < 1.0e-3,
+        "motor should hold relative spin at zero, got {spin}"
+    );
+    assert!(world.hinge_angle(joint).unwrap().abs() < 1.0e-3);
+}
+
+#[test]
 fn hinge_limits_stop_rotation_at_the_stops() {
     let mut world = PhysicsWorld::new([0.0; 3]);
     let post = world.add_fixed(Shape::cube(0.05), [0.0; 3]);

@@ -3,7 +3,9 @@
 
 use trit_bridge::{export_zone, import_zone, quat_from_q30, quat_to_q30};
 use trit_physics::PhysicsWorld;
-use trit_world::{Aabb, Capsule, FieldKind, FieldSpec, JointKind, World, LAYER_DEFAULT};
+use trit_world::{
+    Aabb, Capsule, FieldKind, FieldSpec, JointKind, World, WorldJointSettings, LAYER_DEFAULT,
+};
 
 const ZONE: u64 = 1;
 const DT_NS: u64 = 10_000_000;
@@ -573,4 +575,95 @@ fn rotated_off_centre_distance_anchor_tracks_lever_arm_in_both_layers() {
         pb.angular_velocity()
     );
     assert!(diff <= 80.0, "rotated anchor positions diverge: {diff} mm");
+}
+
+#[test]
+fn hinge_limit_position_projection_matches_between_layers() {
+    let mut world = World::new(2_000);
+    let anchor = world.spawn(ZONE, cube([0, 0, 0], 50), [0; 3], 0);
+    let bob = world.spawn(ZONE, cube([0, 0, 0], 100), [0; 3], 2);
+    // Start 0.8 rad about +Y, which is 0.3 rad past the -0.5 rad lower stop.
+    let half = -0.4_f64;
+    let scale = (1i64 << 30) as f64;
+    let start_q30 = [
+        0,
+        (half.sin() * scale).round() as i32,
+        0,
+        (half.cos() * scale).round() as i32,
+    ];
+    assert!(world.set_body_orientation_q30(ZONE, bob, start_q30));
+    let settings = WorldJointSettings {
+        limits_urad: Some([-500_000, 500_000]),
+        collide_connected: false,
+        ..WorldJointSettings::default()
+    };
+    let joint = world
+        .add_joint_with_settings(
+            ZONE,
+            anchor,
+            bob,
+            JointKind::Hinge {
+                anchor_a_mm: [0; 3],
+                anchor_b_mm: [0; 3],
+                axis_a_micro: [0, 1_000_000, 0],
+                axis_b_micro: [0, 1_000_000, 0],
+            },
+            settings,
+        )
+        .expect("hinge");
+
+    let mut physics = PhysicsWorld::new([0.0; 3]);
+    let imported = import_zone(&mut physics, &world, ZONE);
+    let pbob = physics_body_id(&imported.bodies, bob);
+    let pjoint = imported
+        .joints
+        .iter()
+        .find(|(id, _)| *id == joint)
+        .map(|(_, handle)| *handle)
+        .expect("imported hinge");
+    physics
+        .body_mut(pbob)
+        .set_rotation(quat_from_q30(start_q30));
+    let before_world = world.hinge_angle_urad(joint).expect("hinge angle") as f64 / 1.0e6;
+    let before_physics = physics.hinge_angle(pjoint).expect("physics hinge angle");
+    assert!((before_world + 0.8).abs() < 0.01, "{before_world}");
+    assert!((before_physics + 0.8).abs() < 1.0e-6, "{before_physics}");
+
+    for _ in 0..20 {
+        world.tick(DT_NS);
+        physics.step(DT);
+    }
+    let w_angle = world.hinge_angle_urad(joint).expect("hinge angle") as f64 / 1.0e6;
+    let p_angle = physics.hinge_angle(pjoint).expect("physics hinge angle");
+    let wb = world.zone(ZONE).unwrap().body(bob).unwrap();
+    let pb = physics.body(pbob);
+    println!(
+        "limit projection: world angle={w_angle} c={:?}; physics angle={p_angle} c={:?}",
+        wb.center_mm,
+        pb.position().map(|v| v * 1000.0)
+    );
+    assert!(
+        (-0.503..=0.503).contains(&w_angle),
+        "world limit projection should land on the stop: {w_angle}"
+    );
+    assert!(
+        (-0.503..=0.503).contains(&p_angle),
+        "physics limit projection should land on the stop: {p_angle}"
+    );
+    assert!(
+        (w_angle - p_angle).abs() < 0.01,
+        "limit projection angles diverge: world={w_angle} physics={p_angle}"
+    );
+    assert!(
+        wb.center_mm.iter().all(|value| value.abs() <= 5),
+        "world limit projection translated the body: {:?}",
+        wb.center_mm
+    );
+    for axis in 0..3 {
+        assert!(
+            pb.position()[axis].abs() <= 0.005,
+            "physics limit projection translated axis {axis}: {:?}",
+            pb.position()
+        );
+    }
 }

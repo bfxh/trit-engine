@@ -87,6 +87,11 @@
   - 180° 反向退化：`halfTurn` / `alignmentErrorWithFallback` 与 `half_turn_nonneg`、`nonantiparallel_uses_cross`、`antiparallel_fallback_uses_half_turn`、`antiparallel_bias_nonneg`、`antiparallel_split_zeroes_half_turn` 说明非反平行时使用叉积方向、恰好反平行时回退到 `π·t1` 且偏置非负、split 位置修正一步抹平半周转角。
   - 未建模：Q30 四元数旋转与归一化、整数除法截断与饱和、`MAX_ANGULAR_BIAS_MRAD_S` 上限、缓存失效路径与断裂预算（由 Rust 单测与跨层 parity 覆盖）。
 
+- 铰链执行器稳定化（第 125 轮，`TritEngine/JointKernel.lean`，对应 `trit-world/src/joints.rs` 的 warm-start 马达/限位回放与 `correct_hinge_limits_position`，以及 `trit-physics/src/joint.rs` 的 `warm_start_hinge_actuators` 与 `solve_joint_positions` 限位投影）：
+  - 限位位置投影：`limitPositionDelta` 给出区间外的带符号越界量（下界 `min-angle`、上界 `max-angle`、区间内 `0`）；`limit_position_delta_zero_inside`、`lower_limit_position_delta_lands_on_min`、`upper_limit_position_delta_lands_on_max` 说明区间内不做修正、越界时一步落到停止位；`limitShareA` / `limitShareB` 与 `limit_split_shares_sum`、`limit_split_lands_on_lower_stop` 说明按逆惯量分配的双方转角份额之和等于完整越界量，下停止位被精确抹平且不改变速度。
+  - 限位 warm-start 释放：`releaseLimit`、`warm_limit_kept_when_penetrating`、`warm_limit_released_when_clear` 说明缓存单边冲量只在停止位仍被穿透时重放，限位解除即归零。
+  - 未建模：Q30 整数限位换算、`correct_hinge_limits_position` 的整数截断、禁用 `warm_start` 的缓存清空路径、断裂预算、`axis_ok` 轴变化失效与锚点/对齐 sweep 耦合（由 Rust 单测与跨层 parity 覆盖）。
+
 以上定理都在各自文件末尾 `#print axioms` 自检，只依赖 `propext` / `Classical.choice` / `Quot.sound`（或零公理），没有 `sorry`。
 
 ## 未验证

@@ -75,6 +75,20 @@ rational identities the integer code approximates (one truncation per division).
     near `dot ≤ −1 + ε` the alignment error is the deterministic half turn
     (`π·t1`), which produces a non-negative restoring bias and is cancelled by
     the inverse-inertia weighted split correction exactly like a regular row.
+* **Hinge actuator warm start and limit position projection** (round 125):
+  - `limitPositionDelta`: signed angular overshoot outside `[min, max]`
+    (`min - angle` below, `max - angle` above, `0` inside);
+  - `limit_position_delta_zero_inside`, `lower_limit_position_delta_lands_on_min`
+    and `upper_limit_position_delta_lands_on_max`: the signed overshoot leaves
+    an in-range angle untouched and lands an out-of-range angle on the stop;
+  - `limitShareA` / `limitShareB` and `limit_split_shares_sum`: the two
+    inverse-inertia weighted body shares sum to the full signed overshoot;
+    `limit_split_lands_on_lower_stop` closes a lower-stop violation exactly,
+    with velocities untouched (split position pass);
+  - `releaseLimit`, `warm_limit_kept_when_penetrating` and
+    `warm_limit_released_when_clear`: a cached one-sided limit impulse is
+    replayed only while its stop is still penetrated, so the actuator
+    warm-start cache cannot push past a cleared limit.
 
 `isqrt` exactness, `i128` truncation and saturation are not modelled here; the
 Rust tests assert the integer bounds around these identities.
@@ -699,6 +713,88 @@ theorem antiparallel_split_zeroes_half_turn {ka kb : Rat}
     halfTurn + splitShareB halfTurn ka kb - splitShareA halfTurn ka kb = 0 :=
   hinge_alignment_split_zeroes_row (row := halfTurn) hsum
 
+/-- Signed hinge-limit overshoot for split position projection: positive
+below the lower stop (`min - angle`), negative above the upper stop
+(`max - angle`), zero inside `[min, max]`. -/
+def limitPositionDelta (angle min max : Rat) : Rat :=
+  if angle < min then min - angle else if max < angle then max - angle else 0
+
+/-- An angle already inside its limits needs no split position correction. -/
+theorem limit_position_delta_zero_inside {angle min max : Rat}
+    (hlo : min ≤ angle) (hhi : angle ≤ max) :
+    limitPositionDelta angle min max = 0 := by
+  unfold limitPositionDelta
+  have h1 : ¬ angle < min := by grind
+  have h2 : ¬ max < angle := by grind
+  simp [h1, h2]
+
+/-- Below the lower stop, adding the signed overshoot lands the angle exactly
+on `min`. -/
+theorem lower_limit_position_delta_lands_on_min {angle min max : Rat}
+    (h : angle < min) :
+    angle + limitPositionDelta angle min max = min := by
+  unfold limitPositionDelta
+  simp [h]
+  grind
+
+/-- Above the upper stop, adding the (negative) signed overshoot lands the
+angle exactly on `max`. -/
+theorem upper_limit_position_delta_lands_on_max {angle min max : Rat}
+    (hmin : min ≤ max) (h : max < angle) :
+    angle + limitPositionDelta angle min max = max := by
+  unfold limitPositionDelta
+  have h1 : ¬ angle < min := by grind
+  simp [h1, h]
+  grind
+
+/-- Signed angular overshoot applied to body `a` by the limit split pass
+(`-desired·ka/(ka+kb)` about the hinge axis). -/
+def limitShareA (desired ka kb : Rat) : Rat := desired * ka / (ka + kb)
+
+/-- Signed angular overshoot applied to body `b` by the limit split pass
+(`+desired·kb/(ka+kb)` about the hinge axis). -/
+def limitShareB (desired ka kb : Rat) : Rat := desired * kb / (ka + kb)
+
+/-- Inverse-inertia weighted shares of the split limit projection sum to the
+full signed overshoot. -/
+theorem limit_split_shares_sum {desired ka kb : Rat}
+    (hsum : ka + kb ≠ 0) :
+    limitShareA desired ka kb + limitShareB desired ka kb = desired := by
+  unfold limitShareA limitShareB
+  rw [Rat.div_def, Rat.div_def]
+  have hinv : (ka + kb) * (ka + kb)⁻¹ = 1 := Rat.mul_inv_cancel _ hsum
+  grind
+
+/-- A lower-stop overshoot is closed by the split share sum: the relative
+hinge angle lands exactly on `min` without touching velocities. -/
+theorem limit_split_lands_on_lower_stop {angle min max ka kb : Rat}
+    (h : angle < min) (hsum : ka + kb ≠ 0) :
+    angle
+      + limitShareA (limitPositionDelta angle min max) ka kb
+      + limitShareB (limitPositionDelta angle min max) ka kb = min := by
+  unfold limitPositionDelta
+  simp [h]
+  have hs := limit_split_shares_sum (desired := min - angle) (ka := ka) (kb := kb) hsum
+  grind
+
+/-- Warm-started limit impulse retained while its stop is still penetrated. -/
+def releaseLimit (penetrating : Prop) [Decidable penetrating] (cached : Rat) : Rat :=
+  if penetrating then cached else 0
+
+theorem warm_limit_kept_when_penetrating {penetrating : Prop} [Decidable penetrating]
+    (h : penetrating) (cached : Rat) :
+    releaseLimit penetrating cached = cached := by
+  unfold releaseLimit
+  simp [h]
+
+/-- Warm-started limit impulse dropped once the stop is clear, so a stale
+one-sided impulse is never replayed outside the limit. -/
+theorem warm_limit_released_when_clear {penetrating : Prop} [Decidable penetrating]
+    (h : ¬ penetrating) (cached : Rat) :
+    releaseLimit penetrating cached = 0 := by
+  unfold releaseLimit
+  simp [h]
+
 #print axioms joint_projection_closes_gap
 #print axioms joint_projection_com
 #print axioms joint_hinge_closes_gap
@@ -747,5 +843,12 @@ theorem antiparallel_split_zeroes_half_turn {ka kb : Rat}
 #print axioms nonantiparallel_uses_cross
 #print axioms antiparallel_bias_nonneg
 #print axioms antiparallel_split_zeroes_half_turn
+#print axioms limit_position_delta_zero_inside
+#print axioms lower_limit_position_delta_lands_on_min
+#print axioms upper_limit_position_delta_lands_on_max
+#print axioms limit_split_shares_sum
+#print axioms limit_split_lands_on_lower_stop
+#print axioms warm_limit_kept_when_penetrating
+#print axioms warm_limit_released_when_clear
 
 end TritEngine.JointKernel

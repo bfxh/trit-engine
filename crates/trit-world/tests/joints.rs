@@ -1454,6 +1454,34 @@ fn hinge_motor_drives_relative_spin_and_respects_torque_cap() {
 }
 
 #[test]
+fn hinge_limit_position_projection_pulls_a_deep_overshoot_back_to_the_stop() {
+    let (mut world, id, _door) = hinged_door(WorldJointSettings {
+        limits_urad: Some([-50_000, 50_000]),
+        motor: None,
+        break_impulse: None,
+        collide_connected: false,
+    });
+    // Deep yaw offset: -0.09 rad is 40 mrad past the lower stop.
+    let half = -0.045_f64;
+    let scale = (1i64 << 30) as f64;
+    let s = (half.sin() * scale).round() as i32;
+    let w = (half.cos() * scale).round() as i32;
+    assert!(world.set_body_orientation_q30(1, _door, [0, s, 0, w]));
+    let before = world.hinge_angle_urad(id).expect("hinge angle");
+    assert!(
+        (before + 90_000).abs() <= 1_000,
+        "setup angle should be -90 mrad, got {before}"
+    );
+
+    world.tick(DT);
+    let after = world.hinge_angle_urad(id).expect("hinge angle");
+    assert!(
+        (-51_000..=51_000).contains(&after),
+        "one tick of position projection should bring a deep overshoot back to the stop, got {after}"
+    );
+}
+
+#[test]
 fn hinge_limits_stop_rotation_and_push_back_inside_the_range() {
     let (mut unconstrained, _, _unconstrained_door) = hinged_door(WorldJointSettings {
         limits_urad: None,

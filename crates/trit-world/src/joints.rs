@@ -58,14 +58,21 @@ impl HingeFrame {
 
 /// Warm-start impulses carried from one tick to the next for one hinge:
 /// accumulated point-anchor impulses along the three world axes, accumulated
-/// alignment torques along the previous tick's two tangent rows, and the
-/// hinge axis the alignment cache was computed for (so a large axis rotation
-/// discards the stale torque cache).
+/// alignment torques along the previous tick's two tangent rows, the hinge
+/// axis the alignment cache was computed for (so a large axis rotation
+/// discards the stale torque cache), and the actuator rows' accumulated motor
+/// and lower/upper limit impulses.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct JointWarmState {
     anchor: [i128; 3],
     align: [i128; 2],
     align_axis: [i128; 3],
+    /// Motor angular impulse about the pin (`kg·mm²/s`, signed).
+    motor: i128,
+    /// Lower-limit angular impulse (`>= 0`).
+    lower_limit: i128,
+    /// Upper-limit angular impulse (`<= 0`).
+    upper_limit: i128,
 }
 
 /// Q30 one, the fixed-point scale for constraint directions.
@@ -661,6 +668,24 @@ impl World {
         let tangents = tangent_basis_q30(frame0.axis_a);
         let axis_ok = warm.align_axis != [0; 3]
             && dot(warm.align_axis, frame0.axis_a) > Q30 * Q30 - Q30 * Q30 / WARM_AXIS_TOLERANCE;
+        let axis = frame0.axis_a;
+        // Actuators turn the door about its pin, so their effective inertia
+        // includes the parallel-axis term `m·L²`.
+        let (_, axis_arm_a) = world_anchor(&a0, anchor_a);
+        let (_, axis_arm_b) = world_anchor(&b0, anchor_b);
+        let k_axis = angular_axis_inv_scaled_at_point(&a0, axis_arm_a, axis)
+            + angular_axis_inv_scaled_at_point(&b0, axis_arm_b, axis);
+        let angle = i128::from(frame0.angle_urad);
+        let limit_bias = |penetration: i128| -> i128 {
+            (penetration * NS_PER_S / (BAUMGARTE_DEN * i128::from(dt_ns) * 1_000))
+                .min(MAX_ANGULAR_BIAS_MRAD_S)
+        };
+        let motor_cap = joint.settings.motor.map_or(0, |motor| {
+            i128::from(motor.max_torque_mnm) * i128::from(dt_ns) / 1_000_000
+        });
+        let mut motor_total = 0i128;
+        let mut lower_total = 0i128;
+        let mut upper_total = 0i128;
         if dt_ns > 0 {
             if warm.anchor != [0; 3] {
                 let (_, ra) = world_anchor(&a0, anchor_a);
@@ -690,6 +715,47 @@ impl World {
                     }
                 }
             }
+            // Actuator warm start: replay the previous tick's motor and limit
+            // impulses when the hinge axis is still the one they were solved
+            // for. Cached limit impulses are kept only while that stop is
+            // still penetrated; the motor is clamped to today's torque cap.
+            if k_axis > 0 && axis_ok {
+                if joint.settings.motor.is_some() && motor_cap > 0 {
+                    let replay = warm.motor.clamp(-motor_cap, motor_cap);
+                    if replay != 0 {
+                        motor_total = replay;
+                        self.apply_hinge_impulse_at_anchor(
+                            joint.zone, &a0, &b0, axis_arm_a, axis_arm_b, axis, replay,
+                        );
+                    }
+                }
+                if let Some([min, max]) = joint.settings.limits_urad {
+                    if i128::from(min) - angle > 0 && warm.lower_limit > 0 {
+                        lower_total = warm.lower_limit;
+                        self.apply_hinge_impulse_at_anchor(
+                            joint.zone,
+                            &a0,
+                            &b0,
+                            axis_arm_a,
+                            axis_arm_b,
+                            axis,
+                            lower_total,
+                        );
+                    }
+                    if angle - i128::from(max) > 0 && warm.upper_limit < 0 {
+                        upper_total = warm.upper_limit;
+                        self.apply_hinge_impulse_at_anchor(
+                            joint.zone,
+                            &a0,
+                            &b0,
+                            axis_arm_a,
+                            axis_arm_b,
+                            axis,
+                            upper_total,
+                        );
+                    }
+                }
+            }
         }
 
         if dt_ns > 0 {
@@ -708,24 +774,6 @@ impl World {
                     / (BAUMGARTE_DEN * i128::from(dt_ns) * 1_000))
                     .clamp(-MAX_ANGULAR_BIAS_MRAD_S, MAX_ANGULAR_BIAS_MRAD_S);
             }
-            let axis = frame0.axis_a;
-            // Actuators turn the door about its pin, so their effective
-            // inertia includes the parallel-axis term `m·L²`.
-            let (_, axis_arm_a) = world_anchor(&a0, anchor_a);
-            let (_, axis_arm_b) = world_anchor(&b0, anchor_b);
-            let k_axis = angular_axis_inv_scaled_at_point(&a0, axis_arm_a, axis)
-                + angular_axis_inv_scaled_at_point(&b0, axis_arm_b, axis);
-            let angle = i128::from(frame0.angle_urad);
-            let limit_bias = |penetration: i128| -> i128 {
-                (penetration * NS_PER_S / (BAUMGARTE_DEN * i128::from(dt_ns) * 1_000))
-                    .min(MAX_ANGULAR_BIAS_MRAD_S)
-            };
-            let motor_cap = joint.settings.motor.map_or(0, |motor| {
-                i128::from(motor.max_torque_mnm) * i128::from(dt_ns) / 1_000_000
-            });
-            let mut motor_total = 0i128;
-            let mut lower_total = 0i128;
-            let mut upper_total = 0i128;
 
             for _ in 0..HINGE_VELOCITY_ITERATIONS {
                 for index in 0..2 {
@@ -901,6 +949,9 @@ impl World {
                     anchor: anchor_total,
                     align: align_total,
                     align_axis: frame0.axis_a,
+                    motor: motor_total,
+                    lower_limit: lower_total,
+                    upper_limit: upper_total,
                 },
             );
         }
@@ -908,10 +959,14 @@ impl World {
         let mut moved = false;
         // Anchor rows are projected one world axis at a time and rotate the
         // bodies through their lever arms, so correcting X perturbs Z. Sweep
-        // anchor and alignment a few times until the coupled rows stop moving.
+        // anchor, alignment and limit rows a few times until the coupled rows
+        // stop moving.
         for _ in 0..4 {
             let mut sweep = self.correct_hinge_anchor_position(joint, anchor_a, anchor_b);
             if self.correct_hinge_alignment_position(joint) {
+                sweep = true;
+            }
+            if self.correct_hinge_limits_position(joint) {
                 sweep = true;
             }
             if !sweep {
@@ -997,6 +1052,62 @@ impl World {
                 delta_a[axis] += tangent[axis] * share_a / Q30;
             }
         }
+        let moved_a = self.rotate_body_orientation_urad(joint.zone, joint.a, delta_a);
+        let moved_b = self.rotate_body_orientation_urad(joint.zone, joint.b, delta_b);
+        moved_a || moved_b
+    }
+
+    /// Split positional projection of a hinge's angular limits: rotates the
+    /// two bodies about the hinge axis by inverse-inertia weighted shares of
+    /// the signed overshoot (`min - angle` below the lower stop, `max - angle`
+    /// above the upper stop). Like the alignment split pass it changes neither
+    /// velocities nor the break budget, so a hard stop does not inject bounce
+    /// velocity.
+    fn correct_hinge_limits_position(&mut self, joint: &WorldJoint) -> bool {
+        let Some([min, max]) = joint.settings.limits_urad else {
+            return false;
+        };
+        if min > max {
+            return false;
+        }
+        let Some([a, b]) = self.joint_bodies(joint.zone, joint.a, joint.b) else {
+            return false;
+        };
+        let Some(frame) = hinge_frame(&a, &b, &joint.kind) else {
+            return false;
+        };
+        let angle = i128::from(frame.angle_urad);
+        let desired = if angle < i128::from(min) {
+            i128::from(min) - angle
+        } else if angle > i128::from(max) {
+            i128::from(max) - angle
+        } else {
+            0
+        };
+        if desired == 0 {
+            return false;
+        }
+        let k_a = angular_axis_inv_scaled(&a, frame.axis_a);
+        let k_b = angular_axis_inv_scaled(&b, frame.axis_a);
+        let k = k_a + k_b;
+        if k <= 0 {
+            return false;
+        }
+        let share_b = desired * k_b / k;
+        let share_a = desired * k_a / k;
+        // A positive rotation of `b` about the hinge axis (and/or a negative
+        // rotation of `a`) increases the relative hinge angle, so the weighted
+        // shares move the angle from `angle` to the violated stop.
+        let delta_b = [
+            frame.axis_a[0] * share_b / Q30,
+            frame.axis_a[1] * share_b / Q30,
+            frame.axis_a[2] * share_b / Q30,
+        ];
+        let delta_a = [
+            -frame.axis_a[0] * share_a / Q30,
+            -frame.axis_a[1] * share_a / Q30,
+            -frame.axis_a[2] * share_a / Q30,
+        ];
         let moved_a = self.rotate_body_orientation_urad(joint.zone, joint.a, delta_a);
         let moved_b = self.rotate_body_orientation_urad(joint.zone, joint.b, delta_b);
         moved_a || moved_b
@@ -1571,7 +1682,7 @@ fn isqrt(n: i128) -> i128 {
 
 #[cfg(test)]
 mod tests {
-    use super::{JointKind, World, WorldJointSettings};
+    use super::{JointKind, World, WorldJointMotor, WorldJointSettings};
     use trit_spatial::Capsule;
 
     const DT: u64 = 16_666_667;
@@ -1640,5 +1751,39 @@ mod tests {
 
         world.clear_joints();
         assert!(world.joint_warm.is_empty());
+    }
+
+    #[test]
+    fn hinge_actuator_warm_start_cache_is_populated_and_invalidated() {
+        let (mut world, id) = hinge_setup();
+        let settings = WorldJointSettings {
+            // The door starts at angle 0, below the lower stop at 1 mrad, and
+            // spins at 400 mrad/s against a motor targeting 0.
+            limits_urad: Some([1_000, 500_000]),
+            motor: Some(WorldJointMotor {
+                target_velocity_mrad_s: 0,
+                max_torque_mnm: 1_000,
+            }),
+            ..WorldJointSettings::default()
+        };
+        assert!(world.set_joint_settings(id, settings));
+        world.tick(DT);
+        let warm = world.joint_warm.get(&id).copied().expect("warm state");
+        assert!(
+            warm.motor != 0,
+            "motor target 0 should leave a braking impulse: {:?}",
+            warm
+        );
+        assert!(
+            warm.lower_limit > 0,
+            "angle below the lower stop should leave a positive limit impulse: {:?}",
+            warm
+        );
+        assert_eq!(warm.upper_limit, 0, "upper stop is inactive: {:?}", warm);
+
+        let second = world.joint_warm.get(&id).copied().unwrap_or_default();
+        assert!(second.lower_limit > 0, "limit cache survives a tick");
+        assert!(world.set_joint_settings(id, WorldJointSettings::default()));
+        assert!(!world.joint_warm.contains_key(&id));
     }
 }

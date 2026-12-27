@@ -176,7 +176,9 @@ pub struct JointSettings {
 
 /// Per-joint scratch state accumulated during one step: limit and motor
 /// impulse accumulators and the total constraint impulse magnitude (used for
-/// the break threshold). Rebuilt from zero on every step.
+/// the break threshold). The actuator accumulators are seeded from
+/// [`JointWarmState`] when warm starting is on; the load itself is always
+/// rebuilt from zero on every step.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct JointSolveState {
     /// Accumulated impulse magnitude this step (N·s; springs use `|F|·dt`).
@@ -190,6 +192,19 @@ pub(crate) struct JointSolveState {
     /// The joint hit its break threshold this step: remaining constraint rows
     /// are skipped and the joint is removed at the end of the step.
     pub broken: bool,
+}
+
+/// Actuator impulses carried from one step to the next for one joint, used
+/// to warm start the hinge motor and limit rows. Kept parallel to the joint
+/// table and cleared whenever that joint's kind or settings change.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct JointWarmState {
+    /// Cached motor angular impulse (N·m·s).
+    pub motor_impulse: f64,
+    /// Cached lower-limit angular impulse (N·m·s, `>= 0`).
+    pub limit_lower: f64,
+    /// Cached upper-limit angular impulse (N·m·s, `<= 0`).
+    pub limit_upper: f64,
 }
 
 /// Budgets one impulse of magnitude `magnitude` against the joint's break
@@ -684,6 +699,100 @@ pub(crate) fn hinge_angle_of(
     Some((sin_part.atan2(cos_part), axis))
 }
 
+/// Applies one hinge-axis torque impulse (`+` on `b`, `-` on `a`).
+fn apply_hinge_actuator_impulse(a: &mut RigidBody, b: &mut RigidBody, axis: Vec3, delta: f64) {
+    if !delta.is_finite() || delta == 0.0 {
+        return;
+    }
+    let torque = scale(axis, delta);
+    if a.is_dynamic() {
+        a.angular_velocity = sub(a.angular_velocity, a.inv_inertia_world(torque));
+    }
+    if b.is_dynamic() {
+        b.angular_velocity = add(b.angular_velocity, b.inv_inertia_world(torque));
+    }
+}
+
+/// Replays the previous step's cached motor and limit impulses before the
+/// velocity iterations, seeding [`JointSolveState`] with them. A cached limit
+/// impulse is kept only while the hinge angle still penetrates that same stop;
+/// a cached motor impulse is clamped to today's `max_torque · dt` cap. Cached
+/// impulses for non-hinge joints or invalid parameters are dropped.
+pub(crate) fn warm_start_hinge_actuators(
+    bodies: &mut [RigidBody],
+    joints: &[Joint],
+    dt: f64,
+    states: &mut [JointSolveState],
+) {
+    if dt <= 0.0 {
+        return;
+    }
+    for (index, joint) in joints.iter().enumerate() {
+        let Some(state) = states.get_mut(index) else {
+            continue;
+        };
+        let Some((ia, ib)) = body_indices(joint, bodies.len()) else {
+            state.motor_impulse = 0.0;
+            state.limit_lower = 0.0;
+            state.limit_upper = 0.0;
+            continue;
+        };
+        let Some((angle, axis)) = hinge_angle_of(&bodies[ia], &bodies[ib], &joint.kind) else {
+            state.motor_impulse = 0.0;
+            state.limit_lower = 0.0;
+            state.limit_upper = 0.0;
+            continue;
+        };
+        let mut a = bodies[ia];
+        let mut b = bodies[ib];
+        let k = dot(axis, a.inv_inertia_world(axis)) + dot(axis, b.inv_inertia_world(axis));
+        if !k.is_finite() || k < MIN_K {
+            state.motor_impulse = 0.0;
+            state.limit_lower = 0.0;
+            state.limit_upper = 0.0;
+            continue;
+        }
+        let motor = if let Some(motor) = joint.settings.motor {
+            if motor.max_torque.is_finite()
+                && motor.max_torque >= 0.0
+                && motor.target_velocity.is_finite()
+            {
+                let cap = motor.max_torque * dt;
+                let cached = if state.motor_impulse.is_finite() {
+                    state.motor_impulse.clamp(-cap, cap)
+                } else {
+                    0.0
+                };
+                apply_hinge_actuator_impulse(&mut a, &mut b, axis, cached);
+                cached
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let mut lower = 0.0;
+        let mut upper = 0.0;
+        if let Some([min, max]) = joint.settings.limits {
+            if min.is_finite() && max.is_finite() && min <= max {
+                if angle < min && state.limit_lower.is_finite() {
+                    lower = state.limit_lower.max(0.0);
+                }
+                if angle > max && state.limit_upper.is_finite() {
+                    upper = state.limit_upper.min(0.0);
+                }
+            }
+        }
+        apply_hinge_actuator_impulse(&mut a, &mut b, axis, lower);
+        apply_hinge_actuator_impulse(&mut a, &mut b, axis, upper);
+        state.motor_impulse = motor;
+        state.limit_lower = lower;
+        state.limit_upper = upper;
+        bodies[ia] = a;
+        bodies[ib] = b;
+    }
+}
+
 /// Applies hinge limits and motors for one velocity iteration.
 ///
 /// Runs after [`solve_joint_velocities`] in every iteration. Limits use
@@ -727,15 +836,6 @@ pub(crate) fn solve_hinge_actuators(
         if !k.is_finite() || k < MIN_K {
             continue;
         }
-        let apply = |a: &mut RigidBody, b: &mut RigidBody, delta: f64| {
-            let torque = scale(axis, delta);
-            if a.is_dynamic() {
-                a.angular_velocity = sub(a.angular_velocity, a.inv_inertia_world(torque));
-            }
-            if b.is_dynamic() {
-                b.angular_velocity = add(b.angular_velocity, b.inv_inertia_world(torque));
-            }
-        };
         // Motor first, then limits (limits win at the stops).
         if let Some(motor) = joint.settings.motor {
             if motor.max_torque.is_finite()
@@ -750,7 +850,7 @@ pub(crate) fn solve_hinge_actuators(
                     let new = (old + lambda).clamp(-cap, cap);
                     let delta = budget_impulse(state, joint.settings.break_impulse, new - old);
                     if delta != 0.0 {
-                        apply(&mut a, &mut b, delta);
+                        apply_hinge_actuator_impulse(&mut a, &mut b, axis, delta);
                         state.motor_impulse = old + delta;
                     }
                 }
@@ -771,7 +871,7 @@ pub(crate) fn solve_hinge_actuators(
                         let new = (old + lambda).max(0.0);
                         let delta = budget_impulse(state, joint.settings.break_impulse, new - old);
                         if delta != 0.0 && delta.is_finite() {
-                            apply(&mut a, &mut b, delta);
+                            apply_hinge_actuator_impulse(&mut a, &mut b, axis, delta);
                             state.limit_lower = old + delta;
                         }
                     }
@@ -788,7 +888,7 @@ pub(crate) fn solve_hinge_actuators(
                         let new = (old + lambda).min(0.0);
                         let delta = budget_impulse(state, joint.settings.break_impulse, new - old);
                         if delta != 0.0 && delta.is_finite() {
-                            apply(&mut a, &mut b, delta);
+                            apply_hinge_actuator_impulse(&mut a, &mut b, axis, delta);
                             state.limit_upper = old + delta;
                         }
                     }
@@ -900,6 +1000,39 @@ pub(crate) fn solve_joint_positions(
                     if b.is_dynamic() {
                         let delta = b.inv_inertia_world(torque_impulse);
                         rotate_body(&mut b, delta);
+                    }
+                }
+                // Split position projection of the hinge limits: rotate the
+                // two bodies by inverse-inertia weighted shares of the signed
+                // angle overshoot. Like the alignment pass it never touches
+                // velocities, so a hard stop does not bounce the arm.
+                if let Some([min, max]) = joint.settings.limits {
+                    if min.is_finite() && max.is_finite() && min <= max {
+                        if let Some((angle, axis)) = hinge_angle_of(&a, &b, &joint.kind) {
+                            let desired = if angle < min {
+                                min - angle
+                            } else if angle > max {
+                                max - angle
+                            } else {
+                                0.0
+                            };
+                            if desired.abs() > 1.0e-6 {
+                                let k = dot(axis, a.inv_inertia_world(axis))
+                                    + dot(axis, b.inv_inertia_world(axis));
+                                if k.is_finite() && k >= MIN_K {
+                                    let torque_impulse = scale(axis, correction * desired / k);
+                                    if a.is_dynamic() {
+                                        let delta =
+                                            a.inv_inertia_world(scale(torque_impulse, -1.0));
+                                        rotate_body(&mut a, delta);
+                                    }
+                                    if b.is_dynamic() {
+                                        let delta = b.inv_inertia_world(torque_impulse);
+                                        rotate_body(&mut b, delta);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 bodies[ia] = a;
