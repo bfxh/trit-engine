@@ -569,42 +569,55 @@ fn import_zone_brings_joints_into_physics() {
 fn joint_settings_map_between_world_and_physics_units() {
     use trit_bridge::{joint_settings_from_physics, joint_settings_to_physics};
     use trit_physics::{JointMotor, JointSettings as PhysicsJointSettings};
-    use trit_world::WorldJointSettings;
+    use trit_world::{WorldJointMotor, WorldJointSettings};
 
     let defaults = WorldJointSettings::default();
     assert_eq!(
         joint_settings_to_physics(&defaults),
         PhysicsJointSettings::default(),
-        "defaults match: unlimited, non-breaking, connected pair filtered"
+        "defaults match: unlimited, no motor, non-breaking, connected pair filtered"
     );
     assert_eq!(
         joint_settings_from_physics(&PhysicsJointSettings::default()),
         defaults
     );
 
-    // kg·mm/s ↔ N·s is a factor of 1000 in both directions.
+    // kg·mm/s ↔ N·s is 1000:1; limits are µrad ↔ rad (1e6:1), motor target
+    // mrad/s ↔ rad/s (1000:1) and torque mN·m ↔ N·m (1000:1).
     let world_settings = WorldJointSettings {
+        limits_urad: Some([-500_000, 750_000]),
+        motor: Some(WorldJointMotor {
+            target_velocity_mrad_s: 1_500,
+            max_torque_mnm: 2_500,
+        }),
         break_impulse: Some(2_500),
         collide_connected: true,
     };
     let physics_settings = joint_settings_to_physics(&world_settings);
+    assert_eq!(physics_settings.limits, Some([-0.5, 0.75]));
+    let motor = physics_settings.motor.expect("motor");
+    assert_eq!(motor.target_velocity, 1.5);
+    assert_eq!(motor.max_torque, 2.5);
     assert_eq!(physics_settings.break_impulse, Some(2.5));
     assert!(physics_settings.collide_connected);
-    assert!(physics_settings.limits.is_none());
-    assert!(physics_settings.motor.is_none());
     assert_eq!(
         joint_settings_from_physics(&physics_settings),
         world_settings
     );
     for value in [0i64, 1, 12_345, 1_000_000] {
         let round = WorldJointSettings {
+            limits_urad: Some([-value, value]),
+            motor: Some(WorldJointMotor {
+                target_velocity_mrad_s: value,
+                max_torque_mnm: value,
+            }),
             break_impulse: Some(value),
             collide_connected: value % 2 == 1,
         };
         assert_eq!(
             joint_settings_from_physics(&joint_settings_to_physics(&round)),
             round,
-            "integral thresholds round-trip exactly: {value}"
+            "integral units round-trip exactly: {value}"
         );
     }
 
@@ -626,7 +639,62 @@ fn joint_settings_map_between_world_and_physics_units() {
     assert_eq!(from_physics(Some(f64::INFINITY)), None);
     assert_eq!(from_physics(Some(1.0e30)), Some(i64::MAX));
 
-    // Physics-only hinge limits and motors are dropped, not guessed.
+    // Limits round in microradians; non-finite or reversed limits are dropped.
+    let limits = |value: Option<[f64; 2]>| {
+        joint_settings_from_physics(&PhysicsJointSettings {
+            limits: value,
+            ..PhysicsJointSettings::default()
+        })
+        .limits_urad
+    };
+    assert_eq!(
+        limits(Some([-0.1234567, 0.7654321])),
+        Some([-123_457, 765_432])
+    );
+    assert_eq!(limits(Some([1.0, 0.5])), None);
+    assert_eq!(limits(Some([f64::NAN, 1.0])), None);
+    assert_eq!(limits(Some([f64::NEG_INFINITY, 1.0])), None);
+    assert_eq!(limits(Some([-2.0, 2.0])), Some([-2_000_000, 2_000_000]));
+
+    // Motor targets round to mrad/s and torques to mN·m; invalid motors drop.
+    let motor = |value: Option<JointMotor>| {
+        joint_settings_from_physics(&PhysicsJointSettings {
+            motor: value,
+            ..PhysicsJointSettings::default()
+        })
+        .motor
+    };
+    assert_eq!(
+        motor(Some(JointMotor::new(1.2345, 0.0067))),
+        Some(WorldJointMotor {
+            target_velocity_mrad_s: 1_235,
+            max_torque_mnm: 7,
+        })
+    );
+    // `JointMotor::new` sanitizes invalid values, so build the raw fields here
+    // to verify the bridge itself drops them.
+    assert_eq!(
+        motor(Some(JointMotor {
+            target_velocity: f64::NAN,
+            max_torque: 1.0,
+        })),
+        None
+    );
+    assert_eq!(
+        motor(Some(JointMotor {
+            target_velocity: 1.0,
+            max_torque: -0.5,
+        })),
+        None
+    );
+    assert_eq!(
+        motor(Some(JointMotor {
+            target_velocity: 1.0,
+            max_torque: f64::INFINITY,
+        })),
+        None
+    );
+
     let physics_only = PhysicsJointSettings {
         limits: Some([-0.5, 0.5]),
         motor: Some(JointMotor::new(2.0, 8.0)),
@@ -636,6 +704,11 @@ fn joint_settings_map_between_world_and_physics_units() {
     assert_eq!(
         joint_settings_from_physics(&physics_only),
         WorldJointSettings {
+            limits_urad: Some([-500_000, 500_000]),
+            motor: Some(WorldJointMotor {
+                target_velocity_mrad_s: 2_000,
+                max_torque_mnm: 8_000,
+            }),
             break_impulse: Some(750),
             collide_connected: true,
         }
@@ -647,12 +720,18 @@ fn import_zone_carries_joint_settings_into_physics() {
     let mut world = World::new(2_000);
     let a = world.spawn(1, cube([0, 1_000, 0], [100, 100, 100]), [0; 3], 1);
     let b = world.spawn(1, cube([800, 1_000, 0], [100, 100, 100]), [0; 3], 1);
-    let kind = trit_world::JointKind::Distance {
+    let kind = trit_world::JointKind::Hinge {
         anchor_a_mm: [0; 3],
-        anchor_b_mm: [0; 3],
-        rest_mm: 800,
+        anchor_b_mm: [-800, 0, 0],
+        axis_a_micro: [0, 1_000_000, 0],
+        axis_b_micro: [0, 1_000_000, 0],
     };
     let settings = trit_world::WorldJointSettings {
+        limits_urad: Some([-250_000, 250_000]),
+        motor: Some(trit_world::WorldJointMotor {
+            target_velocity_mrad_s: 1_000,
+            max_torque_mnm: 4_000,
+        }),
         break_impulse: Some(4_200),
         collide_connected: true,
     };
@@ -666,8 +745,10 @@ fn import_zone_carries_joint_settings_into_physics() {
         vec![(world_joint, trit_physics::JointId(0))]
     );
     let joint = physics.joint(imported.joints[0].1).expect("joint exists");
+    assert_eq!(joint.settings.limits, Some([-0.25, 0.25]));
+    let motor = joint.settings.motor.expect("motor");
+    assert_eq!(motor.target_velocity, 1.0);
+    assert_eq!(motor.max_torque, 4.0);
     assert_eq!(joint.settings.break_impulse, Some(4.2));
     assert!(joint.settings.collide_connected);
-    assert!(joint.settings.limits.is_none());
-    assert!(joint.settings.motor.is_none());
 }

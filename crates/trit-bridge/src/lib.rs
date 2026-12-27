@@ -31,11 +31,12 @@
 //!   (boxes, capsules) and for an identity orientation; a rotated sphere's
 //!   anchors are passed through as local offsets. [`import_zone`] imports
 //!   every joint whose zone matches and records the handles in
-//!   [`ZoneImport::joints`]. Joint settings map `break_impulse`
-//!   (`kg·mm/s` ↔ N·s, `1000:1`) and `collide_connected` through
-//!   `joint_settings_to_physics` / `joint_settings_from_physics`; physics-only
-//!   hinge limits and motors are dropped on export. Physics joints hold no
-//!   solved state, so the export direction is the kind/settings conversion.
+//!   [`ZoneImport::joints`]. Joint settings map `limits_urad` (microradians ↔
+//!   radians, 1e6:1), motor target spin (mrad/s ↔ rad/s, 1000:1) and torque
+//!   cap (mN·m ↔ N·m, 1000:1), `break_impulse` (`kg·mm/s` ↔ N·s, `1000:1`)
+//!   and `collide_connected` through `joint_settings_to_physics` /
+//!   `joint_settings_from_physics`. Physics joints hold no solved state, so the
+//!   export direction is the kind/settings conversion.
 //!
 //! Typical use: import a zone's bodies and statics into a fresh
 //! [`PhysicsWorld`], step it, then export the solved transforms back with
@@ -48,12 +49,13 @@
 #![deny(missing_docs)]
 
 use trit_physics::{
-    BodyDesc, BodyId, JointId, JointKind as PhysicsJointKind,
+    BodyDesc, BodyId, JointId, JointKind as PhysicsJointKind, JointMotor as PhysicsJointMotor,
     JointSettings as PhysicsJointSettings, PhysicsWorld, Quat, RigidBody, Shape as PhysicsShape,
 };
 use trit_world::{
     Body, JointKind as WorldJointKind, Shape as WorldShape, StaticBox, World, WorldJoint,
-    WorldJointSettings, MAX_AXIS_MICRO, MAX_SPRING_DAMPING_NS_M, MAX_SPRING_STIFFNESS_N_M,
+    WorldJointMotor, WorldJointSettings, MAX_AXIS_MICRO, MAX_SPRING_DAMPING_NS_M,
+    MAX_SPRING_STIFFNESS_N_M,
 };
 
 /// Q30 one (`2^30`), the `trit-world` orientation scale.
@@ -375,37 +377,77 @@ pub fn joint_kind_from_physics(kind: &PhysicsJointKind) -> WorldJointKind {
 
 /// Physics joint settings for a world joint settings record.
 ///
-/// `break_impulse` converts `kg·mm/s` to N·s by dividing by `1000`;
-/// `collide_connected` passes through. Hinge limits and motors have no integer
-/// authority-layer counterpart yet, so they are `None`.
+/// `limits_urad` converts microradians to radians (`÷ 1e6`), the motor target
+/// converts mrad/s to rad/s and the torque cap converts mN·m to N·m (`÷ 1000`
+/// each), `break_impulse` converts `kg·mm/s` to N·s by dividing by `1000`, and
+/// `collide_connected` passes through.
 pub fn joint_settings_to_physics(settings: &WorldJointSettings) -> PhysicsJointSettings {
     PhysicsJointSettings {
-        limits: None,
-        motor: None,
+        limits: settings
+            .limits_urad
+            .map(|[min, max]| [min as f64 / 1_000_000.0, max as f64 / 1_000_000.0]),
+        motor: settings.motor.map(|motor| {
+            PhysicsJointMotor::new(
+                motor.target_velocity_mrad_s as f64 / 1_000.0,
+                motor.max_torque_mnm as f64 / 1_000.0,
+            )
+        }),
         break_impulse: settings.break_impulse.map(|value| value as f64 / 1000.0),
         collide_connected: settings.collide_connected,
     }
 }
 
+/// Rounds a finite physical value to a scaled `i64`, saturating at the bounds.
+fn scaled_round_to_i64(value: f64, scale: f64) -> i64 {
+    let scaled = (value * scale).round();
+    if scaled >= i64::MAX as f64 {
+        i64::MAX
+    } else if scaled <= i64::MIN as f64 {
+        i64::MIN
+    } else {
+        scaled as i64
+    }
+}
+
 /// World joint settings for a physics joint settings record.
 ///
-/// `break_impulse` converts N·s to `kg·mm/s` rounded to the nearest integer;
-/// `None`, negative or non-finite thresholds become "never breaks".
-/// Physics-only hinge limits and motors are not representable in the integer
-/// authority layer and are dropped.
+/// `limits` converts radians to microradians (× 1e6), the motor target
+/// converts rad/s to mrad/s and `max_torque` converts N·m to mN·m (× 1000),
+/// all rounded to the nearest integer. Hinge limits with a non-finite component
+/// or `min > max` become `None`; a motor with a non-finite target, negative or
+/// non-finite torque becomes `None`. `break_impulse` converts N·s to
+/// `kg·mm/s` rounded to the nearest integer; negative or non-finite thresholds
+/// become "never breaks".
 pub fn joint_settings_from_physics(settings: &PhysicsJointSettings) -> WorldJointSettings {
     let break_impulse = match settings.break_impulse {
         Some(value) if value.is_finite() && value >= 0.0 => {
-            let scaled = (value * 1000.0).round();
-            Some(if scaled >= i64::MAX as f64 {
-                i64::MAX
-            } else {
-                scaled as i64
+            Some(scaled_round_to_i64(value, 1_000.0))
+        }
+        _ => None,
+    };
+    let limits_urad = match settings.limits {
+        Some([min, max]) if min.is_finite() && max.is_finite() && min <= max => Some([
+            scaled_round_to_i64(min, 1_000_000.0),
+            scaled_round_to_i64(max, 1_000_000.0),
+        ]),
+        _ => None,
+    };
+    let motor = match settings.motor {
+        Some(motor)
+            if motor.target_velocity.is_finite()
+                && motor.max_torque.is_finite()
+                && motor.max_torque >= 0.0 =>
+        {
+            Some(WorldJointMotor {
+                target_velocity_mrad_s: scaled_round_to_i64(motor.target_velocity, 1_000.0),
+                max_torque_mnm: scaled_round_to_i64(motor.max_torque, 1_000.0),
             })
         }
         _ => None,
     };
     WorldJointSettings {
+        limits_urad,
+        motor,
         break_impulse,
         collide_connected: settings.collide_connected,
     }
@@ -416,8 +458,9 @@ pub fn joint_settings_from_physics(settings: &PhysicsJointSettings) -> WorldJoin
 /// [`import_body`].
 ///
 /// Returns `None` when either body is not in the table or the physics solver
-/// refuses the pair (same handle or out-of-range). Both the joint kind and its
-/// break threshold and connected-body collision filter are imported.
+/// refuses the pair (same handle or out-of-range). Both the joint kind and all
+/// of its settings (limits, motor, break threshold, collision filter) are
+/// imported.
 pub fn import_joint(
     physics: &mut PhysicsWorld,
     bodies: &[(u64, BodyId)],

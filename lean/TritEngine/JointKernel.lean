@@ -232,6 +232,180 @@ theorem pair_ordered_symmetric (a b : Nat) :
   unfold pairOrdered
   simp [Nat.min_comm, Nat.max_comm]
 
+/-- Symmetric clamp of a hinge motor impulse to `[-cap, cap]`, mirroring
+`i128::clamp(-cap, cap)` in `solve_hinge_actuators`. -/
+def clampImpulse (impulse cap : Rat) : Rat :=
+  if cap < impulse then cap else if impulse < -cap then -cap else impulse
+
+/-- Relative hinge spin after an angular impulse along the axis: the integer
+layer computes `Δω = impulse · k / Q30` where `k` is the scaled inverse
+inertia (`angular_axis_inv_scaled`). -/
+def applyHingeImpulse (w impulse q30 k : Rat) : Rat := w + impulse * k / q30
+
+/-- Motor impulse that reaches `target_velocity` from relative spin `w`:
+`lambda = (target − w) · Q30 / k` before the torque cap in the Rust code. -/
+def motorImpulse (target w q30 k : Rat) : Rat := (target - w) * q30 / k
+
+/-- Minimum of two rationals with a plain comparison (avoids relying on `min`
+simp lemmas in this toolchain). -/
+def minQ (a b : Rat) : Rat := if a ≤ b then a else b
+
+/-- Lower hinge-limit impulse: only pushes the relative angle up
+(`max(0, (bias − w) · Q30 / k)`). -/
+def lowerLimitImpulse (bias w q30 k : Rat) : Rat :=
+  maxQ 0 ((bias - w) * q30 / k)
+
+/-- Upper hinge-limit impulse: only pushes the relative angle down
+(`min(0, −(w + bias) · Q30 / k)`). -/
+def upperLimitImpulse (bias w q30 k : Rat) : Rat :=
+  minQ 0 (-(w + bias) * q30 / k)
+
+/-- Baumgarte limit bias before clamping to the maximum:
+`penetration · nsPerSecond / (den · dt_ns · 1000)` in mrad/s. -/
+def limitBias (penetration nsPerS dt den maxBias : Rat) : Rat :=
+  minQ (penetration * nsPerS / (den * dt * 1000)) maxBias
+
+/-- Remaining break budget for an angular impulse. `limitScaled` is the
+threshold in the same scaled unit as the accumulated angular load. -/
+def angularBudgetRemaining (limitScaled load : Rat) : Rat :=
+  maxQ 0 (limitScaled - load)
+
+/-- An uncapped motor impulse drives the relative hinge spin exactly to its
+target (`w + ((target − w)·Q30/k)·k/Q30 = target`). -/
+theorem motor_impulse_reaches_target {target w q30 k : Rat}
+    (hq : q30 ≠ 0) (hk : k ≠ 0) :
+    applyHingeImpulse w (motorImpulse target w q30 k) q30 k = target := by
+  unfold applyHingeImpulse motorImpulse
+  rw [Rat.div_def, Rat.div_def]
+  have hqinv : q30 * q30⁻¹ = 1 := Rat.mul_inv_cancel _ hq
+  have hkinv : k * k⁻¹ = 1 := Rat.mul_inv_cancel _ hk
+  grind
+
+/-- A motor impulse clamped to `[-cap, cap]` stays inside the torque impulse
+budget. -/
+theorem clamp_impulse_within_cap {impulse cap : Rat} (hcap : 0 ≤ cap) :
+    -cap ≤ clampImpulse impulse cap ∧ clampImpulse impulse cap ≤ cap := by
+  unfold clampImpulse
+  by_cases h1 : cap < impulse
+  · simp [h1]; grind
+  · by_cases h2 : impulse < -cap
+    · simp [h1, h2]; grind
+    · simp [h1, h2]; grind
+
+/-- A motor impulse already inside `[-cap, cap]` is not changed by the clamp. -/
+theorem clamp_impulse_eq_self_of_within {impulse cap : Rat}
+    (hl : -cap ≤ impulse) (hu : impulse ≤ cap) :
+    clampImpulse impulse cap = impulse := by
+  unfold clampImpulse
+  by_cases h1 : cap < impulse
+  · simp [h1]; grind
+  · by_cases h2 : impulse < -cap
+    · simp [h1, h2]; grind
+    · simp [h1, h2]
+
+/-- Equal-and-opposite angular impulses (`a` gets `−I`, `b` gets `+I`)
+divided by their inertias preserve total angular momentum along the hinge
+axis: `Ia·wa + Ib·wb`. -/
+theorem hinge_angular_momentum_preserved {wa wb ia ib impulse : Rat}
+    (hia : ia ≠ 0) (hib : ib ≠ 0) :
+    ia * (wa - impulse / ia) + ib * (wb + impulse / ib) = ia * wa + ib * wb := by
+  rw [Rat.div_def, Rat.div_def]
+  have ha : ia * ia⁻¹ = 1 := Rat.mul_inv_cancel _ hia
+  have hb : ib * ib⁻¹ = 1 := Rat.mul_inv_cancel _ hib
+  grind
+
+/-- A lower hinge-limit impulse is always non-negative (it can only push the
+relative angle up, never pull it down). -/
+theorem lower_limit_impulse_nonneg (bias w q30 k : Rat) :
+    0 ≤ lowerLimitImpulse bias w q30 k := by
+  unfold lowerLimitImpulse maxQ
+  by_cases h : 0 ≤ (bias - w) * q30 / k
+  · simp [h]
+  · simp [h]
+
+/-- An upper hinge-limit impulse is always non-positive (it can only push the
+relative angle down, never pull it up). -/
+theorem upper_limit_impulse_nonpos (bias w q30 k : Rat) :
+    upperLimitImpulse bias w q30 k ≤ 0 := by
+  unfold upperLimitImpulse minQ
+  by_cases h : 0 ≤ -(w + bias) * q30 / k
+  · simp [h]
+  · simp [h]; grind
+
+/-- With a positive bias, zero relative spin and positive `q30`/`k`, the lower
+limit sets the separating spin to `+bias`. -/
+theorem lower_limit_sets_separating_spin {bias q30 k : Rat}
+    (hb : 0 ≤ bias) (hq : 0 < q30) (hk : 0 < k) :
+    applyHingeImpulse 0 (lowerLimitImpulse bias 0 q30 k) q30 k = bias := by
+  have hqne : q30 ≠ 0 := by grind
+  have hkne : k ≠ 0 := by grind
+  have hnonneg : 0 ≤ bias * q30 / k :=
+    TritEngine.NsWind.rat_div_nonneg (Rat.mul_nonneg hb (by grind)) hk
+  have hx : (bias - 0) * q30 / k = bias * q30 / k := by grind
+  unfold lowerLimitImpulse maxQ applyHingeImpulse
+  rw [hx, ite_eq_left hnonneg]
+  rw [Rat.div_def, Rat.div_def]
+  have hqinv : q30 * q30⁻¹ = 1 := Rat.mul_inv_cancel _ hqne
+  have hkinv : k * k⁻¹ = 1 := Rat.mul_inv_cancel _ hkne
+  grind
+
+/-- With a positive bias, zero relative spin and positive `q30`/`k`, the upper
+limit sets the separating spin to `−bias`. -/
+theorem upper_limit_sets_separating_spin {bias q30 k : Rat}
+    (hb : 0 ≤ bias) (hq : 0 < q30) (hk : 0 < k) :
+    applyHingeImpulse 0 (upperLimitImpulse bias 0 q30 k) q30 k = -bias := by
+  have hqne : q30 ≠ 0 := by grind
+  have hkne : k ≠ 0 := by grind
+  have hnonneg : 0 ≤ bias * q30 / k :=
+    TritEngine.NsWind.rat_div_nonneg (Rat.mul_nonneg hb (by grind)) hk
+  have hxle : -(bias * q30 / k) ≤ 0 := by grind
+  have hmin : minQ 0 (-(bias * q30 / k)) = -(bias * q30 / k) := by
+    unfold minQ
+    by_cases hle : 0 ≤ -(bias * q30 / k)
+    · simp [hle]; grind
+    · simp [hle]
+  have hx : -(0 + bias) * q30 / k = -(bias * q30 / k) := by grind
+  unfold upperLimitImpulse applyHingeImpulse
+  rw [hx, hmin]
+  rw [Rat.div_def, Rat.div_def]
+  have hqinv : q30 * q30⁻¹ = 1 := Rat.mul_inv_cancel _ hqne
+  have hkinv : k * k⁻¹ = 1 := Rat.mul_inv_cancel _ hkne
+  grind
+
+/-- A non-negative Baumgarte penetration, non-negative time scale, positive
+denominator/dt and non-negative cap produce a non-negative limit bias. -/
+theorem limit_bias_nonneg {penetration nsPerS dt den maxBias : Rat}
+    (hpen : 0 ≤ penetration) (hns : 0 ≤ nsPerS) (hden : 0 < den)
+    (hdt : 0 < dt) (hmax : 0 ≤ maxBias) :
+    0 ≤ limitBias penetration nsPerS dt den maxBias := by
+  have h1000 : (0 : Rat) < 1000 := by decide
+  have hprod : 0 < den * dt := Rat.mul_pos hden hdt
+  have hdenom : 0 < den * dt * 1000 := Rat.mul_pos hprod h1000
+  have hfrac : 0 ≤ penetration * nsPerS / (den * dt * 1000) :=
+    TritEngine.NsWind.rat_div_nonneg (Rat.mul_nonneg hpen hns) hdenom
+  unfold limitBias minQ
+  by_cases h : penetration * nsPerS / (den * dt * 1000) ≤ maxBias
+  · simp [h, hfrac]
+  · simp [h, hmax]
+
+/-- Once the accumulated load reaches the scaled break budget, the remaining
+angular-impulse allowance is zero. -/
+theorem angular_budget_zero_when_exhausted {budget load : Rat} (h : budget ≤ load) :
+    angularBudgetRemaining budget load = 0 := by
+  unfold angularBudgetRemaining maxQ
+  by_cases hx : 0 ≤ budget - load
+  · have hzero : budget - load = 0 := by grind
+    simp [hzero]
+  · simp [hx]
+
+/-- While the load is below the scaled budget, the remaining angular-impulse
+allowance equals `budget − load`. -/
+theorem angular_budget_positive_remaining {budget load : Rat}
+    (h : 0 ≤ budget - load) :
+    angularBudgetRemaining budget load = budget - load := by
+  unfold angularBudgetRemaining maxQ
+  simp [h]
+
 #print axioms joint_projection_closes_gap
 #print axioms joint_projection_com
 #print axioms joint_hinge_closes_gap
@@ -250,5 +424,16 @@ theorem pair_ordered_symmetric (a b : Nat) :
 #print axioms break_at_threshold_false
 #print axioms break_zero_limit_of_pos
 #print axioms pair_ordered_symmetric
+#print axioms motor_impulse_reaches_target
+#print axioms clamp_impulse_within_cap
+#print axioms clamp_impulse_eq_self_of_within
+#print axioms hinge_angular_momentum_preserved
+#print axioms lower_limit_impulse_nonneg
+#print axioms upper_limit_impulse_nonpos
+#print axioms lower_limit_sets_separating_spin
+#print axioms upper_limit_sets_separating_spin
+#print axioms limit_bias_nonneg
+#print axioms angular_budget_zero_when_exhausted
+#print axioms angular_budget_positive_remaining
 
 end TritEngine.JointKernel

@@ -162,7 +162,7 @@ fn fnv64(bytes: &[u8]) -> u64 {
 
 /// Wrap a payload in magic, the current version and a correct checksum.
 fn wrap(payload: &[u8]) -> Vec<u8> {
-    wrap_version(payload, 5)
+    wrap_version(payload, 6)
 }
 
 /// Wrap a payload in magic, an explicit format version and a correct checksum.
@@ -207,7 +207,7 @@ fn recorded_replay_roundtrips_with_magic_version_and_checksum() {
     let bytes = replay.to_bytes();
 
     assert_eq!(&bytes[..10], b"TRITREPLAY");
-    assert_eq!(&bytes[10..14], &5u32.to_le_bytes());
+    assert_eq!(&bytes[10..14], &6u32.to_le_bytes());
     let stored = u64::from_le_bytes(bytes[14..22].try_into().unwrap());
     assert_eq!(stored, fnv64(&bytes[22..]));
 
@@ -325,7 +325,7 @@ fn bad_magic_version_header_and_checksum_are_rejected() {
     ));
 
     // Unsupported version (the version field is checked before the checksum).
-    for version in [0u32, 6, u32::MAX] {
+    for version in [0u32, 7, u32::MAX] {
         let mut bad = bytes.clone();
         bad[10..14].copy_from_slice(&version.to_le_bytes());
         match Replay::from_bytes(&bad) {
@@ -550,7 +550,7 @@ fn version_one_files_still_decode_but_cannot_carry_field_commands() {
     assert_eq!(
         decoded.to_bytes(),
         bytes,
-        "re-encoding upgrades the file to version 5"
+        "re-encoding upgrades the file to version 6"
     );
 
     // The same v1 header in front of a payload that contains a field command is
@@ -690,7 +690,7 @@ fn joint_commands_roundtrip_and_older_versions_reject_them() {
     let replay = recorder.finish();
 
     let bytes = replay.to_bytes();
-    assert_eq!(&bytes[10..14], &5u32.to_le_bytes());
+    assert_eq!(&bytes[10..14], &6u32.to_le_bytes());
     let decoded = Replay::from_bytes(&bytes).unwrap();
     assert_eq!(decoded, replay);
     assert_eq!(decoded.frames()[1].commands()[0], add_distance);
@@ -756,6 +756,11 @@ fn joint_settings_commands_roundtrip_and_older_versions_reject_them() {
     let some = ReplayCommand::SetJointSettings {
         id: 1,
         settings: WorldJointSettings {
+            limits_urad: Some([-120_000, 300_000]),
+            motor: Some(trit_world::WorldJointMotor {
+                target_velocity_mrad_s: 1_500,
+                max_torque_mnm: 2_500,
+            }),
             break_impulse: Some(1_234),
             collide_connected: true,
         },
@@ -766,6 +771,8 @@ fn joint_settings_commands_roundtrip_and_older_versions_reject_them() {
     let none = ReplayCommand::SetJointSettings {
         id: 1,
         settings: WorldJointSettings {
+            limits_urad: None,
+            motor: None,
             break_impulse: None,
             collide_connected: false,
         },
@@ -776,7 +783,7 @@ fn joint_settings_commands_roundtrip_and_older_versions_reject_them() {
     let replay = recorder.finish();
 
     let bytes = replay.to_bytes();
-    assert_eq!(&bytes[10..14], &5u32.to_le_bytes());
+    assert_eq!(&bytes[10..14], &6u32.to_le_bytes());
     let decoded = Replay::from_bytes(&bytes).unwrap();
     assert_eq!(decoded, replay);
     assert_eq!(decoded.frames()[2].commands()[0], some);
@@ -797,7 +804,11 @@ fn joint_settings_commands_roundtrip_and_older_versions_reject_them() {
 fn malformed_joint_settings_commands_are_rejected() {
     let (text, digest) = valid_head_parts();
     let frame_digest = WorldDigest::from_bytes([0x46; 16]);
-    let settings_payload = |has_break: u8, threshold: i64, collide: u8| {
+    let settings_payload = |has_break: u8,
+                            threshold: i64,
+                            collide: u8,
+                            limits: Option<[i64; 2]>,
+                            motor: Option<(i64, i64)>| {
         let mut payload = head(DT, &text, digest, 1);
         frame_head(&mut payload, 0, frame_digest, 1);
         payload.push(17);
@@ -805,6 +816,14 @@ fn malformed_joint_settings_commands_are_rejected() {
         payload.push(has_break);
         payload.extend_from_slice(&threshold.to_le_bytes());
         payload.push(collide);
+        payload.push(u8::from(limits.is_some()));
+        let [limit_min, limit_max] = limits.unwrap_or([0, 0]);
+        payload.extend_from_slice(&limit_min.to_le_bytes());
+        payload.extend_from_slice(&limit_max.to_le_bytes());
+        payload.push(u8::from(motor.is_some()));
+        let (target, torque) = motor.unwrap_or((0, 0));
+        payload.extend_from_slice(&target.to_le_bytes());
+        payload.extend_from_slice(&torque.to_le_bytes());
         payload
     };
 
@@ -819,9 +838,19 @@ fn malformed_joint_settings_commands_are_rejected() {
         Err(ReplayError::Truncated)
     ));
 
-    // Both flags must be 0 or 1.
-    for payload in [settings_payload(2, 0, 0), settings_payload(0, 0, 2)] {
-        match Replay::from_bytes(&wrap(&payload)) {
+    // Every presence flag must be 0 or 1.
+    let base = settings_payload(0, 0, 0, None, None);
+    let cmd = base.len() - 53;
+    let flag_offsets = [
+        cmd + 1 + 8,                      // has_break
+        cmd + 1 + 8 + 1 + 8,              // collide_connected
+        cmd + 1 + 8 + 1 + 8 + 1,          // has_limits
+        cmd + 1 + 8 + 1 + 8 + 1 + 1 + 16, // has_motor
+    ];
+    for offset in flag_offsets {
+        let mut bad = base.clone();
+        bad[offset] = 2;
+        match Replay::from_bytes(&wrap(&bad)) {
             Err(ReplayError::InvalidJointFlag(2)) => {}
             other => panic!("expected InvalidJointFlag(2), got {other:?}"),
         }
@@ -831,24 +860,75 @@ fn malformed_joint_settings_commands_are_rejected() {
         "joint settings flag must be 0 or 1, found 2"
     );
 
-    // An absent threshold must be zero and a present one must be non-negative.
+    // Absent fields must be zero, present thresholds non-negative, limits
+    // ordered and torque non-negative.
     for payload in [
-        settings_payload(0, 7, 0),
-        settings_payload(1, -5, 0),
-        settings_payload(1, i64::MIN, 1),
+        settings_payload(0, 7, 0, None, None),
+        settings_payload(1, -5, 0, None, None),
+        settings_payload(1, i64::MIN, 1, None, None),
+        settings_payload(0, 0, 0, Some([7, 0]), None),
+        settings_payload(0, 0, 0, None, Some((1, -5))),
     ] {
         assert!(
             matches!(
                 Replay::from_bytes(&wrap(&payload)),
                 Err(ReplayError::InvalidJointSettings)
             ),
-            "bad threshold should be rejected"
+            "bad settings should be rejected"
         );
     }
+    // Absent limits/motor must carry zero payload words.
+    let mut bad_absent_limits = head(DT, &text, digest, 1);
+    frame_head(&mut bad_absent_limits, 0, frame_digest, 1);
+    bad_absent_limits.push(17);
+    push_u64(&mut bad_absent_limits, 1);
+    bad_absent_limits.push(0);
+    bad_absent_limits.extend_from_slice(&0i64.to_le_bytes());
+    bad_absent_limits.push(0);
+    bad_absent_limits.push(0);
+    bad_absent_limits.extend_from_slice(&1i64.to_le_bytes());
+    bad_absent_limits.extend_from_slice(&0i64.to_le_bytes());
+    bad_absent_limits.push(0);
+    bad_absent_limits.extend_from_slice(&0i64.to_le_bytes());
+    bad_absent_limits.extend_from_slice(&0i64.to_le_bytes());
+    assert!(matches!(
+        Replay::from_bytes(&wrap(&bad_absent_limits)),
+        Err(ReplayError::InvalidJointSettings)
+    ));
     assert_eq!(
         ReplayError::InvalidJointSettings.to_string(),
         "joint settings are out of domain"
     );
+}
+
+#[test]
+fn version_five_joint_settings_decode_without_limits_or_motor() {
+    let (text, digest) = valid_head_parts();
+    let frame_digest = WorldDigest::from_bytes([0x47; 16]);
+    let mut payload = head(DT, &text, digest, 1);
+    frame_head(&mut payload, 0, frame_digest, 1);
+    payload.push(17);
+    push_u64(&mut payload, 1);
+    payload.push(1);
+    payload.extend_from_slice(&2500i64.to_le_bytes());
+    payload.push(1);
+    let old_bytes = wrap_version(&payload, 5);
+    let decoded = Replay::from_bytes(&old_bytes).unwrap();
+    assert_eq!(
+        decoded.frames()[0].commands()[0],
+        ReplayCommand::SetJointSettings {
+            id: 1,
+            settings: WorldJointSettings {
+                limits_urad: None,
+                motor: None,
+                break_impulse: Some(2_500),
+                collide_connected: true,
+            },
+        }
+    );
+    // Re-encoding upgrades the file to version 6.
+    let upgraded = decoded.to_bytes();
+    assert_eq!(&upgraded[10..14], &6u32.to_le_bytes());
 }
 
 #[test]

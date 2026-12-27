@@ -8,8 +8,11 @@
 //!   mass so the centre of mass does not move; the relative velocity along the
 //!   rod is then removed the same way.
 //! - [`JointKind::Hinge`] keeps the two anchor points coincident (point to
-//!   point). The axes are carried for `trit-physics` and rendering; the integer
-//!   layer has no oriented collider, so it enforces the anchor only.
+//!   point) and optionally runs integer hinge actuators: angle limits and a
+//!   motor about body `a`'s hinge axis (see [`WorldJointSettings`]). The axes
+//!   are carried for `trit-physics` and rendering; the integer layer has no
+//!   oriented collider, so the anchor is enforced in world axes and the
+//!   actuator measures the relative orientation of the two bodies.
 //! - [`JointKind::Spring`] is a damped line spring: before the solver step it
 //!   adds a velocity delta from `F = -(k·extension + c·relative speed)` along
 //!   the line between the anchors, divided by each body's mass.
@@ -27,7 +30,9 @@
 
 use std::collections::HashSet;
 
-use crate::{Shape, World};
+use super::{
+    angular_axis_delta_mrad, angular_axis_inv_scaled, clamp_spin, quat_rotate, Shape, World,
+};
 
 /// Q30 one, the fixed-point scale for constraint directions.
 const Q30: i128 = 1 << 30;
@@ -39,13 +44,53 @@ pub const MAX_AXIS_MICRO: i64 = 1_000_000;
 pub const MAX_SPRING_STIFFNESS_N_M: i64 = 1_000_000_000;
 /// Largest accepted spring damping, in N·s/m.
 pub const MAX_SPRING_DAMPING_NS_M: i64 = 1_000_000_000;
+/// Hinge angle bias fed back per second (`0.2` per second at 60 Hz).
+const BAUMGARTE_DEN: i128 = 5;
+/// Largest angular bias a hinge limit may ask for, `20 rad/s` in mrad/s.
+const MAX_ANGULAR_BIAS_MRAD_S: i128 = 20_000;
+/// `atan(2^-i)` in microradians for the 20-step integer CORDIC in `atan2_urad`.
+const CORDIC_ATAN_URAD: [i64; 20] = [
+    785_398, 463_648, 244_979, 124_355, 62_419, 31_240, 15_624, 7_812, 3_906, 1_953, 977, 488, 244,
+    122, 61, 31, 15, 8, 4, 2,
+];
+/// `π` in microradians, rounded to the nearest integer.
+const PI_URAD: i128 = 3_141_593;
+
+/// A hinge motor in the integer authority layer.
+///
+/// The motor drives body `b`'s angular velocity relative to body `a` about
+/// `a`'s hinge axis. `target_velocity_mrad_s` and `max_torque_mnm` are
+/// per-tick settings; the impulse cap per tick is
+/// `max_torque_mnm · dt_ns / 1_000_000` (`1 mN·m · ns = 1e-6 kg·mm²/s`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorldJointMotor {
+    /// Target relative angular velocity about the hinge axis, mrad/s.
+    pub target_velocity_mrad_s: i64,
+    /// Largest torque the motor may apply, milli-newton-metres (`>= 0`).
+    pub max_torque_mnm: i64,
+}
+
+impl WorldJointMotor {
+    /// Whether the motor parameters are inside their documented domain.
+    pub fn is_valid(&self) -> bool {
+        self.max_torque_mnm >= 0
+    }
+}
 
 /// Optional per-joint behavior for the integer authority layer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WorldJointSettings {
+    /// Hinge angle limits `[min, max]` in microradians, `min <= max`, measured
+    /// about body `a`'s hinge axis. Only used by [`JointKind::Hinge`]; `None`
+    /// leaves rotation free.
+    pub limits_urad: Option<[i64; 2]>,
+    /// Hinge motor. Only used by [`JointKind::Hinge`].
+    pub motor: Option<WorldJointMotor>,
     /// Break threshold in `kg·mm/s` (one N·s is `1000`). The joint is removed
     /// in a tick whose constraint load exceeds this value; `None` never
     /// breaks, and `Some(0)` breaks on any nonzero load. Must be `>= 0`.
+    /// Angular impulses count against the same threshold with a one-metre
+    /// lever arm: an internal torque impulse `J` contributes `J / 1000`.
     pub break_impulse: Option<i64>,
     /// Whether the two connected bodies still generate contacts with each
     /// other. Default `false`, matching `trit-physics`: joint halves that
@@ -56,10 +101,19 @@ pub struct WorldJointSettings {
 impl WorldJointSettings {
     /// Whether every setting is inside its documented domain.
     pub fn is_valid(&self) -> bool {
-        match self.break_impulse {
+        let limits_ok = match self.limits_urad {
+            Some([min, max]) => min <= max,
+            None => true,
+        };
+        let motor_ok = match self.motor {
+            Some(motor) => motor.is_valid(),
+            None => true,
+        };
+        let break_ok = match self.break_impulse {
             Some(limit) => limit >= 0,
             None => true,
-        }
+        };
+        limits_ok && motor_ok && break_ok
     }
 }
 
@@ -218,8 +272,8 @@ impl World {
         Some(id)
     }
 
-    /// Replaces an existing joint's break threshold and collision filter.
-    /// `false` for a missing id or invalid settings.
+    /// Replaces an existing joint's limits, motor, break threshold and
+    /// collision filter. `false` for a missing id or invalid settings.
     pub fn set_joint_settings(&mut self, id: u64, settings: WorldJointSettings) -> bool {
         if !settings.is_valid() {
             return false;
@@ -270,6 +324,15 @@ impl World {
         self.joints.iter().find(|joint| joint.id == id)
     }
 
+    /// Relative hinge angle of body `b` with respect to body `a` about `a`'s
+    /// hinge axis, in microradians in `[-π, π]`. `None` for a missing or
+    /// non-hinge joint, a missing body, or a degenerate axis.
+    pub fn hinge_angle_urad(&self, id: u64) -> Option<i64> {
+        let joint = self.joint(id)?;
+        let [a, b] = self.joint_bodies(joint.zone, joint.a, joint.b)?;
+        hinge_angle_of_bodies(&a, &b, &joint.kind)
+    }
+
     /// Number of joints in the world.
     pub fn joint_count(&self) -> usize {
         self.joints.len()
@@ -309,6 +372,23 @@ impl World {
                 .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
         }
         self.set_velocity(zone_id, id, next);
+    }
+
+    /// Adds `delta` to a body's angular velocity (saturating at the spin cap).
+    fn add_body_spin(&mut self, zone_id: u64, id: u64, delta: [i128; 3]) {
+        if delta == [0; 3] {
+            return;
+        }
+        let Some(body) = self
+            .zones
+            .iter_mut()
+            .find(|zone| zone.id == zone_id)
+            .and_then(|zone| zone.bodies.iter_mut().find(|body| body.id == id))
+        else {
+            return;
+        };
+        let spin = [0, 1, 2].map(|axis| body.angular_velocity_mrad_s[axis] as i128 + delta[axis]);
+        body.angular_velocity_mrad_s = clamp_spin(spin);
     }
 
     /// Shifts a body's centre by `delta` (mm), moving `prev_center_mm` with it
@@ -458,6 +538,119 @@ impl World {
         })
     }
 
+    /// Runs hinge limits and the motor once for `joint` after its anchor row.
+    ///
+    /// `load_scaled` is the joint's linear load this tick in `kg·mm/s · 1000`
+    /// (the unit of an internal torque impulse `kg·mm²/s`). Returns `true`
+    /// when the combined load exceeds `break_impulse`; the joint is removed by
+    /// the caller and remaining actuator rows are skipped.
+    fn solve_hinge_actuators(
+        &mut self,
+        joint: &WorldJoint,
+        dt_ns: u64,
+        load_scaled: &mut i128,
+    ) -> bool {
+        if dt_ns == 0 || (joint.settings.limits_urad.is_none() && joint.settings.motor.is_none()) {
+            return false;
+        }
+        let Some([a, b]) = self.joint_bodies(joint.zone, joint.a, joint.b) else {
+            return false;
+        };
+        let Some((angle, axis)) = hinge_axis_and_angle(&a, &b, &joint.kind) else {
+            return false;
+        };
+        let k = angular_axis_inv_scaled(&a, axis) + angular_axis_inv_scaled(&b, axis);
+        if k <= 0 {
+            return false;
+        }
+
+        if let Some(motor) = joint.settings.motor {
+            let cap = i128::from(motor.max_torque_mnm) * i128::from(dt_ns) / 1_000_000;
+            if cap > 0 {
+                let w_rel = hinge_relative_spin(&a, &b, axis);
+                let desired = i128::from(motor.target_velocity_mrad_s) - w_rel;
+                let lambda = (desired * Q30 / k).clamp(-cap, cap);
+                if lambda != 0 {
+                    let (applied, broken) =
+                        budget_angular_impulse(joint.settings.break_impulse, load_scaled, lambda);
+                    if applied != 0 {
+                        self.apply_hinge_impulse(joint.zone, &a, &b, axis, applied);
+                    }
+                    if broken {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        let Some(limits) = joint.settings.limits_urad else {
+            return false;
+        };
+        let Some([a, b]) = self.joint_bodies(joint.zone, joint.a, joint.b) else {
+            return false;
+        };
+        let Some((_, axis)) = hinge_axis_and_angle(&a, &b, &joint.kind) else {
+            return false;
+        };
+        let k = angular_axis_inv_scaled(&a, axis) + angular_axis_inv_scaled(&b, axis);
+        if k <= 0 {
+            return false;
+        }
+        let [min, max] = limits;
+        let bias = |penetration: i128| -> i128 {
+            (penetration * NS_PER_S / (BAUMGARTE_DEN * i128::from(dt_ns) * 1_000))
+                .min(MAX_ANGULAR_BIAS_MRAD_S)
+        };
+        let lower_penetration = i128::from(min) - i128::from(angle);
+        if lower_penetration > 0 {
+            let w_rel = hinge_relative_spin(&a, &b, axis);
+            let lambda = ((bias(lower_penetration) - w_rel) * Q30 / k).max(0);
+            if lambda != 0 {
+                let (applied, broken) =
+                    budget_angular_impulse(joint.settings.break_impulse, load_scaled, lambda);
+                if applied != 0 {
+                    self.apply_hinge_impulse(joint.zone, &a, &b, axis, applied);
+                }
+                if broken {
+                    return true;
+                }
+            }
+        }
+        let upper_penetration = i128::from(angle) - i128::from(max);
+        if upper_penetration > 0 {
+            let Some([a, b]) = self.joint_bodies(joint.zone, joint.a, joint.b) else {
+                return false;
+            };
+            let w_rel = hinge_relative_spin(&a, &b, axis);
+            let lambda = (-(w_rel + bias(upper_penetration)) * Q30 / k).min(0);
+            if lambda != 0 {
+                let (applied, broken) =
+                    budget_angular_impulse(joint.settings.break_impulse, load_scaled, lambda);
+                if applied != 0 {
+                    self.apply_hinge_impulse(joint.zone, &a, &b, axis, applied);
+                }
+                if broken {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn apply_hinge_impulse(
+        &mut self,
+        zone: u64,
+        a: &crate::Body,
+        b: &crate::Body,
+        axis: [i128; 3],
+        lambda: i128,
+    ) {
+        let delta_a = angular_axis_delta_mrad(a, axis, -lambda);
+        let delta_b = angular_axis_delta_mrad(b, axis, lambda);
+        self.add_body_spin(zone, a.id, delta_a);
+        self.add_body_spin(zone, b.id, delta_b);
+    }
+
     /// Projects every distance / hinge constraint once: positions first (mass
     /// weighted), then the relative velocity along the constraint axis.
     ///
@@ -487,6 +680,13 @@ impl World {
             let gap = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
             let len = isqrt(dot(gap, gap));
             if len == 0 {
+                // A coincident hinge anchor still has orientation actuators.
+                if matches!(joint.kind, JointKind::Hinge { .. }) {
+                    let mut load_scaled = 0i128;
+                    if self.solve_hinge_actuators(joint, dt_ns, &mut load_scaled) {
+                        broken.push(joint.id);
+                    }
+                }
                 continue;
             }
             let dir_q30 = [0, 1, 2].map(|axis| gap[axis] * Q30 / len);
@@ -512,10 +712,13 @@ impl World {
             let rel =
                 [0, 1, 2].map(|axis| a.velocity_mm_s[axis] as i128 - b.velocity_mm_s[axis] as i128);
             let vn = dot(rel, dir_q30) / Q30;
+            let mut load_scaled = 0i128;
             if dt_ns > 0 {
                 // Constraint load in kg·mm/s: the larger of the velocity
                 // impulse and the position-error impulse, scaled by the
                 // reduced mass (the movable mass when one side is immovable).
+                // Keep it scaled by 1000 so an angular impulse (kg·mm²/s)
+                // adds directly against the same threshold (one-metre lever).
                 let (ma, mb) = (i128::from(a.mass), i128::from(b.mass));
                 let (num, mass_den) = match (ma, mb) {
                     (0, 0) => (0, 1),
@@ -529,6 +732,7 @@ impl World {
                     broken.push(joint.id);
                     continue;
                 }
+                load_scaled = load * 1000;
             }
 
             if error != 0 {
@@ -558,6 +762,15 @@ impl World {
                 self.add_body_velocity(joint.zone, joint.a, dv_a);
                 self.add_body_velocity(joint.zone, joint.b, dv_b);
             }
+
+            // Hinge actuators run after the point-to-point anchor row, like
+            // `solve_hinge_actuators` in `trit-physics`: motor first, limits
+            // last so the stops win at the end of the tick.
+            if matches!(joint.kind, JointKind::Hinge { .. })
+                && self.solve_hinge_actuators(joint, dt_ns, &mut load_scaled)
+            {
+                broken.push(joint.id);
+            }
         }
         for id in broken {
             self.remove_joint(id);
@@ -583,6 +796,147 @@ fn offset_point(center: [i64; 3], anchor: [i64; 3]) -> [i128; 3] {
 
 fn dot(a: [i128; 3], b: [i128; 3]) -> i128 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [i128; 3], b: [i128; 3]) -> [i128; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn normalize_q30(v: [i128; 3]) -> Option<[i128; 3]> {
+    let norm_sq = dot(v, v);
+    if norm_sq <= 0 {
+        return None;
+    }
+    let norm = isqrt(norm_sq);
+    if norm == 0 {
+        return None;
+    }
+    Some([v[0] * Q30 / norm, v[1] * Q30 / norm, v[2] * Q30 / norm])
+}
+
+fn normalize_axis_micro(axis: [i64; 3]) -> Option<[i128; 3]> {
+    normalize_q30([
+        i128::from(axis[0]),
+        i128::from(axis[1]),
+        i128::from(axis[2]),
+    ])
+}
+
+/// The deterministic tangent basis `trit-physics` derives from a hinge axis.
+fn tangent_basis_q30(axis: [i128; 3]) -> [[i128; 3]; 2] {
+    let helper = if axis[0].abs() * 1000 > 577 * Q30 {
+        [0, Q30, 0]
+    } else {
+        [Q30, 0, 0]
+    };
+    let t1 = normalize_q30(cross(axis, helper)).unwrap_or([Q30, 0, 0]);
+    let t2 = normalize_q30(cross(axis, t1)).unwrap_or([0, 0, Q30]);
+    [t1, t2]
+}
+
+/// Relative hinge angle (`b` with respect to `a`, microradians) and the
+/// world-space unit hinge axis in Q30. `None` for non-hinge joints or
+/// degenerate axes.
+fn hinge_axis_and_angle(
+    a: &crate::Body,
+    b: &crate::Body,
+    kind: &JointKind,
+) -> Option<(i64, [i128; 3])> {
+    let JointKind::Hinge {
+        axis_a_micro,
+        axis_b_micro,
+        ..
+    } = *kind
+    else {
+        return None;
+    };
+    let local_axis_a = normalize_axis_micro(axis_a_micro)?;
+    let local_axis_b = normalize_axis_micro(axis_b_micro)?;
+    let axis = normalize_q30(quat_rotate(a.orientation_q30, local_axis_a))?;
+    let local_ref_a = tangent_basis_q30(local_axis_a)[0];
+    let local_ref_b = tangent_basis_q30(local_axis_b)[0];
+    let ref_a = normalize_q30(quat_rotate(a.orientation_q30, local_ref_a))?;
+    let ref_b = normalize_q30(quat_rotate(b.orientation_q30, local_ref_b))?;
+    let sin = dot(cross(ref_a, ref_b), axis) / (Q30 * Q30);
+    let cos = dot(ref_a, ref_b) / Q30;
+    Some((atan2_urad(sin, cos), axis))
+}
+
+fn hinge_angle_of_bodies(a: &crate::Body, b: &crate::Body, kind: &JointKind) -> Option<i64> {
+    hinge_axis_and_angle(a, b, kind).map(|(angle, _)| angle)
+}
+
+fn hinge_relative_spin(a: &crate::Body, b: &crate::Body, axis: [i128; 3]) -> i128 {
+    let relative = [0, 1, 2].map(|index| {
+        i128::from(b.angular_velocity_mrad_s[index]) - i128::from(a.angular_velocity_mrad_s[index])
+    });
+    dot(relative, axis) / Q30
+}
+
+/// Integer `atan2(y, x)` in microradians in `[-π, π]` by 20-step CORDIC.
+fn atan2_urad(y: i128, x: i128) -> i64 {
+    if x == 0 {
+        return match y.cmp(&0) {
+            std::cmp::Ordering::Greater => (PI_URAD / 2) as i64,
+            std::cmp::Ordering::Less => -(PI_URAD / 2) as i64,
+            std::cmp::Ordering::Equal => 0,
+        };
+    }
+    if y == 0 {
+        return if x > 0 { 0 } else { PI_URAD as i64 };
+    }
+    let (mut vx, mut vy, mut angle) = if x > 0 {
+        (x, y, 0i128)
+    } else if y > 0 {
+        (y, -x, PI_URAD / 2)
+    } else {
+        (-y, x, -PI_URAD / 2)
+    };
+    for (index, atan) in CORDIC_ATAN_URAD.iter().enumerate() {
+        let dx = vx >> index;
+        let dy = vy >> index;
+        if vy > 0 {
+            vx += dy;
+            vy -= dx;
+            angle += i128::from(*atan);
+        } else {
+            vx -= dy;
+            vy += dx;
+            angle -= i128::from(*atan);
+        }
+    }
+    angle.clamp(-PI_URAD, PI_URAD) as i64
+}
+
+/// Budgets one angular impulse (`kg·mm²/s`) against the joint's break load.
+/// Returns the applied impulse and whether the combined load crossed the
+/// threshold (in which case only the remaining budget is applied).
+fn budget_angular_impulse(
+    limit: Option<i64>,
+    load_scaled: &mut i128,
+    impulse: i128,
+) -> (i128, bool) {
+    let demand = impulse.abs();
+    if demand == 0 {
+        return (0, false);
+    }
+    let Some(limit) = limit else {
+        *load_scaled += demand;
+        return (impulse, false);
+    };
+    let budget = i128::from(limit) * 1000;
+    let remaining = (budget - *load_scaled).max(0);
+    if demand > remaining {
+        *load_scaled = budget;
+        (impulse * remaining / demand, true)
+    } else {
+        *load_scaled += demand;
+        (impulse, false)
+    }
 }
 
 /// Largest integer `r` with `r * r <= n`; `0` for `n <= 0`.

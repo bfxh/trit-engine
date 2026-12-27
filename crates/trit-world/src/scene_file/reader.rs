@@ -32,6 +32,8 @@ pub(super) const WORLD_HEADER_V14: &str = "trit-world 14";
 
 pub(super) const WORLD_HEADER_V15: &str = "trit-world 15";
 
+pub(super) const WORLD_HEADER_V16: &str = "trit-world 16";
+
 /// Current world scene-text version written by [`World::to_scene_text`].
 ///
 /// Version 2 adds explicit `zone` records, so an empty zone (one with only a
@@ -67,8 +69,12 @@ pub(super) const WORLD_HEADER_V15: &str = "trit-world 15";
 /// them for every shape). Version 15 appends optional joint settings after the
 /// parameters: `break:<kg·mm/s>` (break threshold; absent = unbreakable) and
 /// `collide:1` (connected bodies still collide; absent = they skip contacts).
-/// Versions 1-14 load with default joint settings; the next save writes 15.
-pub const SCENE_VERSION: u32 = 15;
+/// Version 16 adds optional hinge actuator tokens:
+/// `limits:<min_urad>:<max_urad>` (angle limits in microradians, about body
+/// `a`'s hinge axis) and `motor:<target_mrad_s>:<max_torque_mnm>` (target
+/// relative angular velocity and torque cap). Versions 1-15 load with default
+/// joint settings (no limits, no motor); the next save writes 16.
+pub const SCENE_VERSION: u32 = 16;
 
 pub(super) const SET_HEADER: &str = "trit-scenes 1";
 

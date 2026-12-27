@@ -38,7 +38,8 @@
   - 速度投影：`joint_velocity_zero`（沿约束轴相对速度归零）、`joint_velocity_momentum`（沿轴动量 `ma·va + mb·vb` 守恒）；
   - 弹簧（`F = k·extension − c·vrel`）：`spring_zero_at_rest`（静止在 rest 长度时无冲量）、`spring_stretched_pulls_together`（拉伸时张力为正，a 被拉向 b）、`spring_compressed_pushes_apart`（压缩时张力为负，两体被推开）、`spring_damping_opposes_approach`（rest 长度下靠近时阻尼给负张力）、`spring_momentum_preserved`（等大反向冲量按质量除后总动量不变）。
   - 断裂阈值与连接体过滤（第 121 轮）：`reduced_mass_symmetric`（两动态体约化质量 `ma·mb/(ma+mb)` 对两端对称）、`joint_load_zero_when_static`（零相对速度且零位置误差时载荷为零）、`break_strictly_above_iff`（`exceedsBreak` 即严格 `limit < load`）、`break_at_threshold_false`（恰好等于阈值不断裂）、`break_zero_limit_of_pos`（正载荷会击穿零阈值）、`pair_ordered_symmetric`（`(min, max)` 连接体对键与参数顺序无关，对应 `ignored_pairs` 的对称查询）。
-  - 未建模：`isqrt` 精确性、`i128` 截断与饱和、`solve_joint_constraints` 的整数除法取整（由 Rust 单测断言整数界）。
+  - 铰链限位与马达（第 122 轮）：`motor_impulse_reaches_target`（未限幅马达冲量 `(target−w)·Q30/k` 把相对角速度精确推到目标）、`clamp_impulse_within_cap` / `clamp_impulse_eq_self_of_within`（对称夹取后冲量仍落在 `[-cap, cap]`，范围内保持不变）、`hinge_angular_momentum_preserved`（两端等大反向角冲量按惯性除后 `Ia·wa + Ib·wb` 守恒）、`lower_limit_impulse_nonneg` / `upper_limit_impulse_nonpos`（下限冲量非负、上限冲量非正，单边只推不拉）、`lower_limit_sets_separating_spin` / `upper_limit_sets_separating_spin`（零相对角速度且 bias 非负时，下限/上限分别把相对角速度设为 `+bias` / `−bias`）、`limit_bias_nonneg`（非负穿透、正分母/时间步与非负上限的 Baumgarte bias 非负）、`angular_budget_zero_when_exhausted` / `angular_budget_positive_remaining`（负载达到断裂预算时剩余角冲量额度归零，未达到时等于 `budget − load`）。
+  - 未建模：`isqrt` 精确性、`i128` 截断与饱和、`solve_joint_constraints` 的整数除法取整、20 步 CORDIC 的微弧度量化（由 Rust 单测断言整数界）。
 
 - 接触求解器内核（第 113 轮，`TritEngine/ContactKernel.lean`，对应 `crates/trit-physics/src/world/solver.rs`）：
   - Split-impulse 位置修正（精确有理数模型）：`split_push_lands_at_slop`（`0 ≤ c ≤ 1` 时推力后的穿透落在 `[slop, pen]`，不过冲不加深）、`split_push_zero_at_slop`（`pen = slop` 时推力为零）、`split_push_com`（按逆质量 `ia/ib` 分配冲量，质量加权中心 `xa/ia + xb/ib` 不变）、`split_push_fixed_a` / `split_push_fixed_b`（一端逆质量为零时该端不动，另一端恰好移动 `excess·correction`）；

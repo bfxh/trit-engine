@@ -404,7 +404,7 @@ fn joint_solver_is_bit_deterministic() {
 
 #[test]
 fn scene_text_v15_round_trips_every_joint_kind() {
-    assert_eq!(SCENE_VERSION, 15);
+    assert_eq!(SCENE_VERSION, 16);
     let mut world = World::new(2_000);
     let a = spawn_sphere(&mut world, 1, [0, 2_000, 0], 0);
     let b = spawn_sphere(&mut world, 1, [1_000, 2_000, 0], 1);
@@ -449,7 +449,7 @@ fn scene_text_v15_round_trips_every_joint_kind() {
         )
         .unwrap();
     let text = world.to_scene_text();
-    assert!(text.starts_with("trit-world 15\n"), "{text}");
+    assert!(text.starts_with("trit-world 16\n"), "{text}");
     assert!(text.contains("next 4 1 1 1 4\n"), "{text}");
     assert!(
         text.contains("joint 1 1 1 2 distance 1 2 3 -4 -5 -6 1000\n"),
@@ -490,7 +490,7 @@ body 1 1 100 100 100 0 1000 0 0 1000 0 0 0 0 1 1 65535 0 0 box spin:0:0:0 quat:0
     let world = World::from_scene_text(text).expect("v12 still loads");
     assert!(world.joints().is_empty());
     let upgraded = world.to_scene_text();
-    assert!(upgraded.starts_with("trit-world 15\n"), "{upgraded}");
+    assert!(upgraded.starts_with("trit-world 16\n"), "{upgraded}");
     assert!(upgraded.contains("next 2 1 1 1 1\n"), "{upgraded}");
 }
 
@@ -610,6 +610,32 @@ fn joint_settings_defaults_validation_and_setter() {
         ..default
     }
     .is_valid());
+    assert!(!WorldJointSettings {
+        limits_urad: Some([10, 9]),
+        ..default
+    }
+    .is_valid());
+    assert!(WorldJointSettings {
+        limits_urad: Some([10, 10]),
+        ..default
+    }
+    .is_valid());
+    assert!(!WorldJointSettings {
+        motor: Some(trit_world::WorldJointMotor {
+            target_velocity_mrad_s: 0,
+            max_torque_mnm: -1,
+        }),
+        ..default
+    }
+    .is_valid());
+    assert!(WorldJointSettings {
+        motor: Some(trit_world::WorldJointMotor {
+            target_velocity_mrad_s: -50,
+            max_torque_mnm: 0,
+        }),
+        ..default
+    }
+    .is_valid());
 
     let mut world = World::new(2_000);
     let a = spawn_sphere(&mut world, 1, [0, 0, 0], 1);
@@ -621,6 +647,11 @@ fn joint_settings_defaults_validation_and_setter() {
     assert_eq!(world.joint(first).unwrap().settings, default);
 
     let tuned = WorldJointSettings {
+        limits_urad: Some([-10_000, 20_000]),
+        motor: Some(trit_world::WorldJointMotor {
+            target_velocity_mrad_s: 1_000,
+            max_torque_mnm: 2_000,
+        }),
         break_impulse: Some(750),
         collide_connected: true,
     };
@@ -645,6 +676,8 @@ fn joint_settings_defaults_validation_and_setter() {
     assert_eq!(world.joint(second).unwrap().settings, tuned);
 
     let updated = WorldJointSettings {
+        limits_urad: None,
+        motor: None,
         break_impulse: None,
         collide_connected: true,
     };
@@ -661,6 +694,8 @@ fn distance_joint_breaks_above_its_threshold_and_not_at_it() {
     // step the displacement is 7 mm per body and the reduced-mass load is
     // max(800, 14·60)/2 = 420 kg·mm/s.
     let mut breaks = two_body_rod(WorldJointSettings {
+        limits_urad: None,
+        motor: None,
         break_impulse: Some(419),
         collide_connected: false,
     });
@@ -676,6 +711,8 @@ fn distance_joint_breaks_above_its_threshold_and_not_at_it() {
     );
 
     let (mut holds, id, a, b) = two_body_rod(WorldJointSettings {
+        limits_urad: None,
+        motor: None,
         break_impulse: Some(420),
         collide_connected: false,
     });
@@ -702,6 +739,8 @@ fn distance_joint_breaks_above_its_threshold_and_not_at_it() {
             qb,
             rod_kind(1_000),
             WorldJointSettings {
+                limits_urad: None,
+                motor: None,
                 break_impulse: Some(0),
                 collide_connected: false,
             },
@@ -737,6 +776,8 @@ fn hinge_joint_breaks_above_its_threshold_and_not_at_it() {
                     axis_b_micro: [0, 1_000_000, 0],
                 },
                 WorldJointSettings {
+                    limits_urad: None,
+                    motor: None,
                     break_impulse: Some(threshold),
                     collide_connected: false,
                 },
@@ -784,6 +825,8 @@ fn spring_joint_breaks_above_its_threshold_before_applying_force() {
                     damping_ns_m: 0,
                 },
                 WorldJointSettings {
+                    limits_urad: None,
+                    motor: None,
                     break_impulse: Some(threshold),
                     collide_connected: false,
                 },
@@ -841,6 +884,8 @@ fn collide_connected_controls_sphere_contacts_and_runtime_update() {
     assert!(world.set_joint_settings(
         id,
         WorldJointSettings {
+            limits_urad: None,
+            motor: None,
             break_impulse: None,
             collide_connected: true,
         }
@@ -877,6 +922,8 @@ fn collide_connected_controls_box_contacts_and_runtime_update() {
     assert!(world.set_joint_settings(
         id,
         WorldJointSettings {
+            limits_urad: None,
+            motor: None,
             break_impulse: None,
             collide_connected: true,
         }
@@ -890,7 +937,7 @@ fn collide_connected_controls_box_contacts_and_runtime_update() {
 }
 
 #[test]
-fn scene_text_v15_round_trips_joint_settings_and_rejects_bad_tokens() {
+fn scene_text_v16_round_trips_joint_settings_and_rejects_bad_tokens() {
     let mut world = World::new(2_000);
     let a = spawn_sphere(&mut world, 1, [0, 2_000, 0], 1);
     let b = spawn_sphere(&mut world, 1, [1_000, 2_000, 0], 1);
@@ -902,6 +949,8 @@ fn scene_text_v15_round_trips_joint_settings_and_rejects_bad_tokens() {
             b,
             rod_kind(1_000),
             WorldJointSettings {
+                limits_urad: None,
+                motor: None,
                 break_impulse: Some(1_234),
                 collide_connected: true,
             },
@@ -919,6 +968,11 @@ fn scene_text_v15_round_trips_joint_settings_and_rejects_bad_tokens() {
                 axis_b_micro: [0, 1_000_000, 0],
             },
             WorldJointSettings {
+                limits_urad: Some([-1_000, 2_000]),
+                motor: Some(trit_world::WorldJointMotor {
+                    target_velocity_mrad_s: 1_500,
+                    max_torque_mnm: 2_500,
+                }),
                 break_impulse: None,
                 collide_connected: true,
             },
@@ -937,22 +991,27 @@ fn scene_text_v15_round_trips_joint_settings_and_rejects_bad_tokens() {
                 damping_ns_m: 7,
             },
             WorldJointSettings {
+                limits_urad: None,
+                motor: None,
                 break_impulse: Some(0),
                 collide_connected: false,
             },
         )
         .unwrap();
     let text = world.to_scene_text();
+    assert!(text.starts_with("trit-world 16\n"), "{text}");
     assert!(text.contains("break:1234 collide:1\n"), "{text}");
     assert!(
-        text.contains("hinge 0 0 0 0 0 0 0 1000000 0 0 1000000 0 collide:1\n"),
+        text.contains(
+            "hinge 0 0 0 0 0 0 0 1000000 0 0 1000000 0 collide:1 limits:-1000:2000 motor:1500:2500\n"
+        ),
         "{text}"
     );
     assert!(
         text.contains("spring 0 0 0 0 0 0 2000 35 7 break:0\n"),
         "{text}"
     );
-    let loaded = World::from_scene_text(&text).expect("v15 loads");
+    let loaded = World::from_scene_text(&text).expect("v16 loads");
     assert_eq!(loaded.joints(), world.joints());
     assert_eq!(loaded.to_scene_text(), text);
 
@@ -963,8 +1022,22 @@ body 1 2 100 100 100 2000 1000 0 2000 1000 0 0 0 0 1 1 65535 0 0 box spin:0:0:0 
 joint 1 1 1 2 distance 0 0 0 0 0 0 2000\nend\n";
     let old = World::from_scene_text(v14).expect("v14 with default joint loads");
     assert_eq!(old.joints()[0].settings, WorldJointSettings::default());
+    let v15 = "trit-world 15\ncell_mm 2000\nticks 0\nnext 3 1 1 1 2\nzone 1\n\
+body 1 1 100 100 100 0 1000 0 0 1000 0 0 0 0 1 1 65535 0 0 box spin:0:0:0 quat:0:0:0:1073741824\n\
+body 1 2 100 100 100 2000 1000 0 2000 1000 0 0 0 0 1 1 65535 0 0 box spin:0:0:0 quat:0:0:0:1073741824\n\
+joint 1 1 1 2 distance 0 0 0 0 0 0 2000 break:50 collide:1\nend\n";
+    let v15_loaded = World::from_scene_text(v15).expect("v15 loads");
+    assert_eq!(
+        v15_loaded.joints()[0].settings,
+        WorldJointSettings {
+            limits_urad: None,
+            motor: None,
+            break_impulse: Some(50),
+            collide_connected: true,
+        }
+    );
 
-    let base = "trit-world 15\ncell_mm 2000\nticks 0\nnext 3 1 1 1 2\nzone 1\n\
+    let base = "trit-world 16\ncell_mm 2000\nticks 0\nnext 3 1 1 1 2\nzone 1\n\
 body 1 1 100 100 100 0 1000 0 0 1000 0 0 0 0 1 1 65535 0 0 box spin:0:0:0 quat:0:0:0:1073741824\n\
 body 1 2 100 100 100 2000 1000 0 2000 1000 0 0 0 0 1 1 65535 0 0 box spin:0:0:0 quat:0:0:0:1073741824\n\
 {joint}end\n";
@@ -993,6 +1066,42 @@ body 1 2 100 100 100 2000 1000 0 2000 1000 0 0 0 0 1 1 65535 0 0 box spin:0:0:0 
             "joint 1 1 1 2 distance 0 0 0 0 0 0 1000 break:-1\n",
             "out of domain",
         ),
+        (
+            "joint 1 1 1 2 hinge 0 0 0 0 0 0 0 1000000 0 0 1000000 0 limits:1\n",
+            "expects min:max",
+        ),
+        (
+            "joint 1 1 1 2 hinge 0 0 0 0 0 0 0 1000000 0 0 1000000 0 limits:a:b\n",
+            "invalid joint lower limit",
+        ),
+        (
+            "joint 1 1 1 2 hinge 0 0 0 0 0 0 0 1000000 0 0 1000000 0 limits:10:5\n",
+            "out of domain",
+        ),
+        (
+            "joint 1 1 1 2 hinge 0 0 0 0 0 0 0 1000000 0 0 1000000 0 limits:0:10 limits:0:20\n",
+            "duplicate `limits:`",
+        ),
+        (
+            "joint 1 1 1 2 hinge 0 0 0 0 0 0 0 1000000 0 0 1000000 0 motor:1\n",
+            "expects target:torque",
+        ),
+        (
+            "joint 1 1 1 2 hinge 0 0 0 0 0 0 0 1000000 0 0 1000000 0 motor:x:1\n",
+            "invalid joint motor target",
+        ),
+        (
+            "joint 1 1 1 2 hinge 0 0 0 0 0 0 0 1000000 0 0 1000000 0 motor:1:x\n",
+            "invalid joint motor torque",
+        ),
+        (
+            "joint 1 1 1 2 hinge 0 0 0 0 0 0 0 1000000 0 0 1000000 0 motor:1000:-1\n",
+            "out of domain",
+        ),
+        (
+            "joint 1 1 1 2 hinge 0 0 0 0 0 0 0 1000000 0 0 1000000 0 motor:1:2 motor:3:4\n",
+            "duplicate `motor:`",
+        ),
     ];
     for (joint, needle) in bad {
         let text = base.replacen("{joint}", joint, 1);
@@ -1002,4 +1111,254 @@ body 1 2 100 100 100 2000 1000 0 2000 1000 0 0 0 0 1 1 65535 0 0 box spin:0:0:0 
             "wanted `{needle}`, got `{error}`"
         );
     }
+}
+
+fn hinged_door(settings: WorldJointSettings) -> (World, u64, u64) {
+    let mut world = World::new(4_000);
+    let post = spawn_sphere(&mut world, 1, [0, 1_000, 0], 0);
+    let door = world.spawn(
+        1,
+        Aabb::new([900, 900, -100], [1_100, 1_100, 100]),
+        [0, 0, 0],
+        2,
+    );
+    let id = world
+        .add_joint_with_settings(
+            1,
+            post,
+            door,
+            JointKind::Hinge {
+                anchor_a_mm: [0; 3],
+                anchor_b_mm: [-1_000, 0, 0],
+                axis_a_micro: [0, 1_000_000, 0],
+                axis_b_micro: [0, 1_000_000, 0],
+            },
+            settings,
+        )
+        .expect("hinge");
+    (world, id, door)
+}
+
+fn world_spin(world: &World, zone: u64, body: u64) -> [i64; 3] {
+    world
+        .zone(zone)
+        .unwrap()
+        .body(body)
+        .unwrap()
+        .angular_velocity_mrad_s
+}
+
+#[test]
+fn hinge_angle_urad_tracks_oriented_relative_rotation() {
+    let (mut world, id, door) = hinged_door(WorldJointSettings::default());
+    assert_eq!(world.hinge_angle_urad(id), Some(0));
+
+    let q30 = 1_073_741_824i32;
+    let diag = 759_250_125i32;
+    assert!(world.set_body_orientation_q30(1, door, [0, diag, 0, diag]));
+    let plus = world.hinge_angle_urad(id).expect("hinge angle");
+    assert!((plus - 1_570_796).abs() <= 2_500, "quarter turn: {plus}");
+
+    assert!(world.set_body_orientation_q30(1, door, [0, -diag, 0, diag]));
+    let minus = world.hinge_angle_urad(id).expect("hinge angle");
+    assert!(
+        (minus + 1_570_796).abs() <= 2_500,
+        "negative quarter turn: {minus}"
+    );
+
+    assert!(world.set_body_orientation_q30(1, door, [0, q30, 0, 0]));
+    let half = world.hinge_angle_urad(id).expect("hinge angle");
+    assert!(
+        (half.abs() - 3_141_593).abs() <= 3_000,
+        "half turn is ±π: {half}"
+    );
+
+    // A non-hinge joint has no angle.
+    let mut rod = World::new(2_000);
+    let a = spawn_sphere(&mut rod, 1, [-500, 0, 0], 1);
+    let b = spawn_sphere(&mut rod, 1, [500, 0, 0], 1);
+    let rod_id = rod
+        .add_joint(1, a, b, rod_kind(1_000))
+        .expect("distance joint");
+    assert_eq!(rod.hinge_angle_urad(rod_id), None);
+    assert_eq!(rod.hinge_angle_urad(99), None);
+}
+
+#[test]
+fn hinge_motor_drives_relative_spin_and_respects_torque_cap() {
+    // 1 N·m cap can reach the 1000 mrad/s target in one 60 Hz tick.
+    let (mut world, id, door) = hinged_door(WorldJointSettings {
+        limits_urad: None,
+        motor: Some(trit_world::WorldJointMotor {
+            target_velocity_mrad_s: 1_000,
+            max_torque_mnm: 1_000,
+        }),
+        break_impulse: None,
+        collide_connected: false,
+    });
+    world.tick(DT);
+    let spin = world_spin(&world, 1, door);
+    assert!(
+        (spin[1] - 1_000).abs() <= 2,
+        "motor should reach its target speed: {spin:?}"
+    );
+    let angle_after_one = world.hinge_angle_urad(id).expect("angle");
+    assert!(
+        (14_000..19_000).contains(&angle_after_one),
+        "one tick at 1000 mrad/s is about 16.7 mrad: {angle_after_one}"
+    );
+    world.tick(DT);
+    let angle_after_two = world.hinge_angle_urad(id).expect("angle");
+    assert!(angle_after_two > angle_after_one + 10_000);
+
+    // A 50 mN·m cap limits the first-tick spin well below the target:
+    // 50 mN·m · (1/60 s) / I_yy ≈ 62 mrad/s.
+    let (mut capped, _, capped_door) = hinged_door(WorldJointSettings {
+        limits_urad: None,
+        motor: Some(trit_world::WorldJointMotor {
+            target_velocity_mrad_s: 1_000,
+            max_torque_mnm: 50,
+        }),
+        break_impulse: None,
+        collide_connected: false,
+    });
+    capped.tick(DT);
+    let first = world_spin(&capped, 1, capped_door)[1];
+    assert!(
+        (58..=66).contains(&first),
+        "50 mN·m should add about 62 mrad/s per tick: {first}"
+    );
+    for _ in 0..30 {
+        capped.tick(DT);
+    }
+    let settled = world_spin(&capped, 1, capped_door)[1];
+    assert!(
+        (settled - 1_000).abs() <= 3,
+        "motor keeps accelerating until the target: {settled}"
+    );
+}
+
+#[test]
+fn hinge_limits_stop_rotation_and_push_back_inside_the_range() {
+    let (mut unconstrained, _, _unconstrained_door) = hinged_door(WorldJointSettings {
+        limits_urad: None,
+        motor: Some(trit_world::WorldJointMotor {
+            target_velocity_mrad_s: 1_000,
+            max_torque_mnm: 1_000,
+        }),
+        break_impulse: None,
+        collide_connected: false,
+    });
+    for _ in 0..120 {
+        unconstrained.tick(DT);
+    }
+    let free_angle = unconstrained.hinge_angle_urad(1).expect("hinge angle");
+    assert!(
+        free_angle.abs() > 50_000,
+        "unlimited motor turns the door to its stop-free angle: {free_angle}"
+    );
+
+    let (mut limited, id, door) = hinged_door(WorldJointSettings {
+        limits_urad: Some([-50_000, 50_000]),
+        motor: Some(trit_world::WorldJointMotor {
+            target_velocity_mrad_s: 1_000,
+            max_torque_mnm: 1_000,
+        }),
+        break_impulse: None,
+        collide_connected: false,
+    });
+    let mut max_seen = i64::MIN;
+    for _ in 0..120 {
+        limited.tick(DT);
+        let angle = limited.hinge_angle_urad(id).expect("hinge angle");
+        max_seen = max_seen.max(angle);
+        assert!(
+            (-70_000..=80_000).contains(&angle),
+            "upper limit must hold the door near 50 mrad: {angle}"
+        );
+    }
+    assert!(
+        max_seen <= 80_000,
+        "door drifted past the upper stop: {max_seen}"
+    );
+    assert!(
+        limited.joint(id).is_some(),
+        "an intact limit joint stays present"
+    );
+    let _ = door;
+
+    // Start just past the lower stop with no motor: the limit pushes the door
+    // back inside the allowed range instead of leaving it outside.
+    let (mut lower, lower_id, lower_door) = hinged_door(WorldJointSettings {
+        limits_urad: Some([-50_000, 50_000]),
+        motor: None,
+        break_impulse: None,
+        collide_connected: false,
+    });
+    let half_angle = 51_000.0_f64 / 2.0 / 1_000_000.0;
+    let sin_half = (half_angle.sin() * 1_073_741_824.0).round() as i32;
+    let cos_half = (half_angle.cos() * 1_073_741_824.0).round() as i32;
+    assert!(lower.set_body_orientation_q30(1, lower_door, [0, -sin_half, 0, cos_half]));
+    let before = lower.hinge_angle_urad(lower_id).expect("angle");
+    assert!(
+        before <= -50_500 && before > -54_000,
+        "starts below the lower stop: {before}"
+    );
+    for _ in 0..120 {
+        lower.tick(DT);
+    }
+    let after = lower.hinge_angle_urad(lower_id).expect("angle");
+    assert!(
+        (-50_000..=50_000).contains(&after) && after > before,
+        "lower limit must push the door back into range: {before} -> {after}"
+    );
+    assert!(
+        lower_spin_is_settled(&lower, lower_door),
+        "limit push should settle: {:?}",
+        world_spin(&lower, 1, lower_door)
+    );
+}
+
+fn lower_spin_is_settled(world: &World, body: u64) -> bool {
+    world_spin(world, 1, body)[1].abs() <= 20
+}
+
+#[test]
+fn hinge_actuator_load_counts_toward_break_threshold() {
+    // The motor impulse for 1000 mrad/s on this door is about 6666
+    // kg·mm²/s; 1 kg·mm/s of break budget is only 1000 of those units, so the
+    // joint breaks after transmitting the partial budget.
+    let (mut world, id, door) = hinged_door(WorldJointSettings {
+        limits_urad: None,
+        motor: Some(trit_world::WorldJointMotor {
+            target_velocity_mrad_s: 1_000,
+            max_torque_mnm: 1_000,
+        }),
+        break_impulse: Some(1),
+        collide_connected: false,
+    });
+    world.tick(DT);
+    assert!(
+        world.joint(id).is_none(),
+        "motor impulse above the break budget removes the joint"
+    );
+    let spin = world_spin(&world, 1, door)[1];
+    assert!(
+        spin > 0 && spin < 1_000,
+        "only the remaining impulse budget is applied: {spin}"
+    );
+
+    // A generous threshold keeps the same motor alive at its target speed.
+    let (mut intact, intact_id, intact_door) = hinged_door(WorldJointSettings {
+        limits_urad: None,
+        motor: Some(trit_world::WorldJointMotor {
+            target_velocity_mrad_s: 1_000,
+            max_torque_mnm: 1_000,
+        }),
+        break_impulse: Some(100),
+        collide_connected: false,
+    });
+    intact.tick(DT);
+    assert!(intact.joint(intact_id).is_some());
+    assert!((world_spin(&intact, 1, intact_door)[1] - 1_000).abs() <= 2);
 }

@@ -792,6 +792,11 @@ fn set_joint_settings_command_validates_and_updates() {
     let before_digest = digest_world(&world);
 
     let settings = WorldJointSettings {
+        limits_urad: Some([-1_000, 2_000]),
+        motor: Some(trit_world::WorldJointMotor {
+            target_velocity_mrad_s: 1_500,
+            max_torque_mnm: 2_500,
+        }),
         break_impulse: Some(500),
         collide_connected: true,
     };
@@ -806,7 +811,9 @@ fn set_joint_settings_command_validates_and_updates() {
     assert_eq!(world.joint(1).unwrap().settings, settings);
     assert_ne!(digest_world(&world), before_digest);
     let updated = world.to_scene_text();
-    assert!(updated.contains("distance 0 0 0 0 0 0 300 break:500 collide:1\n"));
+    assert!(updated.contains(
+        "distance 0 0 0 0 0 0 300 break:500 collide:1 limits:-1000:2000 motor:1500:2500\n"
+    ));
 
     // Clearing the settings removes the trailing tokens again.
     assert_eq!(
@@ -832,6 +839,8 @@ fn set_joint_settings_command_validates_and_updates() {
         &ReplayCommand::SetJointSettings {
             id: 1,
             settings: WorldJointSettings {
+                limits_urad: None,
+                motor: None,
                 break_impulse: Some(-1),
                 collide_connected: false,
             },

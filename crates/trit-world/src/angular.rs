@@ -112,6 +112,52 @@ pub(super) fn angular_delta_mrad(body: &Body, torque_impulse: [i128; 3]) -> [i12
     quat_rotate(body.orientation_q30, local_delta)
 }
 
+/// Scaled inverse inertia along a world-space unit axis (`Q30`), in
+/// `mrad/s` per torque impulse (`kg·mm²/s`): the integer `k` used by hinge
+/// motors and limits, so `impulse = delta_w · Q30 / k`.
+///
+/// The axis is a Q30 unit vector; a body with zero inertia contributes zero.
+pub(super) fn angular_axis_inv_scaled(body: &Body, axis_q30: [i128; 3]) -> i128 {
+    let inertia = inertia_diagonal(body);
+    if inertia == [0; 3] {
+        return 0;
+    }
+    let local = quat_rotate_inverse(body.orientation_q30, axis_q30);
+    let scale = QUAT_ONE as i128;
+    let mut sum = 0i128;
+    for index in 0..3 {
+        if inertia[index] > 0 {
+            sum += local[index] * local[index] / inertia[index];
+        }
+    }
+    // `1000` turns `kg·mm²` inertia into `mrad/s`; divide by `Q30` to keep the
+    // result scaled by `Q30`.
+    1_000 * sum / scale
+}
+
+/// Change in angular velocity (`mrad/s`, world axes) produced by a torque
+/// impulse `impulse` along the Q30 unit `axis_q30` (`kg·mm²/s`).
+pub(super) fn angular_axis_delta_mrad(
+    body: &Body,
+    axis_q30: [i128; 3],
+    impulse: i128,
+) -> [i128; 3] {
+    let inertia = inertia_diagonal(body);
+    if inertia == [0; 3] || impulse == 0 {
+        return [0; 3];
+    }
+    let local = quat_rotate_inverse(body.orientation_q30, axis_q30);
+    let scale = QUAT_ONE as i128;
+    let local_delta = [0, 1, 2].map(|index| {
+        if inertia[index] > 0 {
+            local[index] * impulse * 1_000 / (scale * inertia[index])
+        } else {
+            0
+        }
+    });
+    quat_rotate(body.orientation_q30, local_delta)
+}
+
 /// Support distance from the centre along `normal_millionths`, scaled by 1e6.
 ///
 /// A box uses its oriented half extents:

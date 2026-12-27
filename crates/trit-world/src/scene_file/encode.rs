@@ -301,6 +301,15 @@ pub(super) fn write_world_lines(world: &World, out: &mut String) {
         if joint.settings.collide_connected {
             line.push_str(" collide:1");
         }
+        if let Some([min, max]) = joint.settings.limits_urad {
+            line.push_str(&format!(" limits:{min}:{max}"));
+        }
+        if let Some(motor) = joint.settings.motor {
+            line.push_str(&format!(
+                " motor:{}:{}",
+                motor.target_velocity_mrad_s, motor.max_torque_mnm
+            ));
+        }
         let _ = writeln!(out, "{line}");
     }
 

@@ -1,13 +1,13 @@
 //! Versioned binary persistence for [`Replay`].
 //!
-//! # Format (version 5)
+//! # Format (version 6)
 //!
 //! All integer fields are little-endian. The file starts with a 22-byte header:
 //!
 //! | Offset | Size | Field |
 //! |--------|------|-------|
 //! | 0      | 10   | magic `TRITREPLAY` (ASCII) |
-//! | 10     | 4    | format version (`u32`, currently `5`) |
+//! | 10     | 4    | format version (`u32`, currently `6`) |
 //! | 14     | 8    | checksum: FNV-1a 64 of every byte after this field |
 //! | 22     | ...  | payload |
 //!
@@ -16,7 +16,9 @@
 //! Version 3 adds three joint command tags; a version-1 or version-2 file
 //! (which cannot contain them) still decodes. Version 4 adds two body
 //! orientation command tags (`SetBodyOrientation`, `SetBodySpin`). Version 5
-//! adds `SetJointSettings` (tag `17`); older files decode unchanged.
+//! adds `SetJointSettings` (tag `17`); older files decode unchanged. Version 6
+//! extends that command with optional hinge limits and a motor; version-5
+//! files decode with those two fields absent.
 //!
 //! Payload, in order:
 //!
@@ -46,7 +48,10 @@
 //!   - `16` `SetBodySpin` (v4): `zone u64`, `body u64`, `spin_mrad_s [i64; 3]`;
 //!   - `17` `SetJointSettings` (v5): `id u64`, `has_break u8` (`0` or `1`),
 //!     `break_impulse i64` (must be `0` when `has_break` is `0`),
-//!     `collide_connected u8` (`0` or `1`).
+//!     `collide_connected u8` (`0` or `1`). Version 6 appends `has_limits u8`,
+//!     `limit_min i64`, `limit_max i64` (both `0` when absent), `has_motor u8`,
+//!     `motor_target_mrad_s i64`, `motor_max_torque_mnm i64` (both `0` when
+//!     absent).
 //!
 //! A joint spec is `kind u8`, then `i64` parameters:
 //! - kind `1` distance: `anchor_a [i64; 3]`, `anchor_b [i64; 3]`, `rest_mm`;
@@ -78,7 +83,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use trit_world::{FieldKind, FieldSpec, JointKind, WindField, World, WorldJointSettings};
+use trit_world::{
+    FieldKind, FieldSpec, JointKind, WindField, World, WorldJointMotor, WorldJointSettings,
+};
 
 use crate::command::ReplayCommand;
 use crate::digest::{digest_text, fnv1a_64, WorldDigest};
@@ -92,10 +99,10 @@ use crate::{
 /// File magic: `TRITREPLAY`.
 pub(crate) const MAGIC: &[u8; 10] = b"TRITREPLAY";
 /// The format version this crate writes.
-pub(crate) const FORMAT_VERSION: u32 = 5;
+pub(crate) const FORMAT_VERSION: u32 = 6;
 /// Oldest format version this crate still decodes (version 1 has no field or
 /// joint commands, version 2 no joint commands, version 3 no orientation
-/// commands, version 4 no joint settings).
+/// commands, version 4 no joint settings, version 5 no hinge limits/motors).
 pub(crate) const MIN_FORMAT_VERSION: u32 = 1;
 /// Magic (10) + version (4) + checksum (8).
 pub(crate) const HEADER_LEN: usize = 10 + 4 + 8;
@@ -173,7 +180,7 @@ pub(crate) fn command_encoded_len(command: &ReplayCommand) -> usize {
         ReplayCommand::RemoveField { .. } => 1 + 8,
         ReplayCommand::AddJoint { kind, .. } => 1 + 8 + 8 + 8 + joint_kind_encoded_len(kind),
         ReplayCommand::SetJoint { kind, .. } => 1 + 8 + joint_kind_encoded_len(kind),
-        ReplayCommand::SetJointSettings { .. } => 1 + 8 + 1 + 8 + 1,
+        ReplayCommand::SetJointSettings { .. } => 1 + 8 + 1 + 8 + 1 + 1 + 8 + 8 + 1 + 8 + 8,
         ReplayCommand::RemoveJoint { .. } => 1 + 8,
         ReplayCommand::Signal(text) => 1 + 4 + text.len(),
     }
@@ -425,6 +432,17 @@ fn encode_command(out: &mut Vec<u8>, command: &ReplayCommand) {
             out.push(u8::from(settings.break_impulse.is_some()));
             push_i64(out, settings.break_impulse.unwrap_or(0));
             out.push(u8::from(settings.collide_connected));
+            out.push(u8::from(settings.limits_urad.is_some()));
+            let [limit_min, limit_max] = settings.limits_urad.unwrap_or([0, 0]);
+            push_i64(out, limit_min);
+            push_i64(out, limit_max);
+            out.push(u8::from(settings.motor.is_some()));
+            let motor = settings.motor.unwrap_or(WorldJointMotor {
+                target_velocity_mrad_s: 0,
+                max_torque_mnm: 0,
+            });
+            push_i64(out, motor.target_velocity_mrad_s);
+            push_i64(out, motor.max_torque_mnm);
         }
         ReplayCommand::RemoveJoint { id } => {
             out.push(TAG_REMOVE_JOINT);
@@ -686,10 +704,39 @@ fn decode_command(cursor: &mut Cursor<'_>, version: u32) -> Result<ReplayCommand
             if !has_break && break_impulse != 0 {
                 return Err(ReplayError::InvalidJointSettings);
             }
-            let settings = WorldJointSettings {
+            let mut settings = WorldJointSettings {
+                limits_urad: None,
+                motor: None,
                 break_impulse: has_break.then_some(break_impulse),
                 collide_connected,
             };
+            if version >= 6 {
+                let has_limits = match cursor.u8()? {
+                    0 => false,
+                    1 => true,
+                    other => return Err(ReplayError::InvalidJointFlag(other)),
+                };
+                let limit_min = cursor.i64()?;
+                let limit_max = cursor.i64()?;
+                if !has_limits && (limit_min != 0 || limit_max != 0) {
+                    return Err(ReplayError::InvalidJointSettings);
+                }
+                settings.limits_urad = has_limits.then_some([limit_min, limit_max]);
+                let has_motor = match cursor.u8()? {
+                    0 => false,
+                    1 => true,
+                    other => return Err(ReplayError::InvalidJointFlag(other)),
+                };
+                let target_velocity_mrad_s = cursor.i64()?;
+                let max_torque_mnm = cursor.i64()?;
+                if !has_motor && (target_velocity_mrad_s != 0 || max_torque_mnm != 0) {
+                    return Err(ReplayError::InvalidJointSettings);
+                }
+                settings.motor = has_motor.then_some(WorldJointMotor {
+                    target_velocity_mrad_s,
+                    max_torque_mnm,
+                });
+            }
             if !settings.is_valid() {
                 return Err(ReplayError::InvalidJointSettings);
             }

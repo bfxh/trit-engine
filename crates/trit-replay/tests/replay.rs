@@ -867,7 +867,7 @@ fn replay_seed_carries_force_fields_through_recording_and_playback() {
     assert_ne!(text0, text1, "the fields actually move the body");
     let replay = recorder.finish();
 
-    assert!(replay.initial_text().starts_with("trit-world 15\n"));
+    assert!(replay.initial_text().starts_with("trit-world 16\n"));
     assert!(
         replay
             .initial_text()
@@ -1169,6 +1169,8 @@ fn joint_settings_commands_record_and_replay_cleanly() {
                 ReplayCommand::SetJointSettings {
                     id: 1,
                     settings: WorldJointSettings {
+                        limits_urad: None,
+                        motor: None,
                         break_impulse: Some(100),
                         collide_connected: true,
                     },
@@ -1199,6 +1201,8 @@ fn joint_settings_commands_record_and_replay_cleanly() {
                 ReplayCommand::SetJointSettings {
                     id: 2,
                     settings: WorldJointSettings {
+                        limits_urad: None,
+                        motor: None,
                         break_impulse: None,
                         collide_connected: true,
                     },
@@ -1277,7 +1281,7 @@ fn orientation_and_spin_commands_record_and_replay_cleanly() {
     assert_eq!(report.effects.bodies_spawned, 1);
     assert_eq!(report.effects.changed, 2, "orientation + spin");
 
-    // Both commands survive the version-5 binary codec.
+    // Both commands survive the version-6 binary codec.
     let decoded = Replay::from_bytes(&replay.to_bytes()).unwrap();
     assert_eq!(decoded, replay);
     assert!(decoded.play().unwrap().is_clean());

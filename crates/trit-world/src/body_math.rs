@@ -102,13 +102,17 @@ pub(super) fn integrate_orientation(
     let mut remaining = dt_ns;
     while remaining > 0 {
         let step = remaining.min(max_step_ns);
-        let ax = spin[0] as i128 * step as i128 / 1_000_000_000;
-        let ay = spin[1] as i128 * step as i128 / 1_000_000_000;
-        let az = spin[2] as i128 * step as i128 / 1_000_000_000;
+        // Keep sub-milliradian rotation: `spin · dt` is in `mrad · ns`, and
+        // `Q30 / 2000` converts half the radian angle to quaternion units
+        // (`1 mrad` = `1e-3 rad`; half = `/ 2000`). Truncating the angle to
+        // whole milliradians first would drop small spins entirely.
+        let rad_q30 = |component: i64| {
+            component as i128 * step as i128 * QUAT_ONE as i128 / 2_000_000_000_000
+        };
         let delta = normalize_quat([
-            ax * QUAT_ONE as i128 / 2_000,
-            ay * QUAT_ONE as i128 / 2_000,
-            az * QUAT_ONE as i128 / 2_000,
+            rad_q30(spin[0]),
+            rad_q30(spin[1]),
+            rad_q30(spin[2]),
             QUAT_ONE as i128,
         ]);
         orientation = quat_mul(delta, orientation);

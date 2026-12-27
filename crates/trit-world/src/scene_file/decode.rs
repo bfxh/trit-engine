@@ -689,8 +689,10 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
     Ok(world)
 }
 
-/// Parses optional trailing `break:<kg·mm/s>` and `collide:<0|1>` tokens on a
-/// joint record. Absent tokens mean [`WorldJointSettings::default`].
+/// Parses optional trailing joint settings: `break:<kg·mm/s>`,
+/// `collide:<0|1>`, `limits:<min_urad>:<max_urad>` and
+/// `motor:<target_mrad_s>:<max_torque_mnm>`. Absent tokens mean
+/// [`WorldJointSettings::default`].
 fn joint_settings(
     fields: &[&str],
     start: usize,
@@ -699,6 +701,8 @@ fn joint_settings(
     let mut settings = crate::WorldJointSettings::default();
     let mut saw_break = false;
     let mut saw_collide = false;
+    let mut saw_limits = false;
+    let mut saw_motor = false;
     for token in &fields[start..] {
         if let Some(value) = token.strip_prefix("break:") {
             if saw_break {
@@ -724,6 +728,45 @@ fn joint_settings(
                 }
             };
             saw_collide = true;
+        } else if let Some(value) = token.strip_prefix("limits:") {
+            if saw_limits {
+                return Err(parse_error(line, "duplicate `limits:` on joint"));
+            }
+            let Some((min, max)) = value.split_once(':') else {
+                return Err(parse_error(
+                    line,
+                    format!("joint `limits:` expects min:max, found `{value}`"),
+                ));
+            };
+            let min = min
+                .parse::<i64>()
+                .map_err(|_| parse_error(line, format!("invalid joint lower limit `{min}`")))?;
+            let max = max
+                .parse::<i64>()
+                .map_err(|_| parse_error(line, format!("invalid joint upper limit `{max}`")))?;
+            settings.limits_urad = Some([min, max]);
+            saw_limits = true;
+        } else if let Some(value) = token.strip_prefix("motor:") {
+            if saw_motor {
+                return Err(parse_error(line, "duplicate `motor:` on joint"));
+            }
+            let Some((target, torque)) = value.split_once(':') else {
+                return Err(parse_error(
+                    line,
+                    format!("joint `motor:` expects target:torque, found `{value}`"),
+                ));
+            };
+            let target_velocity_mrad_s = target
+                .parse::<i64>()
+                .map_err(|_| parse_error(line, format!("invalid joint motor target `{target}`")))?;
+            let max_torque_mnm = torque
+                .parse::<i64>()
+                .map_err(|_| parse_error(line, format!("invalid joint motor torque `{torque}`")))?;
+            settings.motor = Some(crate::WorldJointMotor {
+                target_velocity_mrad_s,
+                max_torque_mnm,
+            });
+            saw_motor = true;
         } else {
             return Err(parse_error(
                 line,
