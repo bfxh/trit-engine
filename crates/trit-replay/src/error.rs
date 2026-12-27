@@ -56,6 +56,17 @@ pub enum ReplayError {
     InvalidJointSettings,
     /// A body friction command or record carried a value above 1000‰.
     InvalidBodyFriction(u16),
+    /// A static friction command or record carried a value above 1000‰.
+    InvalidStaticFriction(u16),
+    /// A sleep command hid an immovable body that can never sleep.
+    ImmobileBody {
+        /// Zone containing the body.
+        zone: u64,
+        /// Immovable body id.
+        body: u64,
+    },
+    /// A binary sleep command carried a flag byte other than `0` or `1`.
+    InvalidSleepFlag(u8),
     /// A binary field spec carried an enabled byte other than `0` or `1`.
     InvalidFieldEnabled(u8),
     /// A binary field spec carried a field-kind tag unknown to this crate.
@@ -169,6 +180,18 @@ impl fmt::Display for ReplayError {
             Self::InvalidJointSettings => write!(f, "joint settings are out of domain"),
             Self::InvalidBodyFriction(value) => {
                 write!(f, "body friction {value}‰ exceeds 1000")
+            }
+            Self::InvalidStaticFriction(value) => {
+                write!(f, "static friction {value}‰ exceeds 1000")
+            }
+            Self::ImmobileBody { zone, body } => {
+                write!(
+                    f,
+                    "body {body} in zone {zone} is immovable and cannot sleep"
+                )
+            }
+            Self::InvalidSleepFlag(byte) => {
+                write!(f, "sleep flag must be 0 or 1, found {byte}")
             }
             Self::InvalidFieldEnabled(byte) => {
                 write!(f, "field enabled flag must be 0 or 1, found {byte}")

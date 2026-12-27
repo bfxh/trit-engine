@@ -467,7 +467,7 @@ fn joint_solver_is_bit_deterministic() {
 
 #[test]
 fn scene_text_v15_round_trips_every_joint_kind() {
-    assert_eq!(SCENE_VERSION, 18);
+    assert_eq!(SCENE_VERSION, 19);
     let mut world = World::new(2_000);
     let a = spawn_sphere(&mut world, 1, [0, 2_000, 0], 0);
     let b = spawn_sphere(&mut world, 1, [1_000, 2_000, 0], 1);
@@ -512,7 +512,7 @@ fn scene_text_v15_round_trips_every_joint_kind() {
         )
         .unwrap();
     let text = world.to_scene_text();
-    assert!(text.starts_with("trit-world 18\n"), "{text}");
+    assert!(text.starts_with("trit-world 19\n"), "{text}");
     assert!(text.contains("next 4 1 1 1 4\n"), "{text}");
     assert!(
         text.contains("joint 1 1 1 2 distance 1 2 3 -4 -5 -6 1000\n"),
@@ -553,7 +553,7 @@ body 1 1 100 100 100 0 1000 0 0 1000 0 0 0 0 1 1 65535 0 0 box spin:0:0:0 quat:0
     let world = World::from_scene_text(text).expect("v12 still loads");
     assert!(world.joints().is_empty());
     let upgraded = world.to_scene_text();
-    assert!(upgraded.starts_with("trit-world 18\n"), "{upgraded}");
+    assert!(upgraded.starts_with("trit-world 19\n"), "{upgraded}");
     assert!(upgraded.contains("next 2 1 1 1 1\n"), "{upgraded}");
 }
 
@@ -1073,7 +1073,7 @@ fn scene_text_v16_round_trips_joint_settings_and_rejects_bad_tokens() {
         )
         .unwrap();
     let text = world.to_scene_text();
-    assert!(text.starts_with("trit-world 18\n"), "{text}");
+    assert!(text.starts_with("trit-world 19\n"), "{text}");
     assert!(text.contains("break:1234 collide:1\n"), "{text}");
     assert!(
         text.contains(
@@ -1111,7 +1111,7 @@ joint 1 1 1 2 distance 0 0 0 0 0 0 2000 break:50 collide:1\nend\n";
         }
     );
 
-    let base = "trit-world 18\ncell_mm 2000\nticks 0\nnext 3 1 1 1 2\nzone 1\n\
+    let base = "trit-world 19\ncell_mm 2000\nticks 0\nnext 3 1 1 1 2\nzone 1\n\
 body 1 1 100 100 100 0 1000 0 0 1000 0 0 0 0 1 1 65535 0 0 box spin:0:0:0 quat:0:0:0:1073741824\n\
 body 1 2 100 100 100 2000 1000 0 2000 1000 0 0 0 0 1 1 65535 0 0 box spin:0:0:0 quat:0:0:0:1073741824\n\
 {joint}end\n";
@@ -1937,7 +1937,7 @@ fn hinge_cumulative_angle_round_trips_scene_v17_and_v16_falls_back_to_pose() {
         "setup selects the 7.5 rad branch"
     );
     let text = world.to_scene_text();
-    assert!(text.starts_with("trit-world 18\n"), "{text}");
+    assert!(text.starts_with("trit-world 19\n"), "{text}");
     let joint_line = text
         .lines()
         .find(|line| line.starts_with("joint "))
@@ -1980,7 +1980,7 @@ fn hinge_cumulative_angle_round_trips_scene_v17_and_v16_falls_back_to_pose() {
         (expected - 1_570_796).abs() <= 2_500,
         "quarter turn encoded in v17 save: {expected}"
     );
-    let mut v16 = v17.replacen("trit-world 18", "trit-world 16", 1);
+    let mut v16 = v17.replacen("trit-world 19", "trit-world 16", 1);
     v16 = v16.replace(&format!(" angle:{expected}"), "");
     let old = World::from_scene_text(&v16).expect("v16 loads");
     let recovered = old.hinge_angle_urad(quarter_id).expect("angle");

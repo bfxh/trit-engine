@@ -526,6 +526,31 @@ impl Drop for TempDir {
 }
 
 #[test]
+fn checkpoint_preserves_sleeping_bodies_and_static_friction() {
+    let mut world = World::new(1_000);
+    let wall = world.add_static(1, Aabb::new([-500, -100, -500], [500, 0, 500]));
+    assert!(world.set_static_friction(1, wall, 250));
+    let body = world.spawn(1, Aabb::new([-100; 3], [100; 3]), [0; 3], 1);
+    world.set_sleeping_enabled(true);
+    assert!(world.sleep_body(1, body));
+
+    let source = runtime().with_world(world);
+    let checkpoint = decoded(&source);
+    let text = checkpoint.to_text();
+    assert!(text.contains("sleep_enabled 1\n"), "{text}");
+    assert!(text.contains(&format!("asleep 1 {body}\n")), "{text}");
+    assert!(text.contains("grip:1000 friction:250"), "{text}");
+
+    let mut restored = runtime();
+    restored.restore_checkpoint(checkpoint).unwrap();
+    assert_eq!(restored.checkpoint().to_text(), text);
+    let restored_world = restored.world().expect("restored world");
+    assert!(restored_world.sleep_enabled());
+    assert!(restored_world.is_sleeping(1, body));
+    assert_eq!(restored_world.static_friction(wall), Some(250));
+}
+
+#[test]
 fn file_round_trip_and_failed_commit_never_truncate_an_existing_destination() {
     let dir = TempDir::new();
     let path = dir.0.join("session 存档.txt");

@@ -165,10 +165,15 @@ fn rotated_box_resting_contact_is_stable_across_ticks() {
 }
 
 fn slide_vx_after_one_tick(friction_permille: u16) -> i64 {
+    slide_vx_with_frictions(500, friction_permille)
+}
+
+fn slide_vx_with_frictions(static_friction_permille: u16, body_friction_permille: u16) -> i64 {
     let mut world = World::new(2_000);
-    world.add_static(1, floor());
+    let wall = world.add_static(1, floor());
+    assert!(world.set_static_friction(1, wall, static_friction_permille));
     let id = world.spawn(1, Aabb::cube([0, 150, 0], 100), [0, 0, 0], 1);
-    assert!(world.set_body_friction(1, id, friction_permille));
+    assert!(world.set_body_friction(1, id, body_friction_permille));
     assert!(world.set_body_half_keep_feet(1, id, [200, 100, 100]));
     assert!(world.set_body_orientation_q30(1, id, turn_z_45()));
     assert!(world.teleport_body(1, id, [0, 150, 0]));
@@ -193,6 +198,25 @@ fn per_body_friction_scales_obb_static_contact_cone() {
     assert!(
         grip < default,
         "full body friction (static wall 500‰ -> 707‰) damps more than default: grip={grip}, default={default}"
+    );
+}
+
+#[test]
+fn per_static_friction_scales_obb_contact_cone() {
+    let ice = slide_vx_with_frictions(0, 500);
+    let default = slide_vx_with_frictions(500, 500);
+    let grip = slide_vx_with_frictions(1_000, 500);
+    assert!(
+        ice >= 995,
+        "frictionless static leaves the slide almost untouched: {ice}"
+    );
+    assert!(
+        default < ice,
+        "default static+body friction damps the slide: {default} vs {ice}"
+    );
+    assert!(
+        grip < default,
+        "rough static wall raises pair friction to 707‰: grip={grip}, default={default}"
     );
 }
 

@@ -1,13 +1,13 @@
 //! Versioned binary persistence for [`Replay`].
 //!
-//! # Format (version 8)
+//! # Format (version 9)
 //!
 //! All integer fields are little-endian. The file starts with a 22-byte header:
 //!
 //! | Offset | Size | Field |
 //! |--------|------|-------|
 //! | 0      | 10   | magic `TRITREPLAY` (ASCII) |
-//! | 10     | 4    | format version (`u32`, currently `8`) |
+//! | 10     | 4    | format version (`u32`, currently `9`) |
 //! | 14     | 8    | checksum: FNV-1a 64 of every byte after this field |
 //! | 22     | ...  | payload |
 //!
@@ -20,7 +20,9 @@
 //! extends that command with optional hinge limits and a motor; version-5
 //! files decode with those two fields absent. Version 7 adds
 //! `SetJointAngle` (tag `18`); older files decode unchanged. Version 8 adds
-//! `SetBodyFriction` (tag `19`); older files decode unchanged.
+//! `SetBodyFriction` (tag `19`); older files decode unchanged. Version 9 adds
+//! `SetWorldSleeping` (tag `20`), `SetBodySleeping` (tag `21`) and
+//! `SetStaticFriction` (tag `22`); older files decode unchanged.
 //!
 //! Payload, in order:
 //!
@@ -57,6 +59,11 @@
 //!   - `18` `SetJointAngle` (v7): `id u64`, `angle_urad i64` (cumulative
 //!     relative hinge angle in microradians);
 //!   - `19` `SetBodyFriction` (v8): `zone u64`, `body u64`,
+//!     `friction_permille u16` (`0..=1000`);
+//!   - `20` `SetWorldSleeping` (v9): `enabled u8` (`0` or `1`);
+//!   - `21` `SetBodySleeping` (v9): `zone u64`, `body u64`, `sleeping u8`
+//!     (`0` wakes, `1` sleeps);
+//!   - `22` `SetStaticFriction` (v9): `zone u64`, `id u64`,
 //!     `friction_permille u16` (`0..=1000`).
 //!
 //! A joint spec is `kind u8`, then `i64` parameters:
@@ -105,7 +112,7 @@ use crate::{
 /// File magic: `TRITREPLAY`.
 pub(crate) const MAGIC: &[u8; 10] = b"TRITREPLAY";
 /// The format version this crate writes.
-pub(crate) const FORMAT_VERSION: u32 = 8;
+pub(crate) const FORMAT_VERSION: u32 = 9;
 /// Oldest format version this crate still decodes (version 1 has no field or
 /// joint commands, version 2 no joint commands, version 3 no orientation
 /// commands, version 4 no joint settings, version 5 no hinge limits/motors,
@@ -137,6 +144,9 @@ const TAG_SET_BODY_SPIN: u8 = 16;
 const TAG_SET_JOINT_SETTINGS: u8 = 17;
 const TAG_SET_JOINT_ANGLE: u8 = 18;
 const TAG_SET_BODY_FRICTION: u8 = 19;
+const TAG_SET_WORLD_SLEEPING: u8 = 20;
+const TAG_SET_BODY_SLEEPING: u8 = 21;
+const TAG_SET_STATIC_FRICTION: u8 = 22;
 
 const JOINT_KIND_DISTANCE: u8 = 1;
 const JOINT_KIND_HINGE: u8 = 2;
@@ -184,6 +194,9 @@ pub(crate) fn command_encoded_len(command: &ReplayCommand) -> usize {
         ReplayCommand::SetBodyOrientation { .. } => 1 + 8 + 8 + 16,
         ReplayCommand::SetBodySpin { .. } => 1 + 8 + 8 + 24,
         ReplayCommand::SetBodyFriction { .. } => 1 + 8 + 8 + 2,
+        ReplayCommand::SetWorldSleeping { .. } => 1 + 1,
+        ReplayCommand::SetBodySleeping { .. } => 1 + 8 + 8 + 1,
+        ReplayCommand::SetStaticFriction { .. } => 1 + 8 + 8 + 2,
         ReplayCommand::AddStatic { .. } => 1 + 8 + 24 + 24 + 8,
         ReplayCommand::RemoveStatic { .. } => 1 + 8 + 8,
         ReplayCommand::AddField { spec, .. } => 1 + 8 + field_spec_encoded_len(spec),
@@ -407,6 +420,30 @@ fn encode_command(out: &mut Vec<u8>, command: &ReplayCommand) {
             out.push(TAG_SET_BODY_FRICTION);
             push_u64(out, *zone);
             push_u64(out, *body);
+            push_u16(out, *friction_permille);
+        }
+        ReplayCommand::SetWorldSleeping { enabled } => {
+            out.push(TAG_SET_WORLD_SLEEPING);
+            out.push(u8::from(*enabled));
+        }
+        ReplayCommand::SetBodySleeping {
+            zone,
+            body,
+            sleeping,
+        } => {
+            out.push(TAG_SET_BODY_SLEEPING);
+            push_u64(out, *zone);
+            push_u64(out, *body);
+            out.push(u8::from(*sleeping));
+        }
+        ReplayCommand::SetStaticFriction {
+            zone,
+            id,
+            friction_permille,
+        } => {
+            out.push(TAG_SET_STATIC_FRICTION);
+            push_u64(out, *zone);
+            push_u64(out, *id);
             push_u16(out, *friction_permille);
         }
         ReplayCommand::AddStatic {
@@ -663,6 +700,9 @@ fn decode_command(cursor: &mut Cursor<'_>, version: u32) -> Result<ReplayCommand
     if version < 8 && tag >= TAG_SET_BODY_FRICTION {
         return Err(ReplayError::UnknownCommandTag(tag));
     }
+    if version < 9 && tag >= TAG_SET_WORLD_SLEEPING {
+        return Err(ReplayError::UnknownCommandTag(tag));
+    }
     match tag {
         TAG_SPAWN_BOX => Ok(ReplayCommand::SpawnBox {
             zone: cursor.u64()?,
@@ -711,6 +751,35 @@ fn decode_command(cursor: &mut Cursor<'_>, version: u32) -> Result<ReplayCommand
             Ok(ReplayCommand::SetBodyFriction {
                 zone,
                 body,
+                friction_permille,
+            })
+        }
+        TAG_SET_WORLD_SLEEPING => Ok(ReplayCommand::SetWorldSleeping {
+            enabled: match cursor.u8()? {
+                0 => false,
+                1 => true,
+                other => return Err(ReplayError::InvalidSleepFlag(other)),
+            },
+        }),
+        TAG_SET_BODY_SLEEPING => Ok(ReplayCommand::SetBodySleeping {
+            zone: cursor.u64()?,
+            body: cursor.u64()?,
+            sleeping: match cursor.u8()? {
+                0 => false,
+                1 => true,
+                other => return Err(ReplayError::InvalidSleepFlag(other)),
+            },
+        }),
+        TAG_SET_STATIC_FRICTION => {
+            let zone = cursor.u64()?;
+            let id = cursor.u64()?;
+            let friction_permille = cursor.u16()?;
+            if friction_permille > trit_world::MAX_BODY_FRICTION_PERMILLE {
+                return Err(ReplayError::InvalidStaticFriction(friction_permille));
+            }
+            Ok(ReplayCommand::SetStaticFriction {
+                zone,
+                id,
                 friction_permille,
             })
         }

@@ -18,7 +18,7 @@ use trit_spatial::{Aabb, Capsule, Shape};
 
 use crate::{
     Body, FieldKind, FieldSpec, Platform, StaticBody, StaticBox, Trigger, World, WorldField,
-    WorldSet, DEFAULT_STATIC_ROLLING_GRIP_PERMILLE,
+    WorldSet, DEFAULT_STATIC_FRICTION_PERMILLE, DEFAULT_STATIC_ROLLING_GRIP_PERMILLE,
 };
 
 mod decode;

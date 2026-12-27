@@ -38,6 +38,8 @@ pub(super) const WORLD_HEADER_V17: &str = "trit-world 17";
 
 pub(super) const WORLD_HEADER_V18: &str = "trit-world 18";
 
+pub(super) const WORLD_HEADER_V19: &str = "trit-world 19";
+
 /// Current world scene-text version written by [`World::to_scene_text`].
 ///
 /// Version 2 adds explicit `zone` records, so an empty zone (one with only a
@@ -85,8 +87,13 @@ pub(super) const WORLD_HEADER_V18: &str = "trit-world 18";
 /// writes 17. Version 18 appends an optional per-body Coulomb friction token,
 /// `friction:<permille>`, after `quat:`; it is written only when the value
 /// differs from the default 500, and a missing token reads as 500. Versions
-/// 1-17 still load; the next save writes 18.
-pub const SCENE_VERSION: u32 = 18;
+/// 1-17 still load; the next save writes 18. Version 19 adds an optional
+/// per-static Coulomb friction token, `friction:<permille>`, after `grip:`
+/// (written only when different from the default 500), an optional
+/// `sleep_enabled 1` world record, and optional `asleep <zone> <body>` records
+/// for bodies whose sleeping flag is set. Version 18 and older load awake with
+/// sleeping disabled; the next save writes 19.
+pub const SCENE_VERSION: u32 = 19;
 
 pub(super) const SET_HEADER: &str = "trit-scenes 1";
 

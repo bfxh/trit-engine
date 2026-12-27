@@ -9,10 +9,10 @@ use super::{import_text, importer_error, single_artifact, LEVEL_IMPORTER};
 /// Exact generic scene header recognized by `format = "auto"`.
 const SCENE_HEADER: &str = trit_scene::SCENE_HEADER;
 /// Prefix of a world level header recognized by `format = "auto"`; the number
-/// after it is validated by the world library (versions 1 to 11 load).
+/// after it is validated by the world library (older versions still load).
 const WORLD_HEADER_PREFIX: &str = "trit-world ";
 /// Current world level header written by `World::to_scene_text`.
-const WORLD_HEADER: &str = "trit-world 18";
+const WORLD_HEADER: &str = "trit-world 19";
 /// Settings key selecting the level format.
 pub(crate) const FORMAT_SETTING: &str = "format";
 
@@ -22,13 +22,12 @@ pub(crate) const FORMAT_SETTING: &str = "format";
 ///
 /// - `auto` (default, also used when the setting is absent): the first line
 ///   (ignoring a trailing CR) must be `trit-scene 1` (generic scene) or
-///   `trit-world <n>` (world level, current is `trit-world 18`; older versions
-///   1 to 10 are accepted); anything else is rejected.
+///   `trit-world <n>` (world level, current is `trit-world 19`; older versions
+///   still load); anything else is rejected.
 /// - `scene`: parse with `trit_scene::Scene::from_text` and write with
 ///   `Scene::to_text`.
-/// - `world`: parse with `trit_world::World::from_scene_text` (versions 1 to
-///   11 are accepted by the world library) and write with
-///   `World::to_scene_text` (always version 11).
+/// - `world`: parse with `trit_world::World::from_scene_text` (older versions
+///   still load) and write with `World::to_scene_text`.
 ///
 /// Any other `format` value is rejected. The artifact is labelled `level`.
 /// Unknown setting keys are ignored.

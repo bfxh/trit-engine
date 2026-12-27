@@ -67,6 +67,10 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
     let mut joint_ids = HashSet::new();
     let mut world_joints: Vec<(usize, crate::WorldJoint, bool)> = Vec::new();
     let mut platforms: Vec<(usize, Platform)> = Vec::new();
+    let mut sleep_enabled = false;
+    let mut sleep_enabled_seen = false;
+    let mut sleeping_ids = HashSet::new();
+    let mut sleeping_entries: Vec<(usize, u64, u64)> = Vec::new();
 
     loop {
         let (line, text) = reader
@@ -74,6 +78,38 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
             .ok_or_else(|| parse_error(line, "missing `end`"))?;
         let fields = tokens(text);
         match fields[0] {
+            "sleep_enabled" => {
+                expect(&fields, 2, line)?;
+                if sleep_enabled_seen {
+                    return Err(parse_error(line, "duplicate `sleep_enabled` record"));
+                }
+                sleep_enabled = match fields[1] {
+                    "0" => false,
+                    "1" => true,
+                    other => {
+                        return Err(parse_error(
+                            line,
+                            format!("`sleep_enabled` must be 0 or 1, found `{other}`"),
+                        ))
+                    }
+                };
+                sleep_enabled_seen = true;
+            }
+            "asleep" => {
+                expect(&fields, 3, line)?;
+                let zone = u64_at(&fields, 1, line, "zone")?;
+                let body = u64_at(&fields, 2, line, "body id")?;
+                if zone == 0 || body == 0 {
+                    return Err(parse_error(line, "zone and body id start at 1"));
+                }
+                if !sleeping_ids.insert((zone, body)) {
+                    return Err(parse_error(
+                        line,
+                        format!("duplicate sleeping body {body} in zone {zone}"),
+                    ));
+                }
+                sleeping_entries.push((line, zone, body));
+            }
             "zone" => {
                 expect(&fields, 2, line)?;
                 let id = u64_at(&fields, 1, line, "zone id")?;
@@ -179,11 +215,11 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
                 push_body(&mut world, zone, body);
             }
             "static" => {
-                if !(11..=14).contains(&fields.len()) {
+                if !(11..=15).contains(&fields.len()) {
                     return Err(parse_error(
                         line,
                         format!(
-                            "expected 11 to 14 fields on `static`, found {}",
+                            "expected 11 to 15 fields on `static`, found {}",
                             fields.len()
                         ),
                     ));
@@ -215,7 +251,7 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
                 } else {
                     Shape::Box
                 };
-                let grip = if fields.len() == 14 {
+                let grip = if fields.len() >= 14 {
                     let token = fields[13];
                     let Some(rest) = token.strip_prefix("grip:") else {
                         return Err(parse_error(line, format!("unknown static token `{token}`")));
@@ -233,6 +269,24 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
                 } else {
                     DEFAULT_STATIC_ROLLING_GRIP_PERMILLE
                 };
+                let friction = if fields.len() == 15 {
+                    let token = fields[14];
+                    let Some(rest) = token.strip_prefix("friction:") else {
+                        return Err(parse_error(line, format!("unknown static token `{token}`")));
+                    };
+                    let value: u16 = rest.parse().map_err(|_| {
+                        parse_error(line, format!("malformed static friction `{token}`"))
+                    })?;
+                    if value > 1_000 {
+                        return Err(parse_error(
+                            line,
+                            format!("static friction `{token}` exceeds 1000"),
+                        ));
+                    }
+                    value
+                } else {
+                    DEFAULT_STATIC_FRICTION_PERMILLE
+                };
                 if let Shape::Capsule(capsule) = shape {
                     let center = aabb.center();
                     if capsule.aabb(center) != aabb {
@@ -242,6 +296,9 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
                 push_static_shape(&mut world, zone, id, aabb, shape, layer, mask, asset);
                 if grip != DEFAULT_STATIC_ROLLING_GRIP_PERMILLE {
                     world.set_static_rolling_grip(zone, id, grip);
+                }
+                if friction != DEFAULT_STATIC_FRICTION_PERMILLE {
+                    world.set_static_friction(zone, id, friction);
                 }
             }
             "platform" => {
@@ -689,6 +746,34 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
             ));
         }
         world.platforms.insert(platform.id, platform);
+    }
+
+    world.set_sleeping_enabled(sleep_enabled);
+    for (line, zone, body) in sleeping_entries {
+        let Some(zone_ref) = world.zone(zone) else {
+            return Err(parse_error(
+                line,
+                format!("sleeping body {body} is in missing zone {zone}"),
+            ));
+        };
+        let Some(record) = zone_ref.body(body) else {
+            return Err(parse_error(
+                line,
+                format!("sleeping body {body} does not exist in zone {zone}"),
+            ));
+        };
+        if record.mass == 0 {
+            return Err(parse_error(
+                line,
+                format!("sleeping body {body} in zone {zone} is immovable"),
+            ));
+        }
+        if !world.sleep_body(zone, body) {
+            return Err(parse_error(
+                line,
+                format!("could not restore sleeping body {body} in zone {zone}"),
+            ));
+        }
     }
 
     // A body that overlaps a trigger at load time is already inside: the first

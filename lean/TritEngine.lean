@@ -17,5 +17,6 @@ import TritEngine.ObbQueryKernel
 import TritEngine.SweptObbKernel
 import TritEngine.ObbManifoldKernel
 import TritEngine.ObbContactSkinKernel
+import TritEngine.SleepStateKernel
 import TritEngine.RotatingSweepKernel
 import TritEngine.CapsuleSweepKernel

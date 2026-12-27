@@ -10,6 +10,9 @@ pub(super) fn write_world_lines(world: &World, out: &mut String) {
         "next {} {} {} {} {}",
         world.next_body, world.next_static, world.next_trigger, world.next_field, world.next_joint
     );
+    if world.sleep_enabled {
+        let _ = writeln!(out, "sleep_enabled 1");
+    }
 
     let mut zone_ids: Vec<u64> = world.zones().iter().map(|zone| zone.id()).collect();
     zone_ids.sort_unstable();
@@ -74,6 +77,9 @@ pub(super) fn write_world_lines(world: &World, out: &mut String) {
             body.asset
         );
     }
+    for (zone, body) in &world.sleeping {
+        let _ = writeln!(out, "asleep {zone} {body}");
+    }
 
     let mut statics: Vec<(u64, &StaticBox)> = world
         .zones()
@@ -89,9 +95,15 @@ pub(super) fn write_world_lines(world: &World, out: &mut String) {
                 format!("capsule:{}:{}", capsule.radius_mm, capsule.half_height_mm)
             }
         };
+        let friction = world.static_friction_value(wall.id());
+        let friction = if friction != DEFAULT_STATIC_FRICTION_PERMILLE {
+            format!(" friction:{friction}")
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "static {zone} {} {} {} {} {} {} {} {} {} {} {shape} grip:{}",
+            "static {zone} {} {} {} {} {} {} {} {} {} {} {shape} grip:{}{friction}",
             wall.id(),
             aabb.min[0],
             aabb.min[1],

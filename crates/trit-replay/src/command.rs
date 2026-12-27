@@ -39,8 +39,9 @@ pub const MAX_BOX_CELLS: u64 = 1_048_576;
 /// Not every command is available from the mod scripting language: `SetBodyAsset`,
 /// `AddStatic`, `RemoveStatic`, `AddField`, `SetField`, `RemoveField`, the
 /// joint commands `AddJoint`, `SetJoint`, `SetJointSettings`, `RemoveJoint`, and the material
-/// and orientation commands `SetBodyFriction`, `SetBodyOrientation`, `SetBodySpin` have no
-/// script opcode, but
+/// and orientation commands `SetBodyFriction`, `SetWorldSleeping`,
+/// `SetBodySleeping`, `SetStaticFriction`, `SetBodyOrientation`,
+/// `SetBodySpin` have no script opcode, but
 /// scripts can emit the other variants, which
 /// [`From<trit_mod::Command>`] converts (with `asset = 0` for `SpawnBox` and
 /// `EmitSignal` mapped to [`ReplayCommand::Signal`]).
@@ -133,6 +134,32 @@ pub enum ReplayCommand {
         zone: u64,
         /// Body id.
         body: u64,
+        /// New friction coefficient per mille (`0..=1000`).
+        friction_permille: u16,
+    },
+    /// Enable or disable automatic sleeping islands for the whole world.
+    SetWorldSleeping {
+        /// Whether low-speed islands may fall asleep after `SLEEP_TICKS`.
+        enabled: bool,
+    },
+    /// Put one dynamic body to sleep or wake its joint island.
+    SetBodySleeping {
+        /// Zone holding the body; must exist and be non-zero.
+        zone: u64,
+        /// Body id.
+        body: u64,
+        /// `true` puts the body to sleep; `false` wakes its joint island.
+        sleeping: bool,
+    },
+    /// Change a static surface's Coulomb friction in per mille (`0..=1000`).
+    ///
+    /// Values above 1000 are rejected before the world is touched. The zone is
+    /// woken so rotated OBB contacts resolve against the new coefficient.
+    SetStaticFriction {
+        /// Zone holding the static; must exist and be non-zero.
+        zone: u64,
+        /// Static id.
+        id: u64,
         /// New friction coefficient per mille (`0..=1000`).
         friction_permille: u16,
     },
@@ -422,6 +449,67 @@ pub fn apply_command(
                 Err(ReplayError::BodyNotFound {
                     zone: *zone,
                     body: *body,
+                })
+            }
+        }
+        ReplayCommand::SetWorldSleeping { enabled } => {
+            world.set_sleeping_enabled(*enabled);
+            Ok(ReplayEffect::Changed)
+        }
+        ReplayCommand::SetBodySleeping {
+            zone,
+            body,
+            sleeping,
+        } => {
+            let existing = body_in_zone(world, *zone, *body)?;
+            if *sleeping {
+                if existing.mass == 0 {
+                    return Err(ReplayError::ImmobileBody {
+                        zone: *zone,
+                        body: *body,
+                    });
+                }
+                if world.sleep_body(*zone, *body) {
+                    Ok(ReplayEffect::Changed)
+                } else {
+                    Err(ReplayError::BodyNotFound {
+                        zone: *zone,
+                        body: *body,
+                    })
+                }
+            } else if world.wake_body(*zone, *body) {
+                Ok(ReplayEffect::Changed)
+            } else {
+                Err(ReplayError::BodyNotFound {
+                    zone: *zone,
+                    body: *body,
+                })
+            }
+        }
+        ReplayCommand::SetStaticFriction {
+            zone,
+            id,
+            friction_permille,
+        } => {
+            require_zone(world, *zone)?;
+            let exists = world
+                .zone(*zone)
+                .is_some_and(|zone_ref| zone_ref.statics().iter().any(|wall| wall.id() == *id));
+            if !exists {
+                return Err(ReplayError::StaticNotFound {
+                    zone: *zone,
+                    id: *id,
+                });
+            }
+            if *friction_permille > trit_world::MAX_BODY_FRICTION_PERMILLE {
+                return Err(ReplayError::InvalidStaticFriction(*friction_permille));
+            }
+            if world.set_static_friction(*zone, *id, *friction_permille) {
+                Ok(ReplayEffect::Changed)
+            } else {
+                Err(ReplayError::StaticNotFound {
+                    zone: *zone,
+                    id: *id,
                 })
             }
         }

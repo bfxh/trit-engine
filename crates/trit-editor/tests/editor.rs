@@ -1751,7 +1751,7 @@ fn open_reports_missing_and_malformed_files() {
     // continues from the saved counter instead of re-deriving ids.
     let hand = dir.join("hand.trit");
     let hand_text = format!(
-        "trit-world 18\ncell_mm 2000\nticks 0\nnext 2 1 1 1 1\nzone 1\n{BODY_LINE_1}\nend\n"
+        "trit-world 19\ncell_mm 2000\nticks 0\nnext 2 1 1 1 1\nzone 1\n{BODY_LINE_1}\nend\n"
     );
     fs::write(&hand, &hand_text).unwrap();
     let mut doc = EditorDocument::open(&hand).expect("hand-written scene parses");

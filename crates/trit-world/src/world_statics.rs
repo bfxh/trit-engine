@@ -150,6 +150,50 @@ impl World {
         true
     }
 
+    /// Coulomb friction of a static surface, per mille.
+    ///
+    /// Returns `None` for an id that is not a static in this world. A static
+    /// without an override reports [`DEFAULT_STATIC_FRICTION_PERMILLE`].
+    pub fn static_friction(&self, id: u64) -> Option<u16> {
+        let exists = self
+            .zones
+            .iter()
+            .any(|zone| zone.statics.iter().any(|wall| wall.id() == id));
+        exists.then(|| self.static_friction_value(id))
+    }
+
+    /// The effective static friction without the existence check; the scene
+    /// writer and OBB solver already hold a static id.
+    pub(crate) fn static_friction_value(&self, id: u64) -> u16 {
+        self.static_frictions
+            .get(&id)
+            .copied()
+            .unwrap_or(DEFAULT_STATIC_FRICTION_PERMILLE)
+    }
+
+    /// Change a static surface's Coulomb friction, per mille, clamped to
+    /// [`MAX_BODY_FRICTION_PERMILLE`].
+    ///
+    /// Applies to resolved OBB contacts on the next tick; `0` is frictionless
+    /// ice, `1000` is full grip. Returns `false` for a missing zone or static.
+    /// The zone is woken so resting stacks resolve their contacts again.
+    pub fn set_static_friction(&mut self, zone: u64, id: u64, friction_permille: u16) -> bool {
+        let exists = self
+            .zone(zone)
+            .is_some_and(|zone| zone.statics.iter().any(|wall| wall.id() == id));
+        if !exists {
+            return false;
+        }
+        let friction = friction_permille.min(MAX_BODY_FRICTION_PERMILLE);
+        if friction == DEFAULT_STATIC_FRICTION_PERMILLE {
+            self.static_frictions.remove(&id);
+        } else {
+            self.static_frictions.insert(id, friction);
+        }
+        self.wake_zone(zone);
+        true
+    }
+
     /// Change which package asset a static box draws with; `0` clears it.
     pub fn set_static_asset(&mut self, zone: u64, id: u64, asset: u64) -> bool {
         let exists = self
@@ -201,6 +245,7 @@ impl World {
         self.platforms.remove(&id);
         self.static_assets.remove(&id);
         self.static_rolling_grips.remove(&id);
+        self.static_frictions.remove(&id);
         self.static_prev.remove(&id);
         self.wake_zone(zone);
         true

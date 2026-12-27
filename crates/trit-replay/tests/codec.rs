@@ -162,7 +162,7 @@ fn fnv64(bytes: &[u8]) -> u64 {
 
 /// Wrap a payload in magic, the current version and a correct checksum.
 fn wrap(payload: &[u8]) -> Vec<u8> {
-    wrap_version(payload, 8)
+    wrap_version(payload, 9)
 }
 
 /// Wrap a payload in magic, an explicit format version and a correct checksum.
@@ -207,7 +207,7 @@ fn recorded_replay_roundtrips_with_magic_version_and_checksum() {
     let bytes = replay.to_bytes();
 
     assert_eq!(&bytes[..10], b"TRITREPLAY");
-    assert_eq!(&bytes[10..14], &8u32.to_le_bytes());
+    assert_eq!(&bytes[10..14], &9u32.to_le_bytes());
     let stored = u64::from_le_bytes(bytes[14..22].try_into().unwrap());
     assert_eq!(stored, fnv64(&bytes[22..]));
 
@@ -325,7 +325,7 @@ fn bad_magic_version_header_and_checksum_are_rejected() {
     ));
 
     // Unsupported version (the version field is checked before the checksum).
-    for version in [0u32, 9, u32::MAX] {
+    for version in [0u32, 10, u32::MAX] {
         let mut bad = bytes.clone();
         bad[10..14].copy_from_slice(&version.to_le_bytes());
         match Replay::from_bytes(&bad) {
@@ -550,7 +550,7 @@ fn version_one_files_still_decode_but_cannot_carry_field_commands() {
     assert_eq!(
         decoded.to_bytes(),
         bytes,
-        "re-encoding upgrades the file to version 8"
+        "re-encoding upgrades the file to version 9"
     );
 
     // The same v1 header in front of a payload that contains a field command is
@@ -690,7 +690,7 @@ fn joint_commands_roundtrip_and_older_versions_reject_them() {
     let replay = recorder.finish();
 
     let bytes = replay.to_bytes();
-    assert_eq!(&bytes[10..14], &8u32.to_le_bytes());
+    assert_eq!(&bytes[10..14], &9u32.to_le_bytes());
     let decoded = Replay::from_bytes(&bytes).unwrap();
     assert_eq!(decoded, replay);
     assert_eq!(decoded.frames()[1].commands()[0], add_distance);
@@ -783,7 +783,7 @@ fn joint_settings_commands_roundtrip_and_older_versions_reject_them() {
     let replay = recorder.finish();
 
     let bytes = replay.to_bytes();
-    assert_eq!(&bytes[10..14], &8u32.to_le_bytes());
+    assert_eq!(&bytes[10..14], &9u32.to_le_bytes());
     let decoded = Replay::from_bytes(&bytes).unwrap();
     assert_eq!(decoded, replay);
     assert_eq!(decoded.frames()[2].commands()[0], some);
@@ -926,9 +926,9 @@ fn version_five_joint_settings_decode_without_limits_or_motor() {
             },
         }
     );
-    // Re-encoding upgrades the file to version 8.
+    // Re-encoding upgrades the file to version 9.
     let upgraded = decoded.to_bytes();
-    assert_eq!(&upgraded[10..14], &8u32.to_le_bytes());
+    assert_eq!(&upgraded[10..14], &9u32.to_le_bytes());
 }
 
 #[test]
@@ -1237,7 +1237,7 @@ fn set_joint_angle_command_roundtrips_and_requires_version_seven() {
         }
     );
     let bytes = decoded.to_bytes();
-    assert_eq!(&bytes[10..14], &8u32.to_le_bytes());
+    assert_eq!(&bytes[10..14], &9u32.to_le_bytes());
     assert_eq!(Replay::from_bytes(&bytes).unwrap(), decoded);
 
     match Replay::from_bytes(&wrap_version(&payload, 6)) {
@@ -1272,9 +1272,14 @@ fn set_body_friction_command_roundtrips_and_requires_version_eight() {
         }
     );
     let bytes = decoded.to_bytes();
-    assert_eq!(&bytes[10..14], &8u32.to_le_bytes());
+    assert_eq!(&bytes[10..14], &9u32.to_le_bytes());
     assert_eq!(Replay::from_bytes(&bytes).unwrap(), decoded);
 
+    // Version 8 files carrying body friction still decode unchanged.
+    assert_eq!(
+        Replay::from_bytes(&wrap_version(&payload, 8)).unwrap(),
+        decoded
+    );
     match Replay::from_bytes(&wrap_version(&payload, 7)) {
         Err(ReplayError::UnknownCommandTag(tag)) => assert_eq!(tag, 19),
         other => panic!("expected UnknownCommandTag(19) at v7, got {other:?}"),
@@ -1286,6 +1291,84 @@ fn set_body_friction_command_roundtrips_and_requires_version_eight() {
     assert!(matches!(
         Replay::from_bytes(&wrap(&too_large)),
         Err(ReplayError::InvalidBodyFriction(1001))
+    ));
+
+    let mut truncated = payload.clone();
+    truncated.pop();
+    assert!(matches!(
+        Replay::from_bytes(&wrap(&truncated)),
+        Err(ReplayError::Truncated)
+    ));
+}
+
+#[test]
+fn sleep_and_static_friction_commands_roundtrip_and_require_version_nine() {
+    let (text, digest) = valid_head_parts();
+    let frame_digest = WorldDigest::from_bytes([0x4a; 16]);
+    let mut payload = head(DT, &text, digest, 1);
+    frame_head(&mut payload, 0, frame_digest, 3);
+    let commands_start = payload.len();
+
+    payload.push(20);
+    payload.push(1);
+
+    payload.push(21);
+    push_u64(&mut payload, 1);
+    push_u64(&mut payload, 3);
+    payload.push(1);
+
+    payload.push(22);
+    push_u64(&mut payload, 1);
+    push_u64(&mut payload, 2);
+    payload.extend_from_slice(&250u16.to_le_bytes());
+
+    let decoded = Replay::from_bytes(&wrap(&payload)).unwrap();
+    assert_eq!(
+        decoded.frames()[0].commands(),
+        &[
+            ReplayCommand::SetWorldSleeping { enabled: true },
+            ReplayCommand::SetBodySleeping {
+                zone: 1,
+                body: 3,
+                sleeping: true,
+            },
+            ReplayCommand::SetStaticFriction {
+                zone: 1,
+                id: 2,
+                friction_permille: 250,
+            },
+        ]
+    );
+    let bytes = decoded.to_bytes();
+    assert_eq!(&bytes[10..14], &9u32.to_le_bytes());
+    assert_eq!(Replay::from_bytes(&bytes).unwrap(), decoded);
+
+    match Replay::from_bytes(&wrap_version(&payload, 8)) {
+        Err(ReplayError::UnknownCommandTag(tag)) => assert_eq!(tag, 20),
+        other => panic!("expected UnknownCommandTag(20) at v8, got {other:?}"),
+    }
+
+    // Invalid sleep flag bytes are rejected for both tag 20 and tag 21.
+    let mut bad_world_flag = payload.clone();
+    bad_world_flag[commands_start + 1] = 2;
+    assert!(matches!(
+        Replay::from_bytes(&wrap(&bad_world_flag)),
+        Err(ReplayError::InvalidSleepFlag(2))
+    ));
+    let mut bad_body_flag = payload.clone();
+    bad_body_flag[commands_start + 2 + 17] = 2;
+    assert!(matches!(
+        Replay::from_bytes(&wrap(&bad_body_flag)),
+        Err(ReplayError::InvalidSleepFlag(2))
+    ));
+
+    // Static friction above 1000 is rejected by the codec.
+    let mut too_large = payload.clone();
+    let len = too_large.len();
+    too_large[len - 2..].copy_from_slice(&1001u16.to_le_bytes());
+    assert!(matches!(
+        Replay::from_bytes(&wrap(&too_large)),
+        Err(ReplayError::InvalidStaticFriction(1001))
     ));
 
     let mut truncated = payload.clone();

@@ -230,6 +230,7 @@ fn build_constraint(
     dynamic_body: (usize, &Body),
     point_mm: [i64; 3],
     normal_millionths: [i64; 3],
+    wall_friction_permille: u16,
     warm: Option<&ObbWarmContact>,
 ) -> Option<ObbConstraint> {
     let normal = normal_millionths.map(i128::from);
@@ -266,7 +267,7 @@ fn build_constraint(
         )),
         None => i128::from(combine_friction_permille(
             dynamic_body.1.friction_permille,
-            DEFAULT_BODY_FRICTION_PERMILLE,
+            wall_friction_permille,
         )),
     };
     let mut constraint = ObbConstraint {
@@ -399,6 +400,7 @@ fn project_and_add_manifold(
     static_body: Option<(usize, &mut Body)>,
     dynamic_body: (usize, &mut Body),
     force_pair_split: bool,
+    wall_friction_permille: u16,
     mut manifold: ObbManifold,
     warm: Option<&ObbWarmManifold>,
     constraints: &mut Vec<ObbConstraint>,
@@ -435,6 +437,7 @@ fn project_and_add_manifold(
                     (body_index, body),
                     point_mm,
                     manifold.normal_millionths,
+                    wall_friction_permille,
                     warm_point.as_ref(),
                 ) {
                     constraints.push(constraint);
@@ -479,6 +482,7 @@ fn project_and_add_manifold(
                     (b_index, &*b_body),
                     point_mm,
                     manifold.normal_millionths,
+                    wall_friction_permille,
                     warm_point.as_ref(),
                 ) {
                     constraints.push(constraint);
@@ -537,11 +541,13 @@ impl World {
                     }
                     if let Some(manifold) = body_static_manifold(&*body_slot, wall) {
                         let key = (zone.id, 0, body.id);
+                        let wall_friction = self.static_friction_value(wall.id());
                         project_and_add_manifold(
                             key,
                             None,
                             (index, &mut *body_slot),
                             false,
+                            wall_friction,
                             manifold,
                             prev_warm.get(&key),
                             &mut constraints,
@@ -596,6 +602,7 @@ impl World {
                             Some((i, &mut left[i])),
                             (j, &mut right[0]),
                             true,
+                            DEFAULT_BODY_FRICTION_PERMILLE,
                             manifold,
                             prev_warm.get(&key),
                             &mut constraints,

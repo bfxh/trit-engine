@@ -105,6 +105,11 @@
 - 接触 skin 与边-边投影区间内核（第 129 轮，`TritEngine/ObbContactSkinKernel.lean`，对应 `crates/trit-world/src/obb.rs` 的 `OBB_CONTACT_SKIN_MM = 2` 与 `edge_edge_points_scaled` 近平行区间裁剪）：
   - 接触 skin 单调性：`admitted separation skin := separation ≤ skin`，`contact_skin_admits` 证明较小 skin 接纳的间隙必然被更大的 skin 接纳（对应整毫米向上取整后残余亚毫米间隙仍保留接触与 warm 缓存）；
   - 近平行边投影区间：`spanLo` / `spanHi` 把两条边在长度为 `L` 的轴上的投影夹到 `[0, L]`；`span_bounds` 证明夹取后的两个端点均落在 `[0, L]` 内（不越出有限边），`span_lo_le_hi` 证明下端点不大于上端点（Rust 仅在两端点不同即 `hi > lo` 时输出双点流形，否则回退到最近端点单点）。未建模：单位向量百万分量化取整、`10^-6` 近平行阈值、`i128` 除法截断与坐标整毫米四舍五入（由 Rust 单测与跨层 parity 覆盖）。
+- 休眠计数与场景持久化内核（第 130 轮，`TritEngine/SleepStateKernel.lean`，对应 `crates/trit-world/src/sleep.rs` 的 30 tick 计数与 `World::from_scene_text` 的 `sleep_enabled` / `asleep` 恢复）：
+  - 资格单调性：`eligible_mono` 证明速度在较紧线速度/角速度阈值内的物体，在放宽任一阈值后仍合格；
+  - 闲置计数：`countdownStep` 合格加一、不合格归零；`runEligible_eq` 说明连续 `n` 个合格 tick 把计数从 `start` 提到 `start+n`，`countdown_reaches_sleep` 推导出连续 30 个合格 tick 达到休眠门槛；`ineligible_resets_countdown` 说明任一超速 tick 清空累积；
+  - 场景往返：`persistState` / `persist_roundtrip` 说明场景 v19 保存的 `(sleep_enabled, sleeping)` 状态读回不变。
+  - 未建模：休眠岛并查集与关节/接触唤醒传播、静态/运动学体排除、整数速度运算和回放命令层（由 Rust 单测与回放测试覆盖）。静态墙逐墙摩擦复用第 127 轮 `combineFriction` 结论。
 - 以上定理都在各自文件末尾 `#print axioms` 自检，只依赖 `propext` / `Classical.choice` / `Quot.sound`（或零公理），没有 `sorry`。
 
 ## 未验证

@@ -867,7 +867,7 @@ fn replay_seed_carries_force_fields_through_recording_and_playback() {
     assert_ne!(text0, text1, "the fields actually move the body");
     let replay = recorder.finish();
 
-    assert!(replay.initial_text().starts_with("trit-world 18\n"));
+    assert!(replay.initial_text().starts_with("trit-world 19\n"));
     assert!(
         replay
             .initial_text()
@@ -1285,4 +1285,71 @@ fn orientation_and_spin_commands_record_and_replay_cleanly() {
     let decoded = Replay::from_bytes(&replay.to_bytes()).unwrap();
     assert_eq!(decoded, replay);
     assert!(decoded.play().unwrap().is_clean());
+}
+
+#[test]
+fn sleep_and_static_friction_commands_record_and_replay_cleanly() {
+    let mut world = build_world();
+    let mut recorder = ReplayRecorder::new(&world, DT).unwrap();
+    recorder
+        .step(
+            &mut world,
+            &[
+                ReplayCommand::AddStatic {
+                    zone: 1,
+                    min_mm: [-500, -100, -500],
+                    max_mm: [500, 0, 500],
+                    asset: 0,
+                },
+                ReplayCommand::SpawnBox {
+                    zone: 1,
+                    center_mm: [0, 100, 0],
+                    half_mm: [100, 100, 100],
+                    velocity_mm_s: [0, 0, 0],
+                    mass: 1,
+                    asset: 0,
+                },
+                ReplayCommand::SetWorldSleeping { enabled: true },
+                ReplayCommand::SetStaticFriction {
+                    zone: 1,
+                    id: 1,
+                    friction_permille: 250,
+                },
+                ReplayCommand::SetBodySleeping {
+                    zone: 1,
+                    body: 1,
+                    sleeping: true,
+                },
+            ],
+        )
+        .unwrap();
+    // The sleeping body stays put under gravity and contact ticks.
+    recorder.step(&mut world, &[]).unwrap();
+    assert!(world.is_sleeping(1, 1));
+    let replay = recorder.finish();
+
+    let decoded = Replay::from_bytes(&replay.to_bytes()).unwrap();
+    assert_eq!(decoded, replay);
+    let mut texts = Vec::new();
+    let report = decoded
+        .clone()
+        .play_with(|_, replayed| texts.push(replayed.to_scene_text()))
+        .unwrap();
+    assert!(report.is_clean(), "{report:?}");
+    assert_eq!(
+        report.effects,
+        ReplayEffectCounts {
+            bodies_spawned: 1,
+            statics_added: 1,
+            fields_added: 0,
+            joints_added: 0,
+            changed: 3, // sleep enable, static friction, body sleep
+            signals: 0,
+        }
+    );
+    assert!(texts[0].contains("sleep_enabled 1\n"), "{}", texts[0]);
+    assert!(texts[0].contains("asleep 1 1\n"), "{}", texts[0]);
+    assert!(texts[0].contains("grip:1000 friction:250"), "{}", texts[0]);
+    assert!(texts[1].contains("asleep 1 1\n"), "{}", texts[1]);
+    assert!(texts[1].contains("grip:1000 friction:250"), "{}", texts[1]);
 }

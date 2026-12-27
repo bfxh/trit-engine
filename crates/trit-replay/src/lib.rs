@@ -8,7 +8,8 @@
 //! # Commands and zones
 //!
 //! [`ReplayCommand`] is the replayable command set: `SpawnBox`, `Despawn`, `Teleport`,
-//! `SetVelocity`, `SetBodyAsset`, `SetBodyFriction`, `SetBodyOrientation`, `SetBodySpin`,
+//! `SetVelocity`, `SetBodyAsset`, `SetBodyFriction`, `SetWorldSleeping`,
+//! `SetBodySleeping`, `SetStaticFriction`, `SetBodyOrientation`, `SetBodySpin`,
 //! `AddStatic`, `RemoveStatic`, `AddField`, `SetField`, `RemoveField`, `AddJoint`, `SetJoint`,
 //! `SetJointSettings`, `SetJointAngle`, `RemoveJoint` and `Signal`.
 //! `From<trit_mod::Command>` converts mod commands (`SpawnBox` gets `asset = 0`,
@@ -32,6 +33,10 @@
 //!   `RemoveStatic` need the target to exist. Orientation is normalised by the world
 //!   setter, spin is clamped to `MAX_BODY_SPIN_MRAD_S`, and body friction must be
 //!   `0..=1000` per mille (above 1000 is rejected as `InvalidBodyFriction`).
+//!   `SetWorldSleeping` toggles automatic sleeping islands, `SetBodySleeping`
+//!   requires a dynamic body (immovable bodies are rejected) and
+//!   `SetStaticFriction` requires an existing static and a coefficient at most
+//!   1000 (`InvalidStaticFriction`).
 //! - `Signal` only emits text (at most [`MAX_SIGNAL_BYTES`] UTF-8 bytes) and never
 //!   changes the world.
 //!
@@ -65,16 +70,18 @@
 //!
 //! Determinism scope: playback reproduces what the canonical scene text captures. State
 //! that `World::to_scene_text` intentionally does not serialize (transient solver history
-//! such as contact history or platform-rider carry state, and world options such as
-//! contact collection) is reset when a world is rebuilt, because `World` has no setter
-//! for it. Record from a freshly built or text-restored world for strict reproducibility;
+//! such as contact warm-start caches, sleep idle counters or platform-rider carry state,
+//! and world options such as contact collection) is reset when a world is rebuilt, because
+//! `World` has no setter for it. Sleeping enablement and the sleeping-body set are now
+//! serialized (scene v19), as is per-static friction. Record from a freshly built or
+//! text-restored world for strict reproducibility;
 //! if omitted transient state would influence a tick, playback reports a divergence
 //! rather than passing silently.
 //!
 //! # Binary format and files
 //!
 //! [`Replay::to_bytes`] and [`Replay::from_bytes`] use a versioned little-endian format:
-//! magic `TRITREPLAY`, current version `4` (older versions still decode), a 64-bit FNV-1a checksum and the payload (dt, initial
+//! magic `TRITREPLAY`, current version `9` (older versions still decode), a 64-bit FNV-1a checksum and the payload (dt, initial
 //! world text, initial digest, frames). Decoding validates every length against its
 //! limit before allocating, rejects truncated/trailing data, unknown command tags,
 //! invalid UTF-8, zero or oversized `dt_ns`, duplicate or skipped frame indices, bad

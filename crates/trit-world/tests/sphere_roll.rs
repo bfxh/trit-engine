@@ -133,14 +133,14 @@ fn a_frictionless_platform_leaves_the_sphere_still_and_unrotated() {
 
 #[test]
 fn scene_version_twelve_keeps_a_rolling_sphere() {
-    assert_eq!(SCENE_VERSION, 18);
+    assert_eq!(SCENE_VERSION, 19);
     let mut world = World::new(2_000);
     let (zone, body) = free_sphere(&mut world, [0, 1_000, 0], 100);
     assert!(world.set_body_spin(zone, body, [0, 0, 5_000]));
     world.tick(100_000_000);
 
     let text = world.to_scene_text();
-    assert!(text.starts_with("trit-world 18\n"), "{text}");
+    assert!(text.starts_with("trit-world 19\n"), "{text}");
     assert!(text.contains("sphere:100 spin:0:0:5000 quat:"), "{text}");
 
     let loaded = World::from_scene_text(&text).expect("v8 loads");
@@ -161,7 +161,7 @@ body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0 0 box spin:0:0:1000 quat:
     let body = world.zone(1).unwrap().body(1).unwrap();
     assert_eq!(body.angular_velocity_mrad_s, [0, 0, 1_000]);
     assert_eq!(body.shape, trit_world::Shape::Box);
-    assert_eq!(world.to_scene_text().lines().next(), Some("trit-world 18"));
+    assert_eq!(world.to_scene_text().lines().next(), Some("trit-world 19"));
 }
 
 #[test]

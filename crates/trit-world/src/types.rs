@@ -18,8 +18,15 @@ pub const MAX_BODY_SPIN_MRAD_S: i64 = 100_000;
 /// Default Coulomb friction for a body and a static wall, per mille.
 ///
 /// Matches the default friction of a `BodyDesc` in `trit-physics` (0.5). The
-/// default pair therefore combines to 500‰ in both solvers.
+/// default body and default static wall therefore combine to 500‰ in both
+/// solvers.
 pub const DEFAULT_BODY_FRICTION_PERMILLE: u16 = 500;
+
+/// Default Coulomb friction of a static box or capsule, per mille.
+///
+/// Static geometry predates per-static friction and keeps the historical
+/// 500‰ when no override is stored.
+pub const DEFAULT_STATIC_FRICTION_PERMILLE: u16 = 500;
 
 /// Largest accepted Coulomb friction, per mille.
 pub const MAX_BODY_FRICTION_PERMILLE: u16 = 1_000;
@@ -125,6 +132,11 @@ pub struct World {
     /// Absent means [`DEFAULT_STATIC_ROLLING_GRIP_PERMILLE`]. Keyed by the
     /// world-wide static id, like `static_assets`.
     pub(super) static_rolling_grips: HashMap<u64, u16>,
+    /// Per-static Coulomb friction, per mille.
+    ///
+    /// Absent means [`DEFAULT_STATIC_FRICTION_PERMILLE`]. Used when a rotated
+    /// OBB contacts that static; keyed by the world-wide static id.
+    pub(super) static_frictions: HashMap<u64, u16>,
     /// The previous tick's box for a moving platform, for view interpolation.
     ///
     /// Only platforms get an entry. A hand-moved door is a teleport and must not
@@ -148,7 +160,7 @@ pub struct World {
         std::collections::BTreeMap<(u64, u64, u64), crate::world_solver::ObbWarmManifold>,
     /// Whether low-speed bodies are allowed to fall asleep (opt-in, off by default).
     pub(super) sleep_enabled: bool,
-    /// Bodies currently asleep, keyed by `(zone, body_id)`. Runtime state only.
+    /// Bodies currently asleep, keyed by `(zone, body_id)`.
     pub(super) sleeping: std::collections::BTreeSet<(u64, u64)>,
     /// Consecutive low-speed ticks per body, keyed by `(zone, body_id)`. Runtime state only.
     pub(super) sleep_idle: std::collections::BTreeMap<(u64, u64), u32>,

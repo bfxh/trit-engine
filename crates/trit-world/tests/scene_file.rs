@@ -170,7 +170,7 @@ body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0\nend\n";
     assert_eq!(world.body_count(), 1);
 
     let upgraded = world.to_scene_text();
-    assert!(upgraded.starts_with("trit-world 18\n"), "{upgraded}");
+    assert!(upgraded.starts_with("trit-world 19\n"), "{upgraded}");
     assert!(upgraded.contains("zone 1\n"), "{upgraded}");
     assert_eq!(
         World::from_scene_text(&upgraded)
@@ -192,7 +192,7 @@ fn body_friction_round_trips_and_default_is_omitted() {
     let mut world = World::new(2_000);
     let id = world.spawn(1, cube([0, 100, 0], 100), [0, 0, 0], 2);
     let default_text = world.to_scene_text();
-    assert!(default_text.starts_with("trit-world 18\n"));
+    assert!(default_text.starts_with("trit-world 19\n"));
     assert!(
         !default_text.contains("friction:"),
         "default friction 500 is omitted: {default_text}"
@@ -214,7 +214,7 @@ fn body_friction_round_trips_and_default_is_omitted() {
     );
 
     // A v17 file has no friction token and loads with the default 500.
-    let legacy = text.replacen("trit-world 18", "trit-world 17", 1);
+    let legacy = text.replacen("trit-world 19", "trit-world 17", 1);
     let legacy_without_friction = legacy.replace(" friction:250", "");
     let loaded = World::from_scene_text(&legacy_without_friction).expect("v17 loads");
     assert_eq!(
@@ -244,5 +244,170 @@ fn body_friction_round_trips_and_default_is_omitted() {
         let bad = text.replacen(from, to, 1);
         let error = World::from_scene_text(&bad).expect_err("bad friction token rejected");
         assert!(matches!(error, SceneError::Parse { .. }), "{error}");
+    }
+}
+
+#[test]
+fn static_friction_round_trips_defaults_and_rejects_bad_tokens() {
+    let mut world = World::new(2_000);
+    let wall = world.add_static(1, Aabb::new([-500, -100, -500], [500, 0, 500]));
+    assert_eq!(world.static_friction(wall), Some(500));
+    assert_eq!(world.static_friction(wall + 1), None);
+    assert!(!world.set_static_friction(2, wall, 250));
+    assert!(!world.set_static_friction(1, wall + 1, 250));
+
+    let default_text = world.to_scene_text();
+    assert!(
+        !default_text.contains("friction:"),
+        "default static friction 500 is omitted: {default_text}"
+    );
+    assert_eq!(
+        World::from_scene_text(&default_text)
+            .unwrap()
+            .to_scene_text(),
+        default_text
+    );
+
+    assert!(world.set_static_friction(1, wall, 250));
+    assert_eq!(world.static_friction(wall), Some(250));
+    let text = world.to_scene_text();
+    assert!(text.contains("grip:1000 friction:250"), "{text}");
+    let loaded = World::from_scene_text(&text).expect("v19 static friction loads");
+    assert_eq!(loaded.static_friction(wall), Some(250));
+    assert_eq!(loaded.to_scene_text(), text);
+
+    // A v18 file has no static `friction:` token and loads with 500.
+    let legacy = text
+        .replacen("trit-world 19", "trit-world 18", 1)
+        .replace(" friction:250", "");
+    let loaded = World::from_scene_text(&legacy).expect("v18 static loads");
+    assert_eq!(loaded.static_friction(wall), Some(500));
+
+    // The setter clamps at 1000 and resetting to 500 removes the token.
+    assert!(world.set_static_friction(1, wall, 1_500));
+    assert_eq!(world.static_friction(wall), Some(1_000));
+    assert!(world.to_scene_text().contains(" friction:1000"));
+    assert!(world.set_static_friction(1, wall, 500));
+    assert!(!world.to_scene_text().contains("friction:"));
+    assert_eq!(world.static_friction(wall), Some(500));
+
+    // Removing the static drops its override so a later static with the same
+    // id cannot inherit stale friction.
+    assert!(world.set_static_friction(1, wall, 100));
+    assert!(world.remove_static(1, wall));
+    assert_eq!(world.static_friction(wall), None);
+    let replacement = world.add_static(1, Aabb::new([-500, -100, -500], [500, 0, 500]));
+    assert_ne!(replacement, wall);
+    assert_eq!(world.static_friction(replacement), Some(500));
+
+    let bad_static = world
+        .to_scene_text()
+        .replace("grip:1000", "grip:1000 friction:200");
+    let loaded = World::from_scene_text(&bad_static).expect("custom token loads");
+    assert_eq!(loaded.static_friction(replacement), Some(200));
+    for (from, to) in [
+        (" friction:200", " friction:1001"),
+        (" friction:200", " friction:abc"),
+        (" friction:200", " dust:1"),
+    ] {
+        let bad = bad_static.replacen(from, to, 1);
+        let error = World::from_scene_text(&bad).expect_err("bad static friction rejected");
+        assert!(matches!(error, SceneError::Parse { .. }), "{error}");
+    }
+}
+
+#[test]
+fn sleep_state_round_trips_and_legacy_scenes_load_awake() {
+    let mut world = World::new(2_000);
+    world.add_static(1, Aabb::new([-500, -100, -500], [500, 0, 500]));
+    let a = world.spawn(1, cube([0, 100, 0], 100), [0, 0, 0], 1);
+    let b = world.spawn(1, cube([300, 100, 0], 100), [0, 0, 0], 1);
+
+    assert!(!world.is_sleeping(1, a));
+    world.set_sleeping_enabled(true);
+    assert!(world.sleep_enabled());
+    assert!(world.sleep_body(1, a));
+    assert!(world.is_sleeping(1, a));
+    assert!(world.sleep_body(1, b));
+    let text = world.to_scene_text();
+    assert!(text.contains("sleep_enabled 1\n"), "{text}");
+    assert!(text.contains(&format!("asleep 1 {a}\n")), "{text}");
+    assert!(text.contains(&format!("asleep 1 {b}\n")), "{text}");
+
+    let loaded = World::from_scene_text(&text).expect("v19 sleep state loads");
+    assert!(loaded.sleep_enabled());
+    assert!(loaded.is_sleeping(1, a));
+    assert!(loaded.is_sleeping(1, b));
+    assert_eq!(loaded.to_scene_text(), text);
+    // Restored sleeping bodies stay asleep under gravity + contact ticks.
+    world.tick(100_000_000);
+    let mut reloaded = loaded;
+    reloaded.tick(100_000_000);
+    assert!(reloaded.is_sleeping(1, a));
+    assert_eq!(
+        reloaded.zone(1).unwrap().body(a).unwrap().center_mm,
+        [0, 100, 0]
+    );
+    // Waking one body clears only that body's sleep flag.
+    assert!(reloaded.wake_body(1, a));
+    let woke = World::from_scene_text(&reloaded.to_scene_text()).unwrap();
+    assert!(!woke.is_sleeping(1, a));
+    assert!(woke.is_sleeping(1, b));
+
+    // Enabled but all awake writes only the enable record.
+    let mut awake = World::new(2_000);
+    awake.spawn(1, cube([0, 100, 0], 100), [0; 3], 1);
+    awake.set_sleeping_enabled(true);
+    let awake_text = awake.to_scene_text();
+    assert!(awake_text.contains("sleep_enabled 1\n"));
+    assert!(!awake_text.contains("asleep "));
+    let awake_loaded = World::from_scene_text(&awake_text).unwrap();
+    assert!(awake_loaded.sleep_enabled());
+
+    // A v18 scene knows neither record: sleeping stays disabled and bodies awake.
+    let legacy = text
+        .replacen("trit-world 19", "trit-world 18", 1)
+        .replace("sleep_enabled 1\n", "")
+        .replace(&format!("asleep 1 {a}\n"), "")
+        .replace(&format!("asleep 1 {b}\n"), "");
+    let legacy_loaded = World::from_scene_text(&legacy).expect("v18 loads");
+    assert!(!legacy_loaded.sleep_enabled());
+    assert!(!legacy_loaded.is_sleeping(1, a));
+    assert!(!legacy_loaded.is_sleeping(1, b));
+}
+
+#[test]
+fn sleep_scene_records_validate_targets_values_and_duplicates() {
+    let mut world = World::new(2_000);
+    let dynamic = world.spawn(1, cube([0, 100, 0], 100), [0; 3], 1);
+    let immovable = world.spawn(1, cube([300, 100, 0], 100), [0; 3], 0);
+    assert_ne!(dynamic, immovable);
+    let base = world.to_scene_text();
+    let with = |extra: &str| base.replacen("end\n", &format!("{extra}end\n"), 1);
+
+    let valid = with(&format!("asleep 1 {dynamic}\n"));
+    let loaded = World::from_scene_text(&valid).expect("asleep dynamic body");
+    assert!(loaded.is_sleeping(1, dynamic));
+    assert!(!loaded.sleep_enabled());
+
+    let cases = [
+        (with("asleep 1 999\n"), "does not exist"),
+        (with("asleep 2 1\n"), "missing zone"),
+        (with(&format!("asleep 1 {immovable}\n")), "immovable"),
+        (
+            with(&format!("asleep 1 {dynamic}\nasleep 1 {dynamic}\n")),
+            "duplicate sleeping",
+        ),
+        (with("asleep 0 1\n"), "start at 1"),
+        (with("asleep 1\n"), "fields"),
+        (with("sleep_enabled 2\n"), "0 or 1"),
+        (
+            with("sleep_enabled 1\nsleep_enabled 1\n"),
+            "duplicate `sleep_enabled`",
+        ),
+    ];
+    for (text, needle) in cases {
+        let error = World::from_scene_text(&text).expect_err("malformed sleep record rejected");
+        assert!(format!("{error}").contains(needle), "{error} / {text}");
     }
 }

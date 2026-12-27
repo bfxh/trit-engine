@@ -1261,3 +1261,191 @@ fn set_body_friction_validates_domain_and_targets() {
         |error| matches!(error, ReplayError::BodyNotFound { zone: 1, body: 99 }),
     );
 }
+
+#[test]
+fn world_and_body_sleep_commands_validate_and_change_state() {
+    let mut world = world_with_zones();
+    assert_eq!(
+        apply_command(&mut world, &spawn_box(1, [0, 100, 0])).unwrap(),
+        ReplayEffect::Body(1)
+    );
+    assert!(!world.sleep_enabled());
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetWorldSleeping { enabled: true }
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert!(world.sleep_enabled());
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetBodySleeping {
+                zone: 1,
+                body: 1,
+                sleeping: true,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert!(world.is_sleeping(1, 1));
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetBodySleeping {
+                zone: 1,
+                body: 1,
+                sleeping: false,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert!(!world.is_sleeping(1, 1));
+
+    // Toggling sleeping off wakes every sleeper.
+    assert!(world.sleep_body(1, 1));
+    apply_command(
+        &mut world,
+        &ReplayCommand::SetWorldSleeping { enabled: false },
+    )
+    .unwrap();
+    assert!(!world.sleep_enabled());
+    assert!(!world.is_sleeping(1, 1));
+
+    // An immovable body can never sleep.
+    let immovable_id = match apply_command(
+        &mut world,
+        &ReplayCommand::SpawnBox {
+            zone: 1,
+            center_mm: [300, 100, 0],
+            half_mm: [50, 50, 50],
+            velocity_mm_s: [0; 3],
+            mass: 0,
+            asset: 0,
+        },
+    )
+    .unwrap()
+    {
+        ReplayEffect::Body(id) => id,
+        other => panic!("expected spawned immovable body, got {other:?}"),
+    };
+    assert_eq!(immovable_id, 2);
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetBodySleeping {
+            zone: 1,
+            body: immovable_id,
+            sleeping: true,
+        },
+        |error| matches!(error, ReplayError::ImmobileBody { zone: 1, body: 2 }),
+    );
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetBodySleeping {
+                zone: 1,
+                body: immovable_id,
+                sleeping: false,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed,
+        "waking an immovable body is a harmless no-op"
+    );
+
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetBodySleeping {
+            zone: 0,
+            body: 1,
+            sleeping: true,
+        },
+        |error| matches!(error, ReplayError::ZoneNotFound(0)),
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetBodySleeping {
+            zone: 1,
+            body: 99,
+            sleeping: true,
+        },
+        |error| matches!(error, ReplayError::BodyNotFound { zone: 1, body: 99 }),
+    );
+}
+
+#[test]
+fn static_friction_command_validates_static_and_domain() {
+    let mut world = world_with_zones();
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::AddStatic {
+                zone: 1,
+                min_mm: [-500, -100, -500],
+                max_mm: [500, 0, 500],
+                asset: 0,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Static(1)
+    );
+    assert_eq!(world.static_friction(1), Some(500));
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetStaticFriction {
+                zone: 1,
+                id: 1,
+                friction_permille: 250,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_eq!(world.static_friction(1), Some(250));
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetStaticFriction {
+                zone: 1,
+                id: 1,
+                friction_permille: 0,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_eq!(world.static_friction(1), Some(0));
+
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetStaticFriction {
+            zone: 1,
+            id: 1,
+            friction_permille: 1001,
+        },
+        |error| matches!(error, ReplayError::InvalidStaticFriction(1001)),
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetStaticFriction {
+            zone: 1,
+            id: 99,
+            friction_permille: 500,
+        },
+        |error| matches!(error, ReplayError::StaticNotFound { zone: 1, id: 99 }),
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetStaticFriction {
+            zone: 0,
+            id: 1,
+            friction_permille: 500,
+        },
+        |error| matches!(error, ReplayError::ZoneNotFound(0)),
+    );
+}
