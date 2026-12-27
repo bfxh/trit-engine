@@ -169,6 +169,113 @@ fn casts_sweep_the_oriented_box_exactly() {
 }
 
 #[test]
+fn oriented_box_cast_sweeps_rotated_box_exactly() {
+    let (world, id) = rotated_world();
+    // Move an identically oriented box along that orientation's local x axis
+    // from (-2000, -2000, 0) (which lies exactly on the y=x line): in the
+    // shared local frame both boxes are axis-aligned with half 400, so the
+    // Minkowski sum has half 800 and the approach enters at local x = -800.
+    let c = std::f64::consts::FRAC_1_SQRT_2;
+    let expected = 2_000.0 * std::f64::consts::SQRT_2 - 800.0;
+    let ray = Ray::new([-2_000, -2_000, 0], [c as f32, c as f32, 0.0]);
+    let hit = world
+        .cast_oriented_box(1, [400, 100, 100], turn_z_45(), &ray, 3_000.0)
+        .expect("oriented box hit");
+    assert_eq!(hit.target, HitTarget::Body(id));
+    assert_near(hit.t, expected, "oriented box vs rotated box");
+    assert!(world
+        .cast_oriented_box(1, [400, 100, 100], turn_z_45(), &ray, expected as f32 - 1.0)
+        .is_none());
+
+    // Along world x the rotated Minkowski cross-section at y=0 is narrower;
+    // the identity-oriented API must still agree bit-for-bit with cast_box.
+    let axis = Ray::new([-2_000, 0, 0], [1.0, 0.0, 0.0]);
+    let plain = world
+        .cast_box(1, [400, 100, 100], &axis, 3_000.0)
+        .expect("plain cast_box");
+    let identity = world
+        .cast_oriented_box(1, [400, 100, 100], [0, 0, 0, QUAT_ONE], &axis, 3_000.0)
+        .expect("identity oriented cast");
+    assert_eq!(identity, plain);
+
+    // A non-unit quaternion is normalised to the same rotation.
+    let doubled = turn_z_45().map(|v| v * 2);
+    let normalised = world
+        .cast_oriented_box(1, [400, 100, 100], doubled, &ray, 3_000.0)
+        .expect("normalised oriented cast");
+    assert_eq!(normalised.target, HitTarget::Body(id));
+    assert_near(normalised.t, hit.t as f64, "normalised quaternion cast");
+}
+
+#[test]
+fn oriented_box_cast_handles_capsule_sphere_and_static_box() {
+    let ray = Ray::new([-500, 0, 0], [1.0, 0.0, 0.0]);
+    let cube = [100, 100, 100];
+
+    // Vertical capsule target (r=50, half height=100): the 45-degree cube's
+    // leading corner sits at y=0, where its x reach is 100*sqrt(2), so contact
+    // is at 500 - (100*sqrt(2) + 50).
+    let mut capsule_world = World::new(2_000);
+    capsule_world.spawn_capsule_filtered(
+        1,
+        [0, 0, 0],
+        Capsule::new(50, 100),
+        [0, 0, 0],
+        0,
+        1,
+        u16::MAX,
+    );
+    let straight = capsule_world
+        .cast_oriented_box(1, cube, [0, 0, 0, QUAT_ONE], &ray, 1_000.0)
+        .expect("straight cube vs capsule");
+    assert_near(straight.t, 350.0, "axis-aligned cube vs capsule");
+    assert_eq!(
+        straight,
+        capsule_world
+            .cast_box(1, cube, &ray, 1_000.0)
+            .expect("cast_box")
+    );
+    let turned = capsule_world
+        .cast_oriented_box(1, cube, turn_z_45(), &ray, 1_000.0)
+        .expect("turned cube vs capsule");
+    assert_near(
+        turned.t,
+        500.0 - 100.0 * std::f64::consts::SQRT_2 - 50.0,
+        "45-degree cube vs capsule",
+    );
+    assert!(capsule_world
+        .cast_oriented_box_filtered(1, cube, turn_z_45(), &ray, 1_000.0, 0, 0)
+        .is_none());
+    assert!(capsule_world
+        .cast_oriented_box(1, [-1, 100, 100], turn_z_45(), &ray, 1_000.0)
+        .is_none());
+
+    // Sphere target (capsule with zero half height, r=20).
+    let mut sphere_world = World::new(2_000);
+    sphere_world.add_static_capsule_asset(1, [0, 0, 0], Capsule::new(20, 0), 0);
+    let sphere = sphere_world
+        .cast_oriented_box(1, cube, turn_z_45(), &ray, 1_000.0)
+        .expect("turned cube vs sphere");
+    assert_near(
+        sphere.t,
+        500.0 - 100.0 * std::f64::consts::SQRT_2 - 20.0,
+        "45-degree cube vs sphere",
+    );
+
+    // Static axis-aligned box target (half 50); same leading corner contact.
+    let mut wall_world = World::new(2_000);
+    wall_world.add_static(1, Aabb::cube([0, 0, 0], 50));
+    let wall = wall_world
+        .cast_oriented_box(1, cube, turn_z_45(), &ray, 1_000.0)
+        .expect("turned cube vs static box");
+    assert_near(
+        wall.t,
+        500.0 - 100.0 * std::f64::consts::SQRT_2 - 50.0,
+        "45-degree cube vs static box",
+    );
+}
+
+#[test]
 fn static_edit_sweeps_use_the_oriented_box_shape() {
     // A door sweeping across y=300 where the rotated diamond only reaches
     // x=158..266: ending at x=100 it crosses the rotated envelope but not the

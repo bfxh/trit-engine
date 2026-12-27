@@ -4,10 +4,12 @@
 //! grid envelope: a zone containing either falls back to walking the body
 //! channel, because 3D DDA can only return the nearest envelope candidate and
 //! cannot continue past a corner miss. Rotated box bodies use the exact
-//! ray-OBB slab test, the exact 15-axis swept SAT for a box sweep, a local-frame
-//! sphere sweep, and the exact capsule-OBB gap root for a capsule sweep.
+//! ray-OBB slab test, the exact 15-axis swept SAT for a box or oriented-box
+//! sweep, a local-frame sphere sweep, and the exact capsule-OBB gap root for a
+//! capsule sweep.
 
 use super::*;
+use crate::body_math::normalize_quat;
 use crate::obb::is_rotated_box;
 use crate::obb_queries::ray_oriented_box_hit;
 use crate::sweep_math::SweepShape;
@@ -129,6 +131,73 @@ impl World {
             ray,
             max_t,
             Some((layer, mask)),
+        )
+    }
+
+    /// Sweeps an oriented box (`half_mm`, `orientation_q30`, centred at
+    /// `ray.origin`) along `ray` and returns the first body or static it touches
+    /// within `max_t`.
+    ///
+    /// The orientation is held fixed during the sweep and `orientation_q30` is
+    /// normalised before use (a zero quaternion becomes identity). Narrow phase
+    /// is exact against the real shapes: against a box (axis-aligned or rotated)
+    /// the 15-axis swept SAT finds the exact entry, against a sphere the box is
+    /// swept in its local frame, and against a capsule the exact capsule-OBB gap
+    /// root is used. A negative half extent, zero direction or negative `max_t`
+    /// returns `None`; touching at the start reports `0`; ties go to the body.
+    pub fn cast_oriented_box(
+        &self,
+        zone: u64,
+        half_mm: [i64; 3],
+        orientation_q30: [i32; 4],
+        ray: &Ray,
+        max_t: f32,
+    ) -> Option<RayHit> {
+        self.cast_oriented_box_inner(zone, half_mm, orientation_q30, ray, max_t, None)
+    }
+
+    /// [`World::cast_oriented_box`] for an oriented-box sweep on `layer` that
+    /// reacts to `mask`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cast_oriented_box_filtered(
+        &self,
+        zone: u64,
+        half_mm: [i64; 3],
+        orientation_q30: [i32; 4],
+        ray: &Ray,
+        max_t: f32,
+        layer: u16,
+        mask: u16,
+    ) -> Option<RayHit> {
+        self.cast_oriented_box_inner(
+            zone,
+            half_mm,
+            orientation_q30,
+            ray,
+            max_t,
+            Some((layer, mask)),
+        )
+    }
+
+    fn cast_oriented_box_inner(
+        &self,
+        zone: u64,
+        half_mm: [i64; 3],
+        orientation_q30: [i32; 4],
+        ray: &Ray,
+        max_t: f32,
+        filter: Option<(u16, u16)>,
+    ) -> Option<RayHit> {
+        let orientation = normalize_quat(orientation_q30.map(i128::from));
+        self.cast_shape_inner(
+            zone,
+            SweepShape::OrientedBox {
+                half_mm,
+                orientation_q30: orientation,
+            },
+            ray,
+            max_t,
+            filter,
         )
     }
 

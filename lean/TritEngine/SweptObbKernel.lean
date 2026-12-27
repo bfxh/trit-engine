@@ -2,10 +2,12 @@ import TritEngine.Basic
 import TritEngine.ObbQueryKernel
 
 /-!
-# Swept oriented-box SAT kernel (round 117)
+# Swept oriented-box SAT kernel (rounds 117-118)
 
 Rational skeleton for the exact swept SAT added in
-`crates/trit-world/src/obb.rs::swept_aabb_obb_toi`:
+`crates/trit-world/src/obb.rs::swept_aabb_obb_toi` and its round-118
+generalisation `swept_obb_toi` (both boxes arbitrarily rotated, fixed
+orientation while translating):
 
 * **Projection under translation**
   (`swept_projection`): for the relative centre `b - (a + t * delta)`, the
@@ -23,6 +25,16 @@ Rational skeleton for the exact swept SAT added in
   `t` and `t` is at most the minimum upper bound (the exit). If entry > exit
   no time in `[0, limit]` satisfies all axes, so the boxes never touch during
   the sweep. This is the 15-axis separation argument used by the Rust solver.
+* **OBB support radius** (`supportProjectionBound`,
+  `obbPointProjectionInterval`, `relativeProjectionBound`,
+  `satAxisSeparates`): for an oriented box with half extents `half_i` and
+  mutually arbitrary axes `axis_i`, every signed corner offset projects along
+  a SAT axis `n` to within `reachQ = Σ_i half_i * |axis_i·n|` in absolute
+  value. The full box projection therefore lies in
+  `[n·center - reachQ, n·center + reachQ]`; the relative corner projection of
+  two boxes is bounded by `reach_a + reach_b`, and a centre gap exceeding that
+  sum is a genuine separating axis (no pair of corners projects to the same
+  coordinate). This is the exact reach formula computed in `swept_obb_toi`.
 -/
 
 namespace TritEngine.SweptObbKernel
@@ -297,11 +309,265 @@ theorem swept_projection (n a b delta : V3Q) (t : Rat) :
   unfold dotQ qsub qadd qsmul
   grind
 
+/-! ### OBB support radius (round 118)
+
+The Rust solver `swept_obb_toi` projects each oriented box on a SAT axis `n`
+using `reach = Σ_i half_i * |axis_i · n|`. These lemmas establish that this
+is exactly the support radius of the box: every signed corner offset
+`Σ_i s_i * half_i * axis_i` (`s_i ∈ [-1,1]`) projects to a value bounded by
+`reach` in absolute value, so the full box projects into
+`[n·center - reach, n·center + reach]`. Consequently, if the centre gap
+along `n` exceeds `reach_a + reach_b`, no pair of box points can share the
+same projection on `n`: a separating axis. -/
+
+theorem abs_bounds (x : Rat) : -x.abs ≤ x ∧ x ≤ x.abs := by
+  by_cases h : 0 ≤ x
+  · rw [Rat.abs_of_nonneg h]
+    constructor <;> grind
+  · have hx : x ≤ 0 := Rat.le_of_lt (Rat.not_le.mp h)
+    rw [Rat.abs_of_nonpos hx]
+    constructor <;> grind
+
+theorem abs_le_of_bounds {x t : Rat} (h : -t ≤ x ∧ x ≤ t) :
+    x.abs ≤ t := by
+  by_cases hx : 0 ≤ x
+  · rw [Rat.abs_of_nonneg hx]
+    exact h.2
+  · have hx' : x ≤ 0 := Rat.le_of_lt (Rat.not_le.mp hx)
+    rw [Rat.abs_of_nonpos hx']
+    grind
+
+theorem abs_add_le (a b : Rat) : (a + b).abs ≤ a.abs + b.abs := by
+  apply abs_le_of_bounds
+  have ha := abs_bounds a
+  have hb := abs_bounds b
+  constructor <;> grind
+
+theorem abs_sub_le (a b : Rat) : (a - b).abs ≤ a.abs + b.abs := by
+  have h := abs_add_le a (-b)
+  have heq : a + -b = a - b := by grind
+  rw [heq, Rat.abs_neg] at h
+  exact h
+
+theorem abs_mul (a b : Rat) : (a * b).abs = a.abs * b.abs := by
+  by_cases ha : 0 ≤ a <;> by_cases hb : 0 ≤ b
+  · have hp : 0 ≤ a * b := Rat.mul_nonneg ha hb
+    rw [Rat.abs_of_nonneg hp, Rat.abs_of_nonneg ha, Rat.abs_of_nonneg hb]
+  · have hb' : b ≤ 0 := Rat.le_of_lt (Rat.not_le.mp hb)
+    have hp : a * b ≤ 0 := by
+      have hneg : 0 ≤ -b := by grind
+      have hm := Rat.mul_nonneg ha hneg
+      grind
+    rw [Rat.abs_of_nonpos hp, Rat.abs_of_nonneg ha, Rat.abs_of_nonpos hb']
+    grind
+  · have ha' : a ≤ 0 := Rat.le_of_lt (Rat.not_le.mp ha)
+    have hp : a * b ≤ 0 := by
+      have hneg : 0 ≤ -a := by grind
+      have hm := Rat.mul_nonneg hneg hb
+      grind
+    rw [Rat.abs_of_nonpos hp, Rat.abs_of_nonpos ha', Rat.abs_of_nonneg hb]
+    grind
+  · have ha' : a ≤ 0 := Rat.le_of_lt (Rat.not_le.mp ha)
+    have hb' : b ≤ 0 := Rat.le_of_lt (Rat.not_le.mp hb)
+    have hna : 0 ≤ -a := by grind
+    have hnb : 0 ≤ -b := by grind
+    have hp : 0 ≤ a * b := by
+      have hm := Rat.mul_nonneg hna hnb
+      grind
+    rw [Rat.abs_of_nonneg hp, Rat.abs_of_nonpos ha', Rat.abs_of_nonpos hb']
+    grind
+
+theorem abs_mul_le_of_bounds (s h d : Rat) (hs1 : -1 ≤ s) (hs2 : s ≤ 1)
+    (hh : 0 ≤ h) : (s * h * d).abs ≤ h * d.abs := by
+  have hsabs : s.abs ≤ 1 :=
+    abs_le_of_bounds (x := s) (t := 1) ⟨hs1, hs2⟩
+  have hsh : (s * h).abs ≤ h := by
+    rw [abs_mul, Rat.abs_of_nonneg hh]
+    have hm := Rat.mul_le_mul_of_nonneg_right hsabs hh
+    grind
+  have hd : 0 ≤ d.abs := Rat.abs_nonneg
+  have hm := Rat.mul_le_mul_of_nonneg_right hsh hd
+  have heq : (s * h * d).abs = (s * h).abs * d.abs := by
+    rw [show s * h * d = (s * h) * d by grind, abs_mul]
+  rw [heq]
+  exact hm
+
+/-- The corner offset `Σ_i s_i · half_i · axis_i` of an oriented box in world
+coordinates (axes are the three column directions, `s` are the corner signs). -/
+def obbOffset (half : V3Q) (axes : M3Q) (s : V3Q) : V3Q :=
+  qadd (qadd (qsmul (s.1 * half.1) axes.1)
+             (qsmul (s.2.1 * half.2.1) axes.2.1))
+       (qsmul (s.2.2 * half.2.2) axes.2.2)
+
+theorem dotQ_qadd (n a b : V3Q) : dotQ n (qadd a b) = dotQ n a + dotQ n b := by
+  unfold dotQ qadd
+  grind
+
+theorem dotQ_qsub (n a b : V3Q) : dotQ n (qsub a b) = dotQ n a - dotQ n b := by
+  unfold dotQ qsub
+  grind
+
+/-- Projection of the signed corner offset on axis `n` is the signed sum of
+`half_i · |axis_i · n|` terms with corner signs `s_i`. -/
+theorem dotQ_obbOffset (n half : V3Q) (axes : M3Q) (s : V3Q) :
+    dotQ n (obbOffset half axes s) =
+      (s.1 * half.1) * dotQ n axes.1 +
+        (s.2.1 * half.2.1) * dotQ n axes.2.1 +
+          (s.2.2 * half.2.2) * dotQ n axes.2.2 := by
+  unfold obbOffset dotQ qadd qsmul
+  grind
+
+/-- Support radius of an oriented box on axis `n`:
+`Σ_i half_i * |axis_i · n|`, the formula used by `swept_obb_toi`. -/
+def reachQ (half : V3Q) (axes : M3Q) (n : V3Q) : Rat :=
+  half.1 * (dotQ n axes.1).abs +
+    half.2.1 * (dotQ n axes.2.1).abs +
+      half.2.2 * (dotQ n axes.2.2).abs
+
+theorem reachQ_nonneg (half : V3Q) (axes : M3Q) (n : V3Q)
+    (hh1 : 0 ≤ half.1) (hh2 : 0 ≤ half.2.1) (hh3 : 0 ≤ half.2.2) :
+    0 ≤ reachQ half axes n := by
+  unfold reachQ
+  have h1 := Rat.mul_nonneg hh1 (Rat.abs_nonneg (x := dotQ n axes.1))
+  have h2 := Rat.mul_nonneg hh2 (Rat.abs_nonneg (x := dotQ n axes.2.1))
+  have h3 := Rat.mul_nonneg hh3 (Rat.abs_nonneg (x := dotQ n axes.2.2))
+  grind
+
+/-- Every signed corner offset projects within `[-reach, reach]`. -/
+theorem supportProjectionBound (half : V3Q) (axes : M3Q) (n s : V3Q)
+    (hh1 : 0 ≤ half.1) (hh2 : 0 ≤ half.2.1) (hh3 : 0 ≤ half.2.2)
+    (hs1 : -1 ≤ s.1 ∧ s.1 ≤ 1)
+    (hs2 : -1 ≤ s.2.1 ∧ s.2.1 ≤ 1)
+    (hs3 : -1 ≤ s.2.2 ∧ s.2.2 ≤ 1) :
+    (dotQ n (obbOffset half axes s)).abs ≤ reachQ half axes n := by
+  rw [dotQ_obbOffset]
+  let t1 := (s.1 * half.1) * dotQ n axes.1
+  let t2 := (s.2.1 * half.2.1) * dotQ n axes.2.1
+  let t3 := (s.2.2 * half.2.2) * dotQ n axes.2.2
+  have b1 : t1.abs ≤ half.1 * (dotQ n axes.1).abs :=
+    abs_mul_le_of_bounds s.1 half.1 (dotQ n axes.1) hs1.1 hs1.2 hh1
+  have b2 : t2.abs ≤ half.2.1 * (dotQ n axes.2.1).abs :=
+    abs_mul_le_of_bounds s.2.1 half.2.1 (dotQ n axes.2.1) hs2.1 hs2.2 hh2
+  have b3 : t3.abs ≤ half.2.2 * (dotQ n axes.2.2).abs :=
+    abs_mul_le_of_bounds s.2.2 half.2.2 (dotQ n axes.2.2) hs3.1 hs3.2 hh3
+  have ht1 := abs_add_le t1 t2
+  have ht2 := abs_add_le (t1 + t2) t3
+  have htri : (t1 + t2 + t3).abs ≤ t1.abs + t2.abs + t3.abs := by
+    grind
+  have hsum : t1.abs + t2.abs + t3.abs ≤ reachQ half axes n := by
+    unfold reachQ
+    change t1.abs + t2.abs + t3.abs ≤
+      half.1 * (dotQ n axes.1).abs +
+        half.2.1 * (dotQ n axes.2.1).abs +
+          half.2.2 * (dotQ n axes.2.2).abs
+    grind
+  exact Rat.le_trans htri hsum
+
+/-- A box point `center + corner offset`. -/
+def obbPoint (c half : V3Q) (axes : M3Q) (s : V3Q) : V3Q :=
+  qadd c (obbOffset half axes s)
+
+/-- The full box projection along `n` lies inside
+`[n·center - reach, n·center + reach]`. -/
+theorem obbPointProjectionInterval (c half : V3Q) (axes : M3Q) (n s : V3Q)
+    (hh1 : 0 ≤ half.1) (hh2 : 0 ≤ half.2.1) (hh3 : 0 ≤ half.2.2)
+    (hs1 : -1 ≤ s.1 ∧ s.1 ≤ 1)
+    (hs2 : -1 ≤ s.2.1 ∧ s.2.1 ≤ 1)
+    (hs3 : -1 ≤ s.2.2 ∧ s.2.2 ≤ 1) :
+    dotQ n c - reachQ half axes n ≤ dotQ n (obbPoint c half axes s) ∧
+      dotQ n (obbPoint c half axes s) ≤ dotQ n c + reachQ half axes n := by
+  have hbound :=
+    supportProjectionBound half axes n s hh1 hh2 hh3 hs1 hs2 hs3
+  have habs := abs_bounds (dotQ n (obbOffset half axes s))
+  have hlow : -reachQ half axes n ≤ dotQ n (obbOffset half axes s) := by
+    grind
+  have hhigh : dotQ n (obbOffset half axes s) ≤ reachQ half axes n :=
+    Rat.le_trans habs.2 hbound
+  have hdot := dotQ_qadd n c (obbOffset half axes s)
+  unfold obbPoint
+  rw [hdot]
+  constructor <;> grind
+
+/-- Projection of the difference of two corner offsets is bounded by the sum of
+the two support radii. -/
+theorem relativeProjectionBound (halfA : V3Q) (axesA : M3Q)
+    (halfB : V3Q) (axesB : M3Q) (n sA sB : V3Q)
+    (hhA1 : 0 ≤ halfA.1) (hhA2 : 0 ≤ halfA.2.1) (hhA3 : 0 ≤ halfA.2.2)
+    (hhB1 : 0 ≤ halfB.1) (hhB2 : 0 ≤ halfB.2.1) (hhB3 : 0 ≤ halfB.2.2)
+    (hsA1 : -1 ≤ sA.1 ∧ sA.1 ≤ 1)
+    (hsA2 : -1 ≤ sA.2.1 ∧ sA.2.1 ≤ 1)
+    (hsA3 : -1 ≤ sA.2.2 ∧ sA.2.2 ≤ 1)
+    (hsB1 : -1 ≤ sB.1 ∧ sB.1 ≤ 1)
+    (hsB2 : -1 ≤ sB.2.1 ∧ sB.2.1 ≤ 1)
+    (hsB3 : -1 ≤ sB.2.2 ∧ sB.2.2 ≤ 1) :
+    (dotQ n (qsub (obbOffset halfB axesB sB) (obbOffset halfA axesA sA))).abs ≤
+      reachQ halfA axesA n + reachQ halfB axesB n := by
+  have hA :=
+    supportProjectionBound halfA axesA n sA hhA1 hhA2 hhA3 hsA1 hsA2 hsA3
+  have hB :=
+    supportProjectionBound halfB axesB n sB hhB1 hhB2 hhB3 hsB1 hsB2 hsB3
+  have hdot := dotQ_qsub n (obbOffset halfB axesB sB) (obbOffset halfA axesA sA)
+  have htri := abs_sub_le (dotQ n (obbOffset halfB axesB sB))
+    (dotQ n (obbOffset halfA axesA sA))
+  rw [hdot]
+  exact Rat.le_trans htri (by grind)
+
+/-- Separating-axis witness: if the centre gap along `n` strictly exceeds
+`reach_a + reach_b`, no pair of corner points from the two boxes shares a
+projection on `n`, so the boxes cannot touch. -/
+theorem satAxisSeparates (cA : V3Q) (cB : V3Q) (halfA : V3Q) (axesA : M3Q)
+    (halfB : V3Q) (axesB : M3Q) (n sA sB : V3Q)
+    (hhA1 : 0 ≤ halfA.1) (hhA2 : 0 ≤ halfA.2.1) (hhA3 : 0 ≤ halfA.2.2)
+    (hhB1 : 0 ≤ halfB.1) (hhB2 : 0 ≤ halfB.2.1) (hhB3 : 0 ≤ halfB.2.2)
+    (hsA1 : -1 ≤ sA.1 ∧ sA.1 ≤ 1)
+    (hsA2 : -1 ≤ sA.2.1 ∧ sA.2.1 ≤ 1)
+    (hsA3 : -1 ≤ sA.2.2 ∧ sA.2.2 ≤ 1)
+    (hsB1 : -1 ≤ sB.1 ∧ sB.1 ≤ 1)
+    (hsB2 : -1 ≤ sB.2.1 ∧ sB.2.1 ≤ 1)
+    (hsB3 : -1 ≤ sB.2.2 ∧ sB.2.2 ≤ 1)
+    (hsep : reachQ halfA axesA n + reachQ halfB axesB n <
+      (dotQ n (qsub cB cA)).abs) :
+    dotQ n (qsub (obbPoint cB halfB axesB sB) (obbPoint cA halfA axesA sA)) ≠ 0 := by
+  intro hzero
+  have hrel :=
+    relativeProjectionBound halfA axesA halfB axesB n sA sB
+      hhA1 hhA2 hhA3 hhB1 hhB2 hhB3 hsA1 hsA2 hsA3 hsB1 hsB2 hsB3
+  have hsplit :
+      dotQ n (qsub (obbPoint cB halfB axesB sB) (obbPoint cA halfA axesA sA)) =
+        dotQ n (qsub cB cA) +
+          dotQ n (qsub (obbOffset halfB axesB sB) (obbOffset halfA axesA sA)) := by
+    unfold obbPoint qsub qadd dotQ
+    grind
+  rw [hsplit] at hzero
+  let d := dotQ n (qsub cB cA)
+  let e := dotQ n (qsub (obbOffset halfB axesB sB) (obbOffset halfA axesA sA))
+  have hde : d + e = 0 := hzero
+  have hdle : d.abs ≤ e.abs := by
+    have h0 := abs_sub_le (d + e) e
+    have heq : d + e - e = d := by grind
+    rw [heq] at h0
+    have hde' : d + e = 0 := hde
+    rw [hde', Rat.abs_zero] at h0
+    grind
+  have hdr : d.abs ≤ reachQ halfA axesA n + reachQ halfB axesB n :=
+    Rat.le_trans hdle hrel
+  exact (Rat.not_lt.2 hdr) hsep
+
 #print axioms axis_overlap_iff_interval
 #print axioms foldEntry_le_iff
 #print axioms le_foldExit_iff
 #print axioms swept_hit_iff
 #print axioms no_hit_of_entry_gt_exit
 #print axioms swept_projection
+#print axioms abs_bounds
+#print axioms abs_add_le
+#print axioms abs_sub_le
+#print axioms abs_mul_le_of_bounds
+#print axioms dotQ_obbOffset
+#print axioms reachQ_nonneg
+#print axioms supportProjectionBound
+#print axioms obbPointProjectionInterval
+#print axioms relativeProjectionBound
+#print axioms satAxisSeparates
 
 end TritEngine.SweptObbKernel

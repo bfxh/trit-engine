@@ -14,6 +14,13 @@ fn turn_z_45() -> [i32; 4] {
     [0, 0, s, c]
 }
 
+fn turn_z_90() -> [i32; 4] {
+    let scale = QUAT_ONE as f64;
+    let s = (std::f64::consts::FRAC_PI_4.sin() * scale).round() as i32;
+    let c = (std::f64::consts::FRAC_PI_4.cos() * scale).round() as i32;
+    [0, 0, s, c]
+}
+
 fn rotated_world() -> (World, u64) {
     let mut world = World::new(2_000);
     let id = world.spawn(ZONE, Aabb::cube([0, 0, 0], 100), [0, 0, 0], 1);
@@ -156,6 +163,73 @@ fn shape_casts_match_physics_against_a_rotated_box() {
             [0.340, 1.0, 0.0],
             dir,
             0.660,
+        )
+        .is_none());
+}
+
+#[test]
+fn oriented_box_casts_match_physics_against_a_rotated_box() {
+    let (world, _id) = rotated_world();
+    let mut physics = PhysicsWorld::new([0.0; 3]);
+    let imported = import_zone(&mut physics, &world, ZONE);
+    assert_eq!(imported.bodies.len(), 1);
+
+    // Same orientation (45 degrees about z) along its local x axis: exact
+    // world entry is 2000*sqrt(2) - 800 mm; physics must agree.
+    let c = std::f64::consts::FRAC_1_SQRT_2;
+    let ray = Ray::new([-2_000, -2_000, 0], [c as f32, c as f32, 0.0]);
+    let world_hit = world
+        .cast_oriented_box(ZONE, [400, 100, 100], turn_z_45(), &ray, 3_000.0)
+        .expect("world oriented box hit");
+    let physics_hit = physics
+        .cast_shape(
+            Shape::cuboid([0.400, 0.100, 0.100]),
+            quat_from_q30(turn_z_45()),
+            [-2.0, -2.0, 0.0],
+            [c, c, 0.0],
+            3.0,
+        )
+        .expect("physics oriented box hit");
+    let physics_mm = physics_hit.distance * 1_000.0;
+    assert!(
+        (world_hit.t as f64 - physics_mm).abs() <= 2.0,
+        "oriented box parity: world={} physics={physics_mm}",
+        world_hit.t
+    );
+
+    // A different sweep orientation (90 degrees about z) against the 45-degree
+    // target exercises distinct face axes on the two boxes.
+    let cross_ray = Ray::new([-3_000, 0, 0], [1.0_f32, 0.0, 0.0]);
+    let world_cross = world
+        .cast_oriented_box(ZONE, [400, 100, 100], turn_z_90(), &cross_ray, 4_000.0)
+        .expect("world cross-orientation hit");
+    let physics_cross = physics
+        .cast_shape(
+            Shape::cuboid([0.400, 0.100, 0.100]),
+            quat_from_q30(turn_z_90()),
+            [-3.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            4.0,
+        )
+        .expect("physics cross-orientation hit");
+    let physics_cross_mm = physics_cross.distance * 1_000.0;
+    assert!(
+        (world_cross.t as f64 - physics_cross_mm).abs() <= 2.0,
+        "cross-orientation parity: world={} physics={physics_cross_mm}",
+        world_cross.t
+    );
+
+    // Both layers stop short at the same limit.
+    assert!(world
+        .cast_oriented_box(ZONE, [400, 100, 100], turn_z_45(), &ray, 2_027.0)
+        .is_none());
+    assert!(physics
+        .cast_shape(
+            Shape::cuboid([0.400, 0.100, 0.100]),
+            quat_from_q30(turn_z_45()),
+            [-2.0, -2.0, 0.0],
+            [c, c, 0.0],
+            2.027,
         )
         .is_none());
 }

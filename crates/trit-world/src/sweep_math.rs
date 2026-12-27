@@ -1,14 +1,16 @@
 //! Exact sweep-of-shape helpers used by the world cast queries.
 //!
-//! Each helper reduces a swept shape (sphere, vertical capsule or axis-aligned
-//! box) against an axis-aligned box or vertical capsule to a piecewise-quadratic
-//! squared-distance root. Against a rotated box, a sphere is swept in the box's
-//! local frame, a box uses swept SAT, and a capsule uses the exact capsule-OBB
-//! gap root. The helpers are pure geometry and shared only by `world_casts.rs`
-//! and the static-edit sweep in `sweep.rs`.
+//! Each helper reduces a swept shape (sphere, vertical capsule, axis-aligned
+//! box or oriented box) against an axis-aligned box, rotated box, or vertical
+//! capsule to exact roots. Against a rotated box, a sphere is swept in the
+//! box's local frame, box and oriented box use swept SAT, and a capsule uses
+//! the exact capsule-OBB gap root. An oriented box sweeping a capsule uses the
+//! same distance gap with the box held fixed and the capsule shifted by the
+//! relative travel. The helpers are pure geometry and shared only by
+//! `world_casts.rs` and the static-edit sweep in `sweep.rs`.
 
 use super::*;
-use crate::obb::{is_rotated_box, swept_aabb_obb_toi};
+use crate::obb::{is_rotated_box, swept_aabb_obb_toi, swept_obb_from_q30, swept_obb_toi};
 use crate::obb_queries::{capsule_oriented_box_gap, local_point, local_vector};
 
 fn axis_crossings(origin: f64, dir: f64, bound: f64, limit: f64, out: &mut Vec<f64>) {
@@ -203,10 +205,37 @@ pub(super) fn sweep_gap_root(limit: f64, gap: impl Fn(f64) -> f64) -> Option<f64
     Some(high)
 }
 
+/// Exact sweep of an oriented box held at `orientation_q30` (centre `origin`,
+/// half extents `half_mm`) along `dir` against a static vertical capsule at
+/// `center`.
+///
+/// Shifting the capsule by `-dir·t` relative to the box held fixed at the
+/// origin is the same translation problem, and
+/// [`capsule_oriented_box_gap`] already accepts a continuous capsule centre.
+fn sweep_oriented_box_capsule(
+    origin: [f64; 3],
+    dir: [f64; 3],
+    half_mm: [i64; 3],
+    orientation_q30: [i32; 4],
+    center: [i64; 3],
+    target: Capsule,
+    limit: f64,
+) -> Option<f64> {
+    let half = half_mm.map(|h| h.max(0));
+    sweep_gap_root(limit, |t| {
+        let shifted = [
+            center[0] as f64 - (origin[0] + dir[0] * t),
+            center[1] as f64 - (origin[1] + dir[1] * t),
+            center[2] as f64 - (origin[2] + dir[2] * t),
+        ];
+        capsule_oriented_box_gap(shifted, target, [0, 0, 0], orientation_q30, half)
+    })
+}
+
 /// The convex shape a [`World::cast_sphere`] / [`World::cast_capsule`] /
-/// [`World::cast_box`] sweep moves. Each variant is centred on the ray origin;
-/// every sweep is the exact Minkowski sum of the moving shape and travel, so
-/// rounded corners stay rounded.
+/// [`World::cast_box`] / [`World::cast_oriented_box`] sweep moves. Each variant
+/// is centred on the ray origin; every sweep is the exact Minkowski sum of the
+/// moving shape and travel, so rounded corners stay rounded.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum SweepShape {
     /// Sphere of `radius_mm`.
@@ -215,6 +244,12 @@ pub(super) enum SweepShape {
     Capsule(Capsule),
     /// Axis-aligned box with `half_mm` half extents.
     Box([i64; 3]),
+    /// Oriented box with `half_mm` half extents and a normalised Q30
+    /// `orientation_q30`; the orientation stays fixed during the sweep.
+    OrientedBox {
+        half_mm: [i64; 3],
+        orientation_q30: [i32; 4],
+    },
 }
 
 impl SweepShape {
@@ -223,6 +258,7 @@ impl SweepShape {
             Self::Sphere { radius_mm } => *radius_mm >= 0,
             Self::Capsule(capsule) => capsule.radius_mm >= 0 && capsule.half_height_mm >= 0,
             Self::Box(half) => half.iter().all(|h| *h >= 0),
+            Self::OrientedBox { half_mm, .. } => half_mm.iter().all(|h| *h >= 0),
         }
     }
 
@@ -264,6 +300,27 @@ impl SweepShape {
                     ],
                 );
                 sweep_box(origin, dir, 0.0, &extended, limit)
+            }
+            Self::OrientedBox {
+                half_mm,
+                orientation_q30,
+            } => {
+                let center = aabb.center();
+                let a = swept_obb_from_q30(
+                    origin,
+                    *orientation_q30,
+                    half_mm.map(|half| half.max(0) as f64),
+                );
+                let b = swept_obb_from_q30(
+                    [center[0] as f64, center[1] as f64, center[2] as f64],
+                    IDENTITY_ORIENTATION_Q30,
+                    [
+                        aabb.half(0) as f64,
+                        aabb.half(1) as f64,
+                        aabb.half(2) as f64,
+                    ],
+                );
+                swept_obb_toi(a, b, dir, limit)
             }
         }
     }
@@ -316,6 +373,18 @@ impl SweepShape {
                 );
                 sweep_box(origin, dir, target.radius_mm as f64, &extended, limit)
             }
+            Self::OrientedBox {
+                half_mm,
+                orientation_q30,
+            } => sweep_oriented_box_capsule(
+                origin,
+                dir,
+                *half_mm,
+                *orientation_q30,
+                center,
+                target,
+                limit,
+            ),
         }
     }
 
@@ -375,6 +444,30 @@ impl SweepShape {
                 body.half_mm,
                 limit,
             ),
+            Self::OrientedBox {
+                half_mm,
+                orientation_q30,
+            } => {
+                let a = swept_obb_from_q30(
+                    origin,
+                    *orientation_q30,
+                    half_mm.map(|half| half.max(0) as f64),
+                );
+                let b = swept_obb_from_q30(
+                    [
+                        body.center_mm[0] as f64,
+                        body.center_mm[1] as f64,
+                        body.center_mm[2] as f64,
+                    ],
+                    body.orientation_q30,
+                    [
+                        body.half_mm[0].max(0) as f64,
+                        body.half_mm[1].max(0) as f64,
+                        body.half_mm[2].max(0) as f64,
+                    ],
+                );
+                swept_obb_toi(a, b, dir, limit)
+            }
         }
     }
 

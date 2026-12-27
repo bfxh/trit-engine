@@ -214,48 +214,53 @@ pub fn box_box_obb_contact(
     })
 }
 
-/// Earliest fraction `t` in `[0, limit]` at which an axis-aligned box moving
-/// by `delta` touches a static oriented box.
-///
-/// The 15 SAT axes of two boxes stay fixed while one translates, so every
-/// axis's separation constraint is linear in `t`; the entry is the maximum of
-/// the per-axis lower bounds and the exit the minimum of the upper bounds.
-/// That makes this an exact swept separator, not a sampled or envelope test.
-pub(crate) fn swept_aabb_obb_toi(
-    a_center: [f64; 3],
-    a_half: [f64; 3],
-    delta: [f64; 3],
-    b_center_mm: [i64; 3],
-    b_orientation_q30: [i32; 4],
-    b_half_mm: [i64; 3],
-    limit: f64,
-) -> Option<f64> {
-    if limit < 0.0 || !limit.is_finite() {
-        return None;
-    }
-    let b_axes_int = axes_millionths(b_orientation_q30);
-    let b_axes = b_axes_int.map(|axis| {
+/// One oriented box in the swept-SAT frame: centre, three unit world-space
+/// axis columns (derived from a Q30 orientation) and non-negative half extents.
+#[derive(Clone, Copy)]
+pub(crate) struct SweptObb {
+    center: [f64; 3],
+    axes: [[f64; 3]; 3],
+    half: [f64; 3],
+}
+
+/// Builds a swept-SAT box from integer millimetres and a Q30 orientation.
+pub(crate) fn swept_obb_from_q30(
+    center: [f64; 3],
+    orientation_q30: [i32; 4],
+    half: [f64; 3],
+) -> SweptObb {
+    let axes = axes_millionths(orientation_q30).map(|axis| {
         [
             axis[0] as f64 / 1_000_000.0,
             axis[1] as f64 / 1_000_000.0,
             axis[2] as f64 / 1_000_000.0,
         ]
     });
-    let b_center = [
-        b_center_mm[0] as f64,
-        b_center_mm[1] as f64,
-        b_center_mm[2] as f64,
-    ];
-    let b_half = [
-        b_half_mm[0].max(0) as f64,
-        b_half_mm[1].max(0) as f64,
-        b_half_mm[2].max(0) as f64,
-    ];
-    let a_half = [a_half[0].max(0.0), a_half[1].max(0.0), a_half[2].max(0.0)];
+    SweptObb {
+        center,
+        axes,
+        half: [half[0].max(0.0), half[1].max(0.0), half[2].max(0.0)],
+    }
+}
+
+/// Earliest fraction `t` in `[0, limit]` at which box `a` moving by `delta`
+/// touches box `b`, both with fixed arbitrary orientations.
+///
+/// The 15 SAT axes (three face normals of each box plus nine edge crosses)
+/// stay fixed while one box translates, so every axis's separation constraint
+/// is linear in `t`; the entry is the maximum of the per-axis lower bounds and
+/// the exit the minimum of the upper bounds. Each box's reach along an axis is
+/// the support radius `Σ half_i · |axis_i · n|`. That makes this an exact
+/// swept separator for oriented boxes in translation, not a sampled or
+/// envelope test.
+pub(crate) fn swept_obb_toi(a: SweptObb, b: SweptObb, delta: [f64; 3], limit: f64) -> Option<f64> {
+    if limit < 0.0 || !limit.is_finite() {
+        return None;
+    }
     let relative = [
-        b_center[0] - a_center[0],
-        b_center[1] - a_center[1],
-        b_center[2] - a_center[2],
+        b.center[0] - a.center[0],
+        b.center[1] - a.center[1],
+        b.center[2] - a.center[2],
     ];
     let mut entry = 0.0_f64;
     let mut exit = limit;
@@ -266,14 +271,22 @@ pub(crate) fn swept_aabb_obb_toi(
         }
         let inv = 1.0 / len_sq.sqrt();
         let n = [axis[0] * inv, axis[1] * inv, axis[2] * inv];
-        let reach_a = a_half[0] * n[0].abs() + a_half[1] * n[1].abs() + a_half[2] * n[2].abs();
-        let mut reach_b = 0.0;
-        for (column, &half) in b_half.iter().enumerate() {
-            let projection =
-                (b_axes[column][0] * n[0] + b_axes[column][1] * n[1] + b_axes[column][2] * n[2])
-                    .abs();
-            reach_b += half * projection;
-        }
+        let reach_a: f64 = a
+            .axes
+            .iter()
+            .zip(a.half)
+            .map(|(column, half)| {
+                half * (column[0] * n[0] + column[1] * n[1] + column[2] * n[2]).abs()
+            })
+            .sum();
+        let reach_b: f64 = b
+            .axes
+            .iter()
+            .zip(b.half)
+            .map(|(column, half)| {
+                half * (column[0] * n[0] + column[1] * n[1] + column[2] * n[2]).abs()
+            })
+            .sum();
         let reach = reach_a + reach_b;
         let d0 = n[0] * relative[0] + n[1] * relative[1] + n[2] * relative[2];
         let dv = n[0] * delta[0] + n[1] * delta[1] + n[2] * delta[2];
@@ -291,18 +304,18 @@ pub(crate) fn swept_aabb_obb_toi(
         }
         entry <= exit + 1.0e-9
     };
-    for axis in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+    for axis in a.axes {
         if !test_axis(axis) {
             return None;
         }
     }
-    for axis in b_axes {
+    for axis in b.axes {
         if !test_axis(axis) {
             return None;
         }
     }
-    for ea in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
-        for eb in b_axes {
+    for ea in a.axes {
+        for eb in b.axes {
             let cross = [
                 ea[1] * eb[2] - ea[2] * eb[1],
                 ea[2] * eb[0] - ea[0] * eb[2],
@@ -319,6 +332,34 @@ pub(crate) fn swept_aabb_obb_toi(
     }
     let t = entry.max(0.0);
     (t <= exit + 1.0e-9 && t <= limit + 1.0e-9).then_some(t.min(limit))
+}
+
+/// Earliest fraction `t` in `[0, limit]` at which an axis-aligned box moving
+/// by `delta` touches a static oriented box.
+pub(crate) fn swept_aabb_obb_toi(
+    a_center: [f64; 3],
+    a_half: [f64; 3],
+    delta: [f64; 3],
+    b_center_mm: [i64; 3],
+    b_orientation_q30: [i32; 4],
+    b_half_mm: [i64; 3],
+    limit: f64,
+) -> Option<f64> {
+    let a = swept_obb_from_q30(a_center, IDENTITY_ORIENTATION_Q30, a_half);
+    let b = swept_obb_from_q30(
+        [
+            b_center_mm[0] as f64,
+            b_center_mm[1] as f64,
+            b_center_mm[2] as f64,
+        ],
+        b_orientation_q30,
+        [
+            b_half_mm[0].max(0) as f64,
+            b_half_mm[1].max(0) as f64,
+            b_half_mm[2].max(0) as f64,
+        ],
+    );
+    swept_obb_toi(a, b, delta, limit)
 }
 
 /// OBB contact between a box body and an axis-aligned static box.
