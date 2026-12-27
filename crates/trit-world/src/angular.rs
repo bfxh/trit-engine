@@ -87,28 +87,51 @@ pub(super) fn clamp_spin(spin: [i128; 3]) -> [i64; 3] {
 /// `Δω = 1000 · R I_local⁻¹ Rᵀ τ`. Axes with zero inertia (massless) absorb
 /// nothing and contribute zero.
 pub(super) fn angular_delta_mrad(body: &Body, torque_impulse: [i128; 3]) -> [i128; 3] {
+    angular_delta_mrad_scaled(body, torque_impulse, 1)
+}
+
+/// Fixed-point variant of [`angular_delta_mrad`]: `torque_scaled` carries
+/// `scale` extra units per `kg·mm²/s`, letting a scaled linear impulse retain
+/// sub-unit torque precision instead of vanishing to zero on truncation.
+pub(super) fn angular_delta_mrad_scaled(
+    body: &Body,
+    torque_scaled: [i128; 3],
+    scale: i128,
+) -> [i128; 3] {
     let inertia = inertia_diagonal(body);
-    if inertia == [0; 3] || torque_impulse == [0; 3] {
+    if inertia == [0; 3] || torque_scaled == [0; 3] || scale <= 0 {
         return [0; 3];
     }
-    let local = quat_rotate_inverse(body.orientation_q30, torque_impulse);
-    let local_delta = [
-        if inertia[0] > 0 {
-            local[0] * 1_000 / inertia[0]
+    let local = quat_rotate_inverse(body.orientation_q30, torque_scaled);
+    let local_delta = [0, 1, 2].map(|index| {
+        if inertia[index] > 0 {
+            local[index] * 1_000 / (scale * inertia[index])
         } else {
             0
-        },
-        if inertia[1] > 0 {
-            local[1] * 1_000 / inertia[1]
+        }
+    });
+    quat_rotate(body.orientation_q30, local_delta)
+}
+
+/// Fixed-point variant of the pin-axis orientation step: `torque_scaled`
+/// carries `scale` extra units per `kg·mm²`.
+pub(super) fn angular_torque_delta_urad_scaled(
+    body: &Body,
+    torque_scaled: [i128; 3],
+    scale: i128,
+) -> [i128; 3] {
+    let inertia = inertia_diagonal(body);
+    if inertia == [0; 3] || torque_scaled == [0; 3] || scale <= 0 {
+        return [0; 3];
+    }
+    let local = quat_rotate_inverse(body.orientation_q30, torque_scaled);
+    let local_delta = [0, 1, 2].map(|index| {
+        if inertia[index] > 0 {
+            local[index] * 1_000_000 / (scale * inertia[index])
         } else {
             0
-        },
-        if inertia[2] > 0 {
-            local[2] * 1_000 / inertia[2]
-        } else {
-            0
-        },
-    ];
+        }
+    });
     quat_rotate(body.orientation_q30, local_delta)
 }
 
@@ -133,6 +156,38 @@ pub(super) fn angular_axis_inv_scaled(body: &Body, axis_q30: [i128; 3]) -> i128 
     // `1000` turns `kg·mm²` inertia into `mrad/s`; divide by `Q30` to keep the
     // result scaled by `Q30`.
     1_000 * sum / scale
+}
+
+/// Scaled inverse rotational inertia about a world-space axis through a point
+/// offset `arm` (mm) from the body's centre, scaled by Q30:
+/// `10³ · Q30 / (uᵀ I u + m · (|r|² − (r·u)²))`. A motor or limit torque acts
+/// about the hinge axis through the pin, so its impulse-to-spin rate uses this
+/// pin inertia instead of the centre-of-mass one.
+pub(super) fn angular_axis_inv_scaled_at_point(
+    body: &Body,
+    arm: [i128; 3],
+    axis_q30: [i128; 3],
+) -> i128 {
+    let mass = i128::from(body.mass);
+    if mass == 0 {
+        return 0;
+    }
+    let inertia = inertia_diagonal(body);
+    let local = quat_rotate_inverse(body.orientation_q30, axis_q30);
+    let scale = QUAT_ONE as i128;
+    let mut i_axis_num = 0i128;
+    for index in 0..3 {
+        i_axis_num += local[index] * local[index] * inertia[index];
+    }
+    let dot_arm = arm[0] * axis_q30[0] + arm[1] * axis_q30[1] + arm[2] * axis_q30[2];
+    let projection = dot_arm / scale;
+    let arm_sq = arm[0] * arm[0] + arm[1] * arm[1] + arm[2] * arm[2];
+    let perp_sq = (arm_sq - projection * projection).max(0);
+    let pin_num = i_axis_num + scale * scale * mass * perp_sq;
+    if pin_num <= 0 {
+        return 0;
+    }
+    scale * scale * scale * 1_000 / pin_num
 }
 
 /// Change in angular velocity (`mrad/s`, world axes) produced by a torque

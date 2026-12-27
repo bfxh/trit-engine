@@ -56,6 +56,25 @@ rational identities the integer code approximates (one truncation per division).
     row speed to `-bias`, the restoring direction;
   - `hinge_alignment_split_zeroes_row`: the inverse-inertia weighted shares
     remove the row error exactly in the rational model.
+* **Rotated anchors, lever arms, warm start and 180° fallback** (round 124):
+  - `rotation2_preserves_norm`: rotating a body-local anchor by a unit 2D
+    rotation (`c² + s² = 1`) preserves its squared distance from the centre;
+    `anchor_offset_norm_preserved` is the anchor-offset form;
+  - `point_effective_mass_zero_lever`: a centre anchor reduces the lever-arm
+    effective mass `m·I / (I + m·r_perp²)` to the plain mass `m`;
+    `point_effective_mass_pos` and `point_effective_mass_le_linear` show the
+    lever arm keeps it positive and never increases it beyond `m`;
+  - `pin_inertia_ge_centre`, `pin_inverse_le_centre_inverse` and
+    `pin_inverse_positive`: the hinge-pin inertia `I + m·r_perp²` is at least
+    the centre inertia, so its inverse (motor/limit impulse-to-spin rate) is
+    positive and no larger than the centre-axis rate;
+  - `warm_start_accumulates` / `warm_start_zero_identity`: cached point/anchor
+    impulses add across ticks and a zero delta leaves the cache untouched;
+  - `antiparallel_fallback_uses_half_turn`,
+    `antiparallel_bias_nonneg` and `antiparallel_split_zeroes_half_turn`:
+    near `dot ≤ −1 + ε` the alignment error is the deterministic half turn
+    (`π·t1`), which produces a non-negative restoring bias and is cancelled by
+    the inverse-inertia weighted split correction exactly like a regular row.
 
 `isqrt` exactness, `i128` truncation and saturation are not modelled here; the
 Rust tests assert the integer bounds around these identities.
@@ -491,6 +510,195 @@ theorem hinge_alignment_split_zeroes_row {row ka kb : Rat}
   have hinv : (ka + kb) * (ka + kb)⁻¹ = 1 := Rat.mul_inv_cancel _ hsum
   grind
 
+/-- Squared perpendicular lever arm `|r|² − (r·u)²`. -/
+def perpSq (armSq projSq : Rat) : Rat := armSq - projSq
+
+/-- Effective mass at a point anchor along a constraint axis:
+`m·I / (I + m·r_perp²)`, the reciprocal of `1/m + r_perp²/I`. -/
+def pointEffectiveMass (m perpSqVal iAxis : Rat) : Rat :=
+  m * iAxis / (iAxis + m * perpSqVal)
+
+/-- Hinge-pin inertia about an axis through the anchor:
+`I_cm + m·r_perp²` (parallel-axis theorem in the scalar axis model). -/
+def pinInertia (iAxis m perpSqVal : Rat) : Rat := iAxis + m * perpSqVal
+
+/-- Scaled inverse pin inertia (`1000 / (I + m·r_perp²)`), the motor/limit
+impulse-to-spin rate used by `angular_axis_inv_scaled_at_point`. -/
+def pinInv (iAxis m perpSqVal : Rat) : Rat := 1000 / pinInertia iAxis m perpSqVal
+
+/-- Rotate a 2D body-local vector `(x, y)` by a unit rotation `(c, s)`. -/
+def rotate2 (c s x y : Rat) : Rat × Rat := (c * x - s * y, s * x + c * y)
+
+/-- Squared Euclidean norm of a 2D vector. -/
+def normSq2 (p : Rat × Rat) : Rat := p.1 * p.1 + p.2 * p.2
+
+/-- A unit 2D rotation preserves the squared length of a body-local anchor
+offset, so a rotating body carries its anchor at the same radius. -/
+theorem rotation2_preserves_norm {c s x y : Rat} (hunit : c * c + s * s = 1) :
+    normSq2 (rotate2 c s x y) = x * x + y * y := by
+  unfold normSq2 rotate2
+  grind
+
+/-- Anchor-offset form of `rotation2_preserves_norm`: the world offset from
+the centre keeps the local anchor's length when the body orientation rotates. -/
+theorem anchor_offset_norm_preserved {c s ax ay : Rat} (hunit : c * c + s * s = 1) :
+    normSq2 (rotate2 c s ax ay) = normSq2 (ax, ay) := by
+  unfold normSq2
+  exact rotation2_preserves_norm hunit
+
+/-- A non-negative perpendicular squared distance keeps `perpSq` non-negative. -/
+theorem lever_perp_sq_nonneg {armSq projSq : Rat} (h : projSq ≤ armSq) :
+    0 ≤ perpSq armSq projSq := by
+  unfold perpSq
+  grind
+
+/-- At a centre anchor (`r_perp = 0`) the lever-arm effective mass equals the
+plain body mass. -/
+theorem point_effective_mass_zero_lever {m iAxis : Rat} (hi : iAxis ≠ 0) :
+    pointEffectiveMass m 0 iAxis = m := by
+  unfold pointEffectiveMass
+  have hden : iAxis + m * 0 = iAxis := by grind
+  rw [hden]
+  rw [Rat.div_def, Rat.mul_assoc, Rat.mul_inv_cancel _ hi, Rat.mul_one]
+
+/-- With positive mass and centre inertia and non-negative perpendicular arm,
+the lever-arm effective mass is positive. -/
+theorem point_effective_mass_pos {m perpSqVal iAxis : Rat}
+    (hm : 0 < m) (hi : 0 < iAxis) (hp : 0 ≤ perpSqVal) :
+    0 < pointEffectiveMass m perpSqVal iAxis := by
+  unfold pointEffectiveMass
+  have hnum : 0 < m * iAxis := Rat.mul_pos hm hi
+  have hmp : 0 ≤ m * perpSqVal := Rat.mul_nonneg (by grind) hp
+  have hden : 0 < iAxis + m * perpSqVal :=
+    TritEngine.Gravity.pos_of_nonneg_add_pos hi hmp
+  exact TritEngine.NsWind.rat_div_pos hnum hden
+
+/-- A non-zero lever arm never increases effective mass beyond the plain mass:
+`m·I / (I + m·r_perp²) ≤ m`. -/
+theorem point_effective_mass_le_linear {m perpSqVal iAxis : Rat}
+    (hm : 0 < m) (hi : 0 < iAxis) (hp : 0 ≤ perpSqVal) :
+    pointEffectiveMass m perpSqVal iAxis ≤ m := by
+  unfold pointEffectiveMass
+  have hmp : 0 ≤ m * perpSqVal := Rat.mul_nonneg (by grind) hp
+  have hden : 0 < iAxis + m * perpSqVal :=
+    TritEngine.Gravity.pos_of_nonneg_add_pos hi hmp
+  apply TritEngine.NsWind.div_le_of_le_mul hden
+  have hmul : m * iAxis ≤ m * iAxis + m * (m * perpSqVal) := by
+    have hnonneg : 0 ≤ m * (m * perpSqVal) := Rat.mul_nonneg (by grind) hmp
+    grind
+  have hdist : m * (iAxis + m * perpSqVal) = m * iAxis + m * (m * perpSqVal) := by
+    rw [Rat.mul_add]
+  rw [hdist]
+  exact hmul
+
+/-- The pin-axis inertia includes the parallel-axis lever-arm term and is at
+least the centre-of-mass axis inertia. -/
+theorem pin_inertia_ge_centre {iAxis m perpSqVal : Rat}
+    (hm : 0 ≤ m) (hp : 0 ≤ perpSqVal) :
+    iAxis ≤ pinInertia iAxis m perpSqVal := by
+  unfold pinInertia
+  have hmp : 0 ≤ m * perpSqVal := Rat.mul_nonneg hm hp
+  grind
+
+/-- The motor/limit impulse-to-spin rate about the pin is positive for a
+positive centre inertia and non-negative lever-arm term. -/
+theorem pin_inverse_positive {iAxis m perpSqVal : Rat}
+    (hi : 0 < iAxis) (hm : 0 ≤ m) (hp : 0 ≤ perpSqVal) :
+    0 < pinInv iAxis m perpSqVal := by
+  unfold pinInv pinInertia
+  have hmp : 0 ≤ m * perpSqVal := Rat.mul_nonneg hm hp
+  have hden : 0 < iAxis + m * perpSqVal :=
+    TritEngine.Gravity.pos_of_nonneg_add_pos hi hmp
+  have h1000 : (0 : Rat) < 1000 := by decide
+  exact TritEngine.NsWind.rat_div_pos h1000 hden
+
+/-- The pin-axis inverse inertia is no larger than the centre-axis inverse
+`1000/I`: the lever arm adds inertia, never removes it. -/
+theorem pin_inverse_le_centre_inverse {iAxis m perpSqVal : Rat}
+    (hi : 0 < iAxis) (hm : 0 ≤ m) (hp : 0 ≤ perpSqVal) :
+    pinInv iAxis m perpSqVal ≤ 1000 / iAxis := by
+  unfold pinInv pinInertia
+  have hmp : 0 ≤ m * perpSqVal := Rat.mul_nonneg hm hp
+  have hden : 0 < iAxis + m * perpSqVal :=
+    TritEngine.Gravity.pos_of_nonneg_add_pos hi hmp
+  apply TritEngine.NsWind.div_le_of_le_mul hden
+  rw [Rat.div_def]
+  have hiinv : iAxis * iAxis⁻¹ = 1 := Rat.mul_inv_cancel _ (by grind)
+  have hnonneg : 0 ≤ 1000 * m * perpSqVal := by
+    have h1 : (0 : Rat) ≤ 1000 * m := Rat.mul_nonneg (by decide) hm
+    exact Rat.mul_nonneg h1 hp
+  have hcalc : (1000 * iAxis⁻¹) * (iAxis + m * perpSqVal)
+      = 1000 + (1000 * m * perpSqVal) * iAxis⁻¹ := by
+    rw [Rat.mul_add]
+    have hiinv' : iAxis⁻¹ * iAxis = 1 := by rw [Rat.mul_comm]; exact hiinv
+    have hfirst : (1000 * iAxis⁻¹) * iAxis = 1000 := by
+      rw [Rat.mul_assoc, hiinv', Rat.mul_one]
+    rw [hfirst]
+    grind
+  rw [hcalc]
+  have hterm : 0 ≤ (1000 * m * perpSqVal) * iAxis⁻¹ := by
+    have hiinv_nonneg : 0 ≤ iAxis⁻¹ := by have h := Rat.inv_pos.mpr hi; grind
+    exact Rat.mul_nonneg hnonneg hiinv_nonneg
+  grind
+
+/-- Warm-start cache update: the cached impulse plus the new tick's delta. -/
+def warmStart (cached delta : Rat) : Rat := cached + delta
+
+/-- Warm-start accumulation is associative over successive ticks. -/
+theorem warm_start_accumulates (cached d1 d2 : Rat) :
+    warmStart (warmStart cached d1) d2 = cached + (d1 + d2) := by
+  unfold warmStart
+  grind
+
+/-- A zero warm-start delta leaves the cached impulse unchanged. -/
+theorem warm_start_zero_identity (cached : Rat) :
+    warmStart cached 0 = cached := by
+  unfold warmStart
+  grind
+
+/-- Deterministic half-turn magnitude `PI_URAD / 1_000_000`, the Q30 fallback
+row used when the hinge axes are anti-parallel. -/
+def halfTurn : Rat := 3141593 / 1000000
+
+theorem half_turn_nonneg : 0 ≤ halfTurn := by
+  unfold halfTurn
+  exact TritEngine.NsWind.rat_div_nonneg (by grind) (by grind)
+
+/-- Error selection with the anti-parallel fallback: near a half turn the
+cross product vanishes, so the solver substitutes the deterministic `π·t1`
+row; otherwise it uses the regular cross-product angle. -/
+def alignmentErrorWithFallback (antiParallel : Prop) [Decidable antiParallel]
+    (cross fallback : Rat) : Rat :=
+  if antiParallel then fallback else cross
+
+/-- Anti-parallel hinge axes select the deterministic half-turn fallback. -/
+theorem antiparallel_fallback_uses_half_turn {anti : Prop} [Decidable anti]
+    (h : anti) (crossValue : Rat) :
+    alignmentErrorWithFallback anti crossValue halfTurn = halfTurn := by
+  unfold alignmentErrorWithFallback
+  simp [h]
+
+/-- Non-anti-parallel hinge axes keep the ordinary cross-product row. -/
+theorem nonantiparallel_uses_cross {anti : Prop} [Decidable anti]
+    (h : ¬ anti) (crossValue : Rat) :
+    alignmentErrorWithFallback anti crossValue halfTurn = crossValue := by
+  unfold alignmentErrorWithFallback
+  simp [h]
+
+/-- A half-turn fallback row produces a non-negative alignment bias for any
+non-negative factor and cap. -/
+theorem antiparallel_bias_nonneg {factor maxBias : Rat}
+    (hf : 0 ≤ factor) (hm : 0 ≤ maxBias) :
+    0 ≤ alignmentBias halfTurn factor maxBias :=
+  alignment_bias_nonneg_of_row_nonneg half_turn_nonneg hf hm
+
+/-- The split position shares cancel the half-turn fallback row just like any
+regular alignment row. -/
+theorem antiparallel_split_zeroes_half_turn {ka kb : Rat}
+    (hsum : ka + kb ≠ 0) :
+    halfTurn + splitShareB halfTurn ka kb - splitShareA halfTurn ka kb = 0 :=
+  hinge_alignment_split_zeroes_row (row := halfTurn) hsum
+
 #print axioms joint_projection_closes_gap
 #print axioms joint_projection_com
 #print axioms joint_hinge_closes_gap
@@ -523,5 +731,21 @@ theorem hinge_alignment_split_zeroes_row {row ka kb : Rat}
 #print axioms alignment_bias_nonneg_of_row_nonneg
 #print axioms alignment_impulse_cancels_row_speed
 #print axioms hinge_alignment_split_zeroes_row
+#print axioms rotation2_preserves_norm
+#print axioms anchor_offset_norm_preserved
+#print axioms lever_perp_sq_nonneg
+#print axioms point_effective_mass_zero_lever
+#print axioms point_effective_mass_pos
+#print axioms point_effective_mass_le_linear
+#print axioms pin_inertia_ge_centre
+#print axioms pin_inverse_positive
+#print axioms pin_inverse_le_centre_inverse
+#print axioms warm_start_accumulates
+#print axioms warm_start_zero_identity
+#print axioms half_turn_nonneg
+#print axioms antiparallel_fallback_uses_half_turn
+#print axioms nonantiparallel_uses_cross
+#print axioms antiparallel_bias_nonneg
+#print axioms antiparallel_split_zeroes_half_turn
 
 end TritEngine.JointKernel

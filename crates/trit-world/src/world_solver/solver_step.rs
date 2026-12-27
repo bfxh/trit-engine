@@ -80,12 +80,25 @@ impl World {
         self.grid_updates += updates;
         self.apply_static_contacts();
         self.apply_sphere_contacts();
+        // Integrate spin before the joint solver so a joint's split position
+        // correction (which rotates bodies directly) is not immediately rotated
+        // a second time by the spin the velocity pass just produced. Translation
+        // and rotation now both use the pre-solve velocity for this tick.
+        self.integrate_spins(dt_ns);
         self.solve_joint_constraints(dt_ns);
         if dt_ns > 0 {
+            // OBB contacts run after the main spin pass (they need the joints'
+            // projected velocity), so integrate only the spin they changed and
+            // keep their one-tick orientation response.
+            let before_obb = self.snapshot_spins();
             self.resolve_obb_contacts();
+            self.integrate_spin_changes(dt_ns, &before_obb);
         }
+        // Support rolling spin is kinematic and applied last; its overwrite of a
+        // supported sphere's spin still turns the sphere on the same tick.
+        let before_support = self.snapshot_spins();
         self.rebuild_support(support_before, dt_ns > 0);
-        self.integrate_spins(dt_ns);
+        self.integrate_spin_changes(dt_ns, &before_support);
         self.observe_triggers();
         let stats = WorldStats {
             ticks: self.ticks,

@@ -81,6 +81,12 @@
   - split 位置修正：`splitShareA`（`row·ka/(ka+kb)`）、`splitShareB`（`-row·kb/(ka+kb)`）；`hinge_alignment_split_zeroes_row` 证明 `row + splitShareB − splitShareA = 0`，即位置修正一步抹平该行误差。
   - 未建模：Q30 四元数旋转与朝向更新、两切线基构造、整数除法截断、`MAX_ANGULAR_BIAS_MRAD_S` 上限与断裂预算/移除语义（由 Rust 单测与跨层 parity 覆盖）。
 
+- 关节本地锚点、杠杆臂与铰链 warm-start 内核（第 124 轮，`TritEngine/JointKernel.lean`，对应 `crates/trit-world/src/joints.rs` 的 `rotated_anchor` / `point_velocity` / `point_axis_inv_scaled` / `angular_axis_inv_scaled_at_point` / 铰链缓存与 180° 退化分支）：
+  - 锚点旋转与有效质量：`rotate2` / `normSq2`（平面旋转保范数）、`perpSq`（杠杆臂垂直分量平方非负）、`pointEffectiveMass` / `pinInertia` / `pinInv`（点有效质量与绕销钉惯量）。`rotation2_preserves_norm`、`anchor_offset_norm_preserved` 说明刚体朝向旋转锚点偏移不改变其长度；`lever_perp_sq_nonneg`、`point_effective_mass_zero_lever`、`point_effective_mass_pos`、`point_effective_mass_le_linear` 说明偏心锚点增加的有效质量上界与零杠杆退化；`pin_inertia_ge_centre`、`pin_inverse_positive`、`pin_inverse_le_centre_inverse` 说明绕偏心销钉的转动惯量不小于质心惯量、倒数关系正确。
+  - warm-start：`warmStart` 与 `warm_start_accumulates`、`warm_start_zero_identity` 说明累积冲量在零初值下是恒等、连续冲量可加，对应跨 tick 缓存预施加/回写。
+  - 180° 反向退化：`halfTurn` / `alignmentErrorWithFallback` 与 `half_turn_nonneg`、`nonantiparallel_uses_cross`、`antiparallel_fallback_uses_half_turn`、`antiparallel_bias_nonneg`、`antiparallel_split_zeroes_half_turn` 说明非反平行时使用叉积方向、恰好反平行时回退到 `π·t1` 且偏置非负、split 位置修正一步抹平半周转角。
+  - 未建模：Q30 四元数旋转与归一化、整数除法截断与饱和、`MAX_ANGULAR_BIAS_MRAD_S` 上限、缓存失效路径与断裂预算（由 Rust 单测与跨层 parity 覆盖）。
+
 以上定理都在各自文件末尾 `#print axioms` 自检，只依赖 `propext` / `Classical.choice` / `Quot.sound`（或零公理），没有 `sorry`。
 
 ## 未验证

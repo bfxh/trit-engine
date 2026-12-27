@@ -718,3 +718,49 @@ fn a_two_cube_stack_rests_without_sliding_apart() {
     );
     assert!(world.kinetic_energy() < 1.0e-3, "stack still jitters");
 }
+
+#[test]
+fn hinge_antiparallel_axes_realign_without_singularity() {
+    let mut world = PhysicsWorld::new([0.0; 3]);
+    let post = world.add_fixed(Shape::sphere(0.05), [0.0; 3]);
+    let bob = world.add_body(
+        BodyDesc::dynamic(Shape::cuboid([0.1, 0.1, 0.1]))
+            .at([0.0; 3])
+            .with_mass(2.0),
+    );
+    world
+        .add_joint(
+            post,
+            bob,
+            JointKind::hinge([0.0; 3], [0.0; 3], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]),
+        )
+        .expect("hinge");
+    // Body b starts 180° about X, so its local +Y hinge axis points along world
+    // -Y: exactly antiparallel, where cross(a, b) collapses to zero.
+    world
+        .body_mut(bob)
+        .set_rotation(Quat::from_axis_angle([1.0, 0.0, 0.0], std::f64::consts::PI));
+    let mut axis_after_first = [0.0; 3];
+    for step in 0..30 {
+        world.step(1.0 / 60.0);
+        let body = world.body(bob);
+        let axis = body.rotation().rotate([0.0, 1.0, 0.0]);
+        if step == 0 {
+            axis_after_first = axis;
+        }
+        let p = body.position();
+        assert!(
+            p.iter().all(|v| v.abs() < 0.005),
+            "anti-parallel hinge drifted at step {step}: {p:?}"
+        );
+    }
+    assert!(
+        axis_after_first.iter().all(|v| v.is_finite()) && axis_after_first[1] > -0.9,
+        "anti-parallel hinge must move off the singular pose immediately: {axis_after_first:?}"
+    );
+    let axis = world.body(bob).rotation().rotate([0.0, 1.0, 0.0]);
+    assert!(
+        axis[1] > 0.9999,
+        "anti-parallel hinge did not realign: {axis:?}"
+    );
+}

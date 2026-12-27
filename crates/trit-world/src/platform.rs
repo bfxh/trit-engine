@@ -109,6 +109,7 @@ impl World {
             next_field: 1,
             joints: Vec::new(),
             next_joint: 1,
+            joint_warm: std::collections::BTreeMap::new(),
         }
     }
 

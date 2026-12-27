@@ -395,6 +395,28 @@ fn tangent_basis(axis: Vec3) -> [Vec3; 2] {
     [t1, t2]
 }
 
+/// Hinge alignment error as a rotation vector `θ·n` taking `axis_b` onto
+/// `axis_a`: `θ = atan2(|a × b|, a·b)` along the normalised cross product.
+/// Using the full angle (not just `cross(a, b) = sin θ · n`) prevents a hinge
+/// from stalling after it leaves the exact anti-parallel point, where `sin θ`
+/// is tiny while the remaining `π − θ` turn is still large. Exactly
+/// anti-parallel axes have no cross-product direction and fall back to a half
+/// turn about the deterministic first tangent of `axis_a`, matching the
+/// integer authority layer so both solvers can recover a flipped hinge.
+fn alignment_error(axis_a: Vec3, axis_b: Vec3) -> Vec3 {
+    let cross_ab = cross(axis_a, axis_b);
+    let sin_theta = length(cross_ab);
+    if sin_theta <= 1.0e-9 {
+        return if dot(axis_a, axis_b) < 0.0 {
+            scale(tangent_basis(axis_a)[0], std::f64::consts::PI)
+        } else {
+            [0.0; 3]
+        };
+    }
+    let theta = sin_theta.atan2(dot(axis_a, axis_b));
+    scale(cross_ab, theta / sin_theta)
+}
+
 fn body_indices(joint: &Joint, count: usize) -> Option<(usize, usize)> {
     let ia = joint.a.index();
     let ib = joint.b.index();
@@ -586,7 +608,7 @@ pub(crate) fn solve_joint_velocities(
                 // Row block 2: hinge axes stay parallel (2 rotational rows).
                 let axis_a = normalize_or(a.rotation.rotate(local_axis_a), [0.0, 1.0, 0.0]);
                 let axis_b = normalize_or(b.rotation.rotate(local_axis_b), [0.0, 1.0, 0.0]);
-                let error = cross(axis_a, axis_b);
+                let error = alignment_error(axis_a, axis_b);
                 let relative_spin = sub(b.angular_velocity, a.angular_velocity);
                 for tangent in tangent_basis(axis_a) {
                     let row = dot(error, tangent);
@@ -858,7 +880,7 @@ pub(crate) fn solve_joint_positions(
                 }
                 let axis_a = normalize_or(a.rotation.rotate(local_axis_a), [0.0, 1.0, 0.0]);
                 let axis_b = normalize_or(b.rotation.rotate(local_axis_b), [0.0, 1.0, 0.0]);
-                let error = cross(axis_a, axis_b);
+                let error = alignment_error(axis_a, axis_b);
                 for tangent in tangent_basis(axis_a) {
                     let row = dot(error, tangent);
                     if row.abs() <= 1.0e-6 {

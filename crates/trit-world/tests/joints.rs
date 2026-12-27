@@ -28,6 +28,55 @@ fn center(world: &World, zone: u64, body: u64) -> [i64; 3] {
         .center_mm
 }
 
+/// World-space position of a body-local anchor, rotating the offset by the
+/// body's Q30 orientation with the same truncating integer formula as the
+/// authority layer.
+fn local_point(world: &World, zone: u64, body: u64, local_mm: [i64; 3]) -> [i64; 3] {
+    let body = world
+        .zone(zone)
+        .and_then(|zone| zone.body(body))
+        .expect("body");
+    let q = body.orientation_q30.map(i128::from);
+    let (x, y, z, w) = (q[0], q[1], q[2], q[3]);
+    let scale = 1i128 << 30;
+    let v = local_mm.map(i128::from);
+    let tx = 2 * (y * v[2] - z * v[1]) / scale;
+    let ty = 2 * (z * v[0] - x * v[2]) / scale;
+    let tz = 2 * (x * v[1] - y * v[0]) / scale;
+    let r = [
+        v[0] + (w * tx + (y * tz - z * ty)) / scale,
+        v[1] + (w * ty + (z * tx - x * tz)) / scale,
+        v[2] + (w * tz + (x * ty - y * tx)) / scale,
+    ];
+    [
+        (body.center_mm[0] as i128 + r[0]) as i64,
+        (body.center_mm[1] as i128 + r[1]) as i64,
+        (body.center_mm[2] as i128 + r[2]) as i64,
+    ]
+}
+
+/// Velocity of the material point at `local_mm` (mm/s), matching the
+/// authority layer's `v + ω × r / 1000`.
+fn local_velocity(world: &World, zone: u64, body: u64, local_mm: [i64; 3]) -> [i64; 3] {
+    let body = world
+        .zone(zone)
+        .and_then(|zone| zone.body(body))
+        .expect("body");
+    let anchor = local_point(world, zone, body.id, local_mm);
+    let arm = [
+        anchor[0] as i128 - body.center_mm[0] as i128,
+        anchor[1] as i128 - body.center_mm[1] as i128,
+        anchor[2] as i128 - body.center_mm[2] as i128,
+    ];
+    let spin = body.angular_velocity_mrad_s.map(i128::from);
+    let cross = [
+        spin[1] * arm[2] - spin[2] * arm[1],
+        spin[2] * arm[0] - spin[0] * arm[2],
+        spin[0] * arm[1] - spin[1] * arm[0],
+    ];
+    [0, 1, 2].map(|axis| (body.velocity_mm_s[axis] as i128 + cross[axis] / 1_000) as i64)
+}
+
 fn distance(a: [i64; 3], b: [i64; 3]) -> f64 {
     let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
     ((d[0] as f64).powi(2) + (d[1] as f64).powi(2) + (d[2] as f64).powi(2)).sqrt()
@@ -130,22 +179,36 @@ fn hinge_keeps_the_anchor_points_coincident() {
         .expect("hinge");
     for _ in 0..60 {
         world.tick(DT);
-        let c = center(&world, 1, door);
-        let anchor = [c[0] - 1_000, c[1], c[2]];
+        let anchor = local_point(&world, 1, door, [-1_000, 0, 0]);
         assert!(
-            distance(anchor, [0, 1_000, 0]) <= 2.0,
+            distance(anchor, [0, 1_000, 0]) <= 4.0,
             "anchor drifted: {anchor:?}"
         );
     }
-    // A point-to-point constraint removes the relative velocity at the anchor,
-    // so the pin holds the box centre where it started.
+    // A point-to-point constraint removes relative velocity at the pin while
+    // letting the door swing: the centre follows a 1000 mm circle around the
+    // post and picks up spin so the material anchor point stays put.
     let door_now = center(&world, 1, door);
+    let radius = distance([door_now[0], 0, door_now[2]], [0, 0, 0]);
     assert!(
-        (door_now[0] - 1_000).abs() <= 4 && (door_now[1] - 1_000).abs() <= 4,
-        "door slid off the pin: {door_now:?}"
+        (radius - 1_000.0).abs() <= 4.0 && (door_now[1] - 1_000).abs() <= 4,
+        "door slid off the pin: {door_now:?} radius {radius}"
+    );
+    assert!(
+        door_now[2] > 100,
+        "door never swung around the pin: {door_now:?}"
+    );
+    let anchor_velocity = local_velocity(&world, 1, door, [-1_000, 0, 0]);
+    assert!(
+        anchor_velocity.iter().all(|value| value.abs() <= 2),
+        "pin point still sliding: {anchor_velocity:?}"
     );
     let door_body = world.zone(1).unwrap().body(door).unwrap();
-    assert_eq!(door_body.velocity_mm_s, [0, 0, 0]);
+    assert!(
+        door_body.angular_velocity_mrad_s[1].abs() > 200,
+        "door never picked up hinge spin: {:?}",
+        door_body.angular_velocity_mrad_s
+    );
 }
 
 #[test]
@@ -786,9 +849,12 @@ fn hinge_joint_breaks_above_its_threshold_and_not_at_it() {
         (world, id, door)
     }
 
-    // Pivot mass 0, door mass 2 moving 400 mm/s tangentially: after the solver
-    // step the displacement is 7 mm, so the load is max(400, 7·60)·2 = 840.
-    let (mut breaks, id, door) = hinge_setup(839);
+    // Pivot mass 0, door mass 2 moving 400 mm/s tangentially: the anchor is
+    // 1000 mm from the centre, so the effective inverse mass along Z is
+    // `1/m + L²/I_yy = 0.5 + 75 = 75.5 1/kg`. The solver step leaves a 7 mm
+    // gap, so the demand speed is max(400, 7·60) = 420 mm/s and the floor load
+    // is `floor(420 / 75.5) = 5` kg·mm/s (about 5560 kg·mm²/s about the pin).
+    let (mut breaks, id, door) = hinge_setup(4);
     breaks.tick(DT);
     assert!(
         breaks.joint(id).is_none(),
@@ -798,12 +864,20 @@ fn hinge_joint_breaks_above_its_threshold_and_not_at_it() {
     assert_eq!(broken.velocity_mm_s, [0, 0, 400]);
     assert!(broken.center_mm[2] > 0, "unhinged door keeps moving");
 
-    let (mut holds, id, door) = hinge_setup(840);
+    let (mut holds, id, door) = hinge_setup(5);
     holds.tick(DT);
-    assert!(holds.joint(id).is_some(), "load 840 must not break at 840");
+    assert!(holds.joint(id).is_some(), "load 5 must not break at 5");
     let held = holds.zone(1).unwrap().body(door).unwrap();
-    assert_eq!(held.center_mm, [1_000, 1_000, 0]);
-    assert_eq!(held.velocity_mm_s, [0, 0, 0]);
+    assert!(
+        held.angular_velocity_mrad_s[1].abs() > 300,
+        "hinged door should swing about the pin: {:?}",
+        held.angular_velocity_mrad_s
+    );
+    let anchor = local_point(&holds, 1, door, [-1_000, 0, 0]);
+    assert!(
+        distance(anchor, [0, 1_000, 0]) <= 4.0,
+        "held door left the pin: {anchor:?}"
+    );
 }
 
 #[test]
@@ -1314,12 +1388,14 @@ fn hinge_alignment_impulse_counts_toward_break_budget() {
 
 #[test]
 fn hinge_motor_drives_relative_spin_and_respects_torque_cap() {
-    // 1 N·m cap can reach the 1000 mrad/s target in one 60 Hz tick.
+    // The door's inertia about its pin is `I_yy + m·L² = 2,013,333 kg·mm²`.
+    // 130 N·m can supply the 2,013,333 kg·mm²/s needed to reach 1000 mrad/s
+    // in one 60 Hz tick.
     let (mut world, id, door) = hinged_door(WorldJointSettings {
         limits_urad: None,
         motor: Some(trit_world::WorldJointMotor {
             target_velocity_mrad_s: 1_000,
-            max_torque_mnm: 1_000,
+            max_torque_mnm: 130_000,
         }),
         break_impulse: None,
         collide_connected: false,
@@ -1330,22 +1406,33 @@ fn hinge_motor_drives_relative_spin_and_respects_torque_cap() {
         (spin[1] - 1_000).abs() <= 2,
         "motor should reach its target speed: {spin:?}"
     );
+    // Joint spin is integrated into orientation on the next tick, the same
+    // explicit step the centre translation uses.
     let angle_after_one = world.hinge_angle_urad(id).expect("angle");
     assert!(
-        (14_000..19_000).contains(&angle_after_one),
-        "one tick at 1000 mrad/s is about 16.7 mrad: {angle_after_one}"
+        angle_after_one.abs() <= 1_000,
+        "motor spin applies on the next tick: {angle_after_one}"
     );
     world.tick(DT);
     let angle_after_two = world.hinge_angle_urad(id).expect("angle");
-    assert!(angle_after_two > angle_after_one + 10_000);
+    assert!(
+        (14_000..19_000).contains(&angle_after_two),
+        "one tick at 1000 mrad/s is about 16.7 mrad: {angle_after_two}"
+    );
+    world.tick(DT);
+    let angle_after_three = world.hinge_angle_urad(id).expect("angle");
+    assert!(
+        angle_after_three > angle_after_two + 10_000,
+        "motor keeps turning the door: {angle_after_two} -> {angle_after_three}"
+    );
 
-    // A 50 mN·m cap limits the first-tick spin well below the target:
-    // 50 mN·m · (1/60 s) / I_yy ≈ 62 mrad/s.
+    // A 10 N·m cap limits the first-tick spin well below the target:
+    // 10 N·m · (1/60 s) / I_pin ≈ 82.8 mrad/s.
     let (mut capped, _, capped_door) = hinged_door(WorldJointSettings {
         limits_urad: None,
         motor: Some(trit_world::WorldJointMotor {
             target_velocity_mrad_s: 1_000,
-            max_torque_mnm: 50,
+            max_torque_mnm: 10_000,
         }),
         break_impulse: None,
         collide_connected: false,
@@ -1353,8 +1440,8 @@ fn hinge_motor_drives_relative_spin_and_respects_torque_cap() {
     capped.tick(DT);
     let first = world_spin(&capped, 1, capped_door)[1];
     assert!(
-        (58..=66).contains(&first),
-        "50 mN·m should add about 62 mrad/s per tick: {first}"
+        (80..=86).contains(&first),
+        "10 N·m should add about 82 mrad/s per tick: {first}"
     );
     for _ in 0..30 {
         capped.tick(DT);
@@ -1453,16 +1540,17 @@ fn lower_spin_is_settled(world: &World, body: u64) -> bool {
 
 #[test]
 fn hinge_actuator_load_counts_toward_break_threshold() {
-    // The motor impulse for 1000 mrad/s on this door is about 6666
-    // kg·mm²/s; 1 kg·mm/s of break budget is only 1000 of those units, so the
-    // joint breaks after transmitting the partial budget.
+    // Reaching 1000 mrad/s about the pin on this 1 m door takes about
+    // 2,013,333 kg·mm²/s of angular impulse; 100 kg·mm/s of break budget is
+    // 100,000 of those units (about 49 mrad/s at the pin), so the joint breaks
+    // after transmitting the partial budget.
     let (mut world, id, door) = hinged_door(WorldJointSettings {
         limits_urad: None,
         motor: Some(trit_world::WorldJointMotor {
             target_velocity_mrad_s: 1_000,
-            max_torque_mnm: 1_000,
+            max_torque_mnm: 130_000,
         }),
-        break_impulse: Some(1),
+        break_impulse: Some(100),
         collide_connected: false,
     });
     world.tick(DT);
@@ -1476,17 +1564,183 @@ fn hinge_actuator_load_counts_toward_break_threshold() {
         "only the remaining impulse budget is applied: {spin}"
     );
 
-    // A generous threshold keeps the same motor alive at its target speed.
+    // A generous threshold (3000 kg·mm/s = 3,000,000 angular units) keeps
+    // the same motor alive at its target speed.
     let (mut intact, intact_id, intact_door) = hinged_door(WorldJointSettings {
         limits_urad: None,
         motor: Some(trit_world::WorldJointMotor {
             target_velocity_mrad_s: 1_000,
-            max_torque_mnm: 1_000,
+            max_torque_mnm: 130_000,
         }),
-        break_impulse: Some(100),
+        break_impulse: Some(3_000),
         collide_connected: false,
     });
     intact.tick(DT);
     assert!(intact.joint(intact_id).is_some());
     assert!((world_spin(&intact, 1, intact_door)[1] - 1_000).abs() <= 2);
+}
+
+#[test]
+fn hinge_anchor_rotates_with_the_body_orientation() {
+    let mut world = World::new(2_000);
+    let post = spawn_sphere(&mut world, 1, [0, 1_000, 0], 0);
+    let door = world.spawn(
+        1,
+        Aabb::new([900, 900, -100], [1_100, 1_100, 100]),
+        [0; 3],
+        2,
+    );
+    // Rotate the door 90° about Y before adding the hinge. Its local anchor
+    // (-1000, 0, 0) now points along +Z, so the hinge must pull the rotated
+    // anchor back to the post rather than treating the offset as world-axis.
+    let diag = 759_250_125_i32;
+    assert!(world.set_body_orientation_q30(1, door, [0, diag, 0, diag]));
+    let rotated_anchor = local_point(&world, 1, door, [-1_000, 0, 0]);
+    assert!(
+        rotated_anchor[2] > 950 && rotated_anchor[0] > 950,
+        "orientation must rotate the local anchor: {rotated_anchor:?}"
+    );
+    world
+        .add_joint(
+            1,
+            post,
+            door,
+            JointKind::Hinge {
+                anchor_a_mm: [0; 3],
+                anchor_b_mm: [-1_000, 0, 0],
+                axis_a_micro: [0, 1_000_000, 0],
+                axis_b_micro: [0, 1_000_000, 0],
+            },
+        )
+        .expect("hinge");
+    for _ in 0..10 {
+        world.tick(DT);
+    }
+    let pin = center(&world, 1, post);
+    let anchor = local_point(&world, 1, door, [-1_000, 0, 0]);
+    assert!(
+        distance(anchor, pin) <= 5.0,
+        "rotated anchor left the pin: anchor={anchor:?} pin={pin:?}"
+    );
+    let axis = {
+        let body = world.zone(1).unwrap().body(door).unwrap();
+        let q = body.orientation_q30;
+        // Body-local +Y transformed by the Q30 orientation (world Y in the
+        // vertical door frame); just check the hinge did not flip the pallet.
+        let (x, y, z, w) = (q[0] as f64, q[1] as f64, q[2] as f64, q[3] as f64);
+        let s = (1u64 << 30) as f64;
+        [
+            2.0 * (x * y + z * w) / (s * s),
+            1.0 - 2.0 * (x * x + z * z) / (s * s),
+            2.0 * (y * z - x * w) / (s * s),
+        ]
+    };
+    assert!(
+        axis[1] > 0.999,
+        "hinge axis tilted after rotation: {axis:?}"
+    );
+}
+
+#[test]
+fn off_centre_distance_anchor_produces_lever_arm_spin() {
+    let mut world = World::new(2_000);
+    let post = spawn_sphere(&mut world, 1, [0, 0, 0], 0);
+    let crate_body = world.spawn(
+        1,
+        Aabb::new([900, -100, -100], [1_100, 100, 100]),
+        [0; 3],
+        2,
+    );
+    let diag = 759_250_125_i32;
+    assert!(world.set_body_orientation_q30(1, crate_body, [0, diag, 0, diag]));
+    // The box-local +X anchor now points along -Z; the rod pulls from a
+    // displaced point 1 m from the centre of mass, so the correction both
+    // translates and spins the box about Y.
+    world
+        .add_joint(
+            1,
+            post,
+            crate_body,
+            JointKind::Distance {
+                anchor_a_mm: [0; 3],
+                anchor_b_mm: [1_000, 0, 0],
+                rest_mm: 1_000,
+            },
+        )
+        .expect("distance");
+    let initial_anchor = local_point(&world, 1, crate_body, [1_000, 0, 0]);
+    assert!(
+        initial_anchor[2] < -950,
+        "local +X should rotate to -Z: {initial_anchor:?}"
+    );
+    // Give the body a velocity with a component along the rod so the velocity
+    // constraint, not just the split position pass, must respond at the anchor.
+    world.set_velocity(1, crate_body, [0, 0, -300]);
+    world.tick(DT);
+    let first_anchor = local_point(&world, 1, crate_body, [1_000, 0, 0]);
+    let first_spin = world_spin(&world, 1, crate_body);
+    // The linearised split correction converges over a few ticks; the lever
+    // arm still produces a nonzero spin on the very first tick.
+    for _ in 0..8 {
+        world.tick(DT);
+    }
+    let anchor = local_point(&world, 1, crate_body, [1_000, 0, 0]);
+    let len = distance(anchor, [0, 0, 0]);
+    assert!(
+        (len - 1_000.0).abs() <= 5.0,
+        "rotated distance anchor holds rest length: {anchor:?} len={len} (first={first_anchor:?})"
+    );
+    let spin = world_spin(&world, 1, crate_body);
+    assert!(
+        first_spin[1].abs() > 20,
+        "first-tick off-centre rod impulse must spin the box about Y: {first_spin:?}"
+    );
+    assert!(
+        spin[1].abs() > 20,
+        "off-centre rod spin should persist: {spin:?}"
+    );
+}
+
+#[test]
+fn hinge_antiparallel_axes_recover_to_alignment() {
+    let mut world = World::new(2_000);
+    let post = spawn_sphere(&mut world, 1, [0, 0, 0], 0);
+    let bob = world.spawn(1, Aabb::new([-100, -100, -100], [100, 100, 100]), [0; 3], 2);
+    // Rotate body b 180° about X: its local +Y hinge axis starts at world -Y,
+    // exactly opposite body a's +Y axis where cross(a, b) vanishes.
+    assert!(world.set_body_orientation_q30(1, bob, [1 << 30, 0, 0, 0]));
+    world
+        .add_joint(
+            1,
+            post,
+            bob,
+            JointKind::Hinge {
+                anchor_a_mm: [0; 3],
+                anchor_b_mm: [0; 3],
+                axis_a_micro: [0, 1_000_000, 0],
+                axis_b_micro: [0, 1_000_000, 0],
+            },
+        )
+        .expect("hinge");
+    for tick in 0..30 {
+        world.tick(DT);
+        let body = world.zone(1).unwrap().body(bob).unwrap();
+        let q = body.orientation_q30;
+        let (x, y, z, w) = (q[0] as f64, q[1] as f64, q[2] as f64, q[3] as f64);
+        let s = (1u64 << 30) as f64;
+        let axis = [
+            2.0 * (x * y + z * w) / (s * s),
+            1.0 - 2.0 * (x * x + z * z) / (s * s),
+            2.0 * (y * z - x * w) / (s * s),
+        ];
+        assert!(
+            axis[1] > 0.999,
+            "anti-parallel hinge did not realign at tick {tick}: {axis:?}"
+        );
+        let c = body.center_mm;
+        assert!(
+            c[0].abs() <= 5 && c[1].abs() <= 5 && c[2].abs() <= 5,
+            "hinge drifted at tick {tick}: {c:?}"
+        );
+    }
 }

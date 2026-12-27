@@ -162,6 +162,46 @@ impl World {
         }
     }
 
+    /// Copy every body's current spin, so a late solver stage can integrate the
+    /// change it made without applying the already-integrated spin twice.
+    pub(super) fn snapshot_spins(&self) -> Vec<Vec<[i64; 3]>> {
+        self.zones
+            .iter()
+            .map(|zone| {
+                zone.bodies
+                    .iter()
+                    .map(|body| body.angular_velocity_mrad_s)
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Integrate only the spin delta introduced since `before` was captured.
+    pub(super) fn integrate_spin_changes(&mut self, dt_ns: u64, before: &[Vec<[i64; 3]>]) {
+        if dt_ns == 0 {
+            return;
+        }
+        for (zone_index, zone) in self.zones.iter_mut().enumerate() {
+            let Some(saved) = before.get(zone_index) else {
+                continue;
+            };
+            for (body_index, body) in zone.bodies.iter_mut().enumerate() {
+                let Some(previous) = saved.get(body_index) else {
+                    continue;
+                };
+                let delta = [
+                    body.angular_velocity_mrad_s[0].saturating_sub(previous[0]),
+                    body.angular_velocity_mrad_s[1].saturating_sub(previous[1]),
+                    body.angular_velocity_mrad_s[2].saturating_sub(previous[2]),
+                ];
+                if delta != [0; 3] {
+                    body.orientation_q30 =
+                        integrate_orientation(body.orientation_q30, delta, dt_ns);
+                }
+            }
+        }
+    }
+
     /// Diff every trigger against the tick that just ran.
     ///
     /// Broad phase is the zone's body grid (rebuilt above), so a trigger costs

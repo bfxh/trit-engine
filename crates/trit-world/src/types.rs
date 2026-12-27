@@ -120,6 +120,10 @@ pub struct World {
     pub(super) joints: Vec<crate::joints::WorldJoint>,
     /// Next joint id handed out by World::add_joint.
     pub(super) next_joint: u64,
+    /// Warm-start impulses left by the previous tick, keyed by joint id.
+    /// Runtime solver state only: never serialized, dropped when a joint is
+    /// removed or edited.
+    pub(super) joint_warm: std::collections::BTreeMap<u64, crate::joints::JointWarmState>,
 }
 
 /// One scene: statics, bodies, broad phase.

@@ -440,3 +440,137 @@ fn export_zone_handoff_round_trips_state_into_world() {
         after[0] - exported_x
     );
 }
+
+#[test]
+fn hinge_antiparallel_axes_realign_in_both_layers() {
+    let mut world = World::new(2_000);
+    let anchor = world.spawn(ZONE, cube([0, 0, 0], 50), [0; 3], 0);
+    let bob = world.spawn(ZONE, cube([0, 0, 0], 100), [0; 3], 2);
+    let flipped = [1 << 30, 0, 0, 0];
+    assert!(world.set_body_orientation_q30(ZONE, bob, flipped));
+    assert!(world
+        .add_joint(
+            ZONE,
+            anchor,
+            bob,
+            JointKind::Hinge {
+                anchor_a_mm: [0; 3],
+                anchor_b_mm: [0; 3],
+                axis_a_micro: [0, 1_000_000, 0],
+                axis_b_micro: [0, 1_000_000, 0],
+            },
+        )
+        .is_some());
+    let (mut physics, bodies) = mirror(&world);
+    let pbob = physics_body_id(&bodies, bob);
+    physics.body_mut(pbob).set_rotation(quat_from_q30(flipped));
+    for _ in 0..30 {
+        world.tick(DT_NS);
+        physics.step(DT);
+    }
+    let wb = world.zone(ZONE).unwrap().body(bob).unwrap();
+    let pb = physics.body(pbob);
+    let w_axis = quat_from_q30(wb.orientation_q30).rotate([0.0, 1.0, 0.0]);
+    let p_axis = pb.rotation().rotate([0.0, 1.0, 0.0]);
+    let dot = w_axis[0] * p_axis[0] + w_axis[1] * p_axis[1] + w_axis[2] * p_axis[2];
+    println!(
+        "anti-parallel hinge: world axis={w_axis:?} c={:?}; physics axis={p_axis:?} c={:?}",
+        wb.center_mm,
+        pb.position().map(|v| v * 1000.0)
+    );
+    assert!(
+        w_axis[1] > 0.9999 && p_axis[1] > 0.9999,
+        "both layers realign through the 180° fallback: world={w_axis:?} physics={p_axis:?}"
+    );
+    assert!(
+        dot > 0.9999,
+        "layers disagree on recovered hinge axis: {dot}"
+    );
+    let w = wb.center_mm;
+    let p = pb.position();
+    let diff_mm = ((w[0] as f64 - p[0] * 1000.0).powi(2)
+        + (w[1] as f64 - p[1] * 1000.0).powi(2)
+        + (w[2] as f64 - p[2] * 1000.0).powi(2))
+    .sqrt();
+    assert!(
+        diff_mm <= 15.0,
+        "anti-parallel hinge centres diverge: {diff_mm} mm"
+    );
+}
+
+#[test]
+fn rotated_off_centre_distance_anchor_tracks_lever_arm_in_both_layers() {
+    let mut world = World::new(2_000);
+    let anchor = world.spawn(ZONE, cube([0, 0, 0], 50), [0; 3], 0);
+    let bob = world.spawn(ZONE, cube([1_000, 0, 0], 100), [0; 3], 2);
+    let diag = 759_250_125_i32;
+    let yaw90 = [0, diag, 0, diag];
+    assert!(world.set_body_orientation_q30(ZONE, bob, yaw90));
+    assert!(world.set_velocity(ZONE, bob, [0, 0, -300]));
+    assert!(world
+        .add_joint(
+            ZONE,
+            anchor,
+            bob,
+            JointKind::Distance {
+                anchor_a_mm: [0; 3],
+                anchor_b_mm: [1_000, 0, 0],
+                rest_mm: 1_000,
+            },
+        )
+        .is_some());
+    let (mut physics, bodies) = mirror(&world);
+    let pbob = physics_body_id(&bodies, bob);
+    physics.body_mut(pbob).set_rotation(quat_from_q30(yaw90));
+    for _ in 0..30 {
+        world.tick(DT_NS);
+        physics.step(DT);
+    }
+    let wb = world.zone(ZONE).unwrap().body(bob).unwrap();
+    let pb = physics.body(pbob);
+    let w_local = quat_from_q30(wb.orientation_q30).rotate([1.0, 0.0, 0.0]);
+    let p_local = pb.rotation().rotate([1.0, 0.0, 0.0]);
+    let w_anchor = [
+        wb.center_mm[0] as f64 + w_local[0] * 1_000.0,
+        wb.center_mm[1] as f64 + w_local[1] * 1_000.0,
+        wb.center_mm[2] as f64 + w_local[2] * 1_000.0,
+    ];
+    let p_anchor = [
+        (pb.position()[0] + p_local[0]) * 1_000.0,
+        (pb.position()[1] + p_local[1]) * 1_000.0,
+        (pb.position()[2] + p_local[2]) * 1_000.0,
+    ];
+    let w_len = (w_anchor[0].powi(2) + w_anchor[1].powi(2) + w_anchor[2].powi(2)).sqrt();
+    let p_len = (p_anchor[0].powi(2) + p_anchor[1].powi(2) + p_anchor[2].powi(2)).sqrt();
+    let diff = ((w_anchor[0] - p_anchor[0]).powi(2)
+        + (w_anchor[1] - p_anchor[1]).powi(2)
+        + (w_anchor[2] - p_anchor[2]).powi(2))
+    .sqrt();
+    println!(
+        "rotated anchor: world={w_anchor:?} len={w_len:.1} spin={:?}; physics={p_anchor:?} len={p_len:.1} spin={:?} spinY={:.3}",
+        wb.angular_velocity_mrad_s,
+        pb.angular_velocity().map(|v| v * 1000.0),
+        pb.angular_velocity()[1]
+    );
+    assert!(
+        (w_len - 1_000.0).abs() <= 25.0,
+        "world rotated rod length drifted: {w_len}"
+    );
+    assert!(
+        (p_len - 1_000.0).abs() <= 2.0,
+        "physics rotated rod length drifted: {p_len}"
+    );
+    assert!(
+        wb.angular_velocity_mrad_s[1].abs() > 50 && pb.angular_velocity()[1].abs() > 0.05,
+        "both layers must spin about Y from the lever arm: world={:?} physics={:?}",
+        wb.angular_velocity_mrad_s,
+        pb.angular_velocity()
+    );
+    assert!(
+        (wb.angular_velocity_mrad_s[1] as f64).signum() == pb.angular_velocity()[1].signum(),
+        "lever-arm spin direction disagrees: world={:?} physics={:?}",
+        wb.angular_velocity_mrad_s,
+        pb.angular_velocity()
+    );
+    assert!(diff <= 80.0, "rotated anchor positions diverge: {diff} mm");
+}
