@@ -458,7 +458,7 @@ pwsh -File scripts/dev-env.ps1 -Fix -Test
 
 | 检查 | 典型故障 | 处理 |
 |---|---|---|
-| `cargo` / `rustc` 版本 | 低于 `rust-version = 1.89` | `rustup update` |
+| `cargo` / `rustc` 版本 | 低于 `rust-version = 1.101` | `rustup update` |
 | `.cargo/config.toml` 的 `target-dir` | 换机后 target-dir 指向的盘不存在，报「系统找不到指定的路径」 | `-Fix` 选一个剩余 > 10 GB 的盘改写并建目录 |
 | `lssmj-view` 的 git 依赖 | 网络不通；或全局 `insteadOf` 把 https 改写成 ssh 而这台机器没配私钥 | 见下 |
 | README 引用的 `../design/...` | 只拷了 `code/`，同级的 `design/` 没带上 | `-Fix` 从常见位置复制正本，找不到就建明确标注的占位 |
