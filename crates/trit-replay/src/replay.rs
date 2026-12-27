@@ -222,6 +222,8 @@ pub struct ReplayEffectCounts {
     pub fields_added: u64,
     /// Joints added (`ReplayEffect::Joint`).
     pub joints_added: u64,
+    /// Triggers added (`ReplayEffect::Trigger`).
+    pub triggers_added: u64,
     /// Bodies, statics or fields changed or removed (`ReplayEffect::Changed`).
     pub changed: u64,
     /// Signals emitted (`ReplayEffect::Signal`), including those from frames before
@@ -236,6 +238,7 @@ impl ReplayEffectCounts {
             ReplayEffect::Static(_) => self.statics_added += 1,
             ReplayEffect::Field(_) => self.fields_added += 1,
             ReplayEffect::Joint(_) => self.joints_added += 1,
+            ReplayEffect::Trigger(_) => self.triggers_added += 1,
             ReplayEffect::Changed => self.changed += 1,
             ReplayEffect::Signal(_) => self.signals += 1,
         }

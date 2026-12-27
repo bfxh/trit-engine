@@ -170,7 +170,7 @@ body 1 1 100 100 100 0 100 0 0 100 0 0 0 0 1 1 65535 0\nend\n";
     assert_eq!(world.body_count(), 1);
 
     let upgraded = world.to_scene_text();
-    assert!(upgraded.starts_with("trit-world 19\n"), "{upgraded}");
+    assert!(upgraded.starts_with("trit-world 20\n"), "{upgraded}");
     assert!(upgraded.contains("zone 1\n"), "{upgraded}");
     assert_eq!(
         World::from_scene_text(&upgraded)
@@ -192,7 +192,7 @@ fn body_friction_round_trips_and_default_is_omitted() {
     let mut world = World::new(2_000);
     let id = world.spawn(1, cube([0, 100, 0], 100), [0, 0, 0], 2);
     let default_text = world.to_scene_text();
-    assert!(default_text.starts_with("trit-world 19\n"));
+    assert!(default_text.starts_with("trit-world 20\n"));
     assert!(
         !default_text.contains("friction:"),
         "default friction 500 is omitted: {default_text}"
@@ -214,7 +214,7 @@ fn body_friction_round_trips_and_default_is_omitted() {
     );
 
     // A v17 file has no friction token and loads with the default 500.
-    let legacy = text.replacen("trit-world 19", "trit-world 17", 1);
+    let legacy = text.replacen("trit-world 20", "trit-world 17", 1);
     let legacy_without_friction = legacy.replace(" friction:250", "");
     let loaded = World::from_scene_text(&legacy_without_friction).expect("v17 loads");
     assert_eq!(
@@ -278,7 +278,7 @@ fn static_friction_round_trips_defaults_and_rejects_bad_tokens() {
 
     // A v18 file has no static `friction:` token and loads with 500.
     let legacy = text
-        .replacen("trit-world 19", "trit-world 18", 1)
+        .replacen("trit-world 20", "trit-world 18", 1)
         .replace(" friction:250", "");
     let loaded = World::from_scene_text(&legacy).expect("v18 static loads");
     assert_eq!(loaded.static_friction(wall), Some(500));
@@ -366,7 +366,7 @@ fn sleep_state_round_trips_and_legacy_scenes_load_awake() {
 
     // A v18 scene knows neither record: sleeping stays disabled and bodies awake.
     let legacy = text
-        .replacen("trit-world 19", "trit-world 18", 1)
+        .replacen("trit-world 20", "trit-world 18", 1)
         .replace("sleep_enabled 1\n", "")
         .replace(&format!("asleep 1 {a}\n"), "")
         .replace(&format!("asleep 1 {b}\n"), "");
@@ -409,5 +409,72 @@ fn sleep_scene_records_validate_targets_values_and_duplicates() {
     for (text, needle) in cases {
         let error = World::from_scene_text(&text).expect_err("malformed sleep record rejected");
         assert!(format!("{error}").contains(needle), "{error} / {text}");
+    }
+}
+
+#[test]
+fn solver_record_round_trips_and_legacy_scenes_use_defaults() {
+    let default_world = World::new(2_000);
+    let default_text = default_world.to_scene_text();
+    assert!(
+        default_text.contains("\nsolver 16 1 3 1 4 0\n"),
+        "{default_text}"
+    );
+    let reloaded = World::from_scene_text(&default_text).unwrap();
+    assert_eq!(reloaded.sim().push_passes(), 16);
+    assert!(reloaded.sim().swept());
+    assert_eq!(reloaded.sim().sweep_passes(), 3);
+    assert!(reloaded.sim().impulses());
+    assert_eq!(reloaded.sim().max_slides(), 4);
+    assert!(!reloaded.sim().contacts_enabled());
+
+    let tuned = World::new(2_000)
+        .with_push_passes(0)
+        .with_swept(false)
+        .with_sweep_passes(7)
+        .with_impulses(false)
+        .with_max_slides(2)
+        .with_contacts(true);
+    let text = tuned.to_scene_text();
+    assert!(text.contains("\nsolver 0 0 7 0 2 1\n"), "{text}");
+    let loaded = World::from_scene_text(&text).expect("custom solver loads");
+    assert_eq!(loaded.sim().push_passes(), 0);
+    assert!(!loaded.sim().swept());
+    assert_eq!(loaded.sim().sweep_passes(), 7);
+    assert!(!loaded.sim().impulses());
+    assert_eq!(loaded.sim().max_slides(), 2);
+    assert!(loaded.sim().contacts_enabled());
+    assert_eq!(loaded.to_scene_text(), text);
+
+    // A v19 scene has no solver record and loads with World::new defaults.
+    let legacy = text
+        .replace("trit-world 20", "trit-world 19")
+        .replace("solver 0 0 7 0 2 1\n", "");
+    let legacy_loaded = World::from_scene_text(&legacy).expect("v19 scene loads");
+    assert_eq!(legacy_loaded.sim().push_passes(), 16);
+    assert!(legacy_loaded.sim().swept());
+    assert_eq!(legacy_loaded.sim().sweep_passes(), 3);
+    assert!(legacy_loaded.sim().impulses());
+    assert_eq!(legacy_loaded.sim().max_slides(), 4);
+    assert!(!legacy_loaded.sim().contacts_enabled());
+
+    let base = default_text.replacen("solver 16 1 3 1 4 0\n", "", 1);
+    let with = |record: &str| base.replacen("end\n", &format!("{record}end\n"), 1);
+    let duplicate = default_text.replacen("end\n", "solver 16 1 3 1 4 0\nend\n", 1);
+    let cases = [
+        (duplicate, "duplicate `solver`"),
+        (with("solver 16 2 3 1 4 0\n"), "`swept` must be 0 or 1"),
+        (with("solver 16 1 3 1 4 2\n"), "`contacts` must be 0 or 1"),
+        (
+            with("solver 16 1 3 1 0 0\n"),
+            "`max_slides` must be at least 1",
+        ),
+        (with("solver 256 1 3 1 4 0\n"), "exceeds 255"),
+        (with("solver 16 1 3 1 4\n"), "fields"),
+        (with("solver -1 1 3 1 4 0\n"), "not a number"),
+    ];
+    for (bad, needle) in cases {
+        let error = World::from_scene_text(&bad).expect_err("bad solver record rejected");
+        assert!(format!("{error}").contains(needle), "{error} / {bad}");
     }
 }

@@ -40,6 +40,8 @@ pub(super) const WORLD_HEADER_V18: &str = "trit-world 18";
 
 pub(super) const WORLD_HEADER_V19: &str = "trit-world 19";
 
+pub(super) const WORLD_HEADER_V20: &str = "trit-world 20";
+
 /// Current world scene-text version written by [`World::to_scene_text`].
 ///
 /// Version 2 adds explicit `zone` records, so an empty zone (one with only a
@@ -92,8 +94,13 @@ pub(super) const WORLD_HEADER_V19: &str = "trit-world 19";
 /// (written only when different from the default 500), an optional
 /// `sleep_enabled 1` world record, and optional `asleep <zone> <body>` records
 /// for bodies whose sleeping flag is set. Version 18 and older load awake with
-/// sleeping disabled; the next save writes 19.
-pub const SCENE_VERSION: u32 = 19;
+/// sleeping disabled; the next save writes 19. Version 20 adds an optional
+/// `solver <push_passes> <swept> <sweep_passes> <impulses> <max_slides>
+/// <contacts>` record (flags are `0`/`1`, `max_slides >= 1`), so the solver
+/// options that change physics or observed contacts survive a save and a
+/// replay; a missing record reads as the `World::new` defaults
+/// (`16, 1, 3, 1, 4, 0`), and the next save writes 20.
+pub const SCENE_VERSION: u32 = 20;
 
 pub(super) const SET_HEADER: &str = "trit-scenes 1";
 

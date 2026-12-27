@@ -162,7 +162,7 @@ fn fnv64(bytes: &[u8]) -> u64 {
 
 /// Wrap a payload in magic, the current version and a correct checksum.
 fn wrap(payload: &[u8]) -> Vec<u8> {
-    wrap_version(payload, 9)
+    wrap_version(payload, 10)
 }
 
 /// Wrap a payload in magic, an explicit format version and a correct checksum.
@@ -207,7 +207,7 @@ fn recorded_replay_roundtrips_with_magic_version_and_checksum() {
     let bytes = replay.to_bytes();
 
     assert_eq!(&bytes[..10], b"TRITREPLAY");
-    assert_eq!(&bytes[10..14], &9u32.to_le_bytes());
+    assert_eq!(&bytes[10..14], &10u32.to_le_bytes());
     let stored = u64::from_le_bytes(bytes[14..22].try_into().unwrap());
     assert_eq!(stored, fnv64(&bytes[22..]));
 
@@ -325,7 +325,7 @@ fn bad_magic_version_header_and_checksum_are_rejected() {
     ));
 
     // Unsupported version (the version field is checked before the checksum).
-    for version in [0u32, 10, u32::MAX] {
+    for version in [0u32, 11, u32::MAX] {
         let mut bad = bytes.clone();
         bad[10..14].copy_from_slice(&version.to_le_bytes());
         match Replay::from_bytes(&bad) {
@@ -550,7 +550,7 @@ fn version_one_files_still_decode_but_cannot_carry_field_commands() {
     assert_eq!(
         decoded.to_bytes(),
         bytes,
-        "re-encoding upgrades the file to version 9"
+        "re-encoding upgrades the file to version 10"
     );
 
     // The same v1 header in front of a payload that contains a field command is
@@ -690,7 +690,7 @@ fn joint_commands_roundtrip_and_older_versions_reject_them() {
     let replay = recorder.finish();
 
     let bytes = replay.to_bytes();
-    assert_eq!(&bytes[10..14], &9u32.to_le_bytes());
+    assert_eq!(&bytes[10..14], &10u32.to_le_bytes());
     let decoded = Replay::from_bytes(&bytes).unwrap();
     assert_eq!(decoded, replay);
     assert_eq!(decoded.frames()[1].commands()[0], add_distance);
@@ -783,7 +783,7 @@ fn joint_settings_commands_roundtrip_and_older_versions_reject_them() {
     let replay = recorder.finish();
 
     let bytes = replay.to_bytes();
-    assert_eq!(&bytes[10..14], &9u32.to_le_bytes());
+    assert_eq!(&bytes[10..14], &10u32.to_le_bytes());
     let decoded = Replay::from_bytes(&bytes).unwrap();
     assert_eq!(decoded, replay);
     assert_eq!(decoded.frames()[2].commands()[0], some);
@@ -926,9 +926,9 @@ fn version_five_joint_settings_decode_without_limits_or_motor() {
             },
         }
     );
-    // Re-encoding upgrades the file to version 9.
+    // Re-encoding upgrades the file to version 10.
     let upgraded = decoded.to_bytes();
-    assert_eq!(&upgraded[10..14], &9u32.to_le_bytes());
+    assert_eq!(&upgraded[10..14], &10u32.to_le_bytes());
 }
 
 #[test]
@@ -1237,7 +1237,7 @@ fn set_joint_angle_command_roundtrips_and_requires_version_seven() {
         }
     );
     let bytes = decoded.to_bytes();
-    assert_eq!(&bytes[10..14], &9u32.to_le_bytes());
+    assert_eq!(&bytes[10..14], &10u32.to_le_bytes());
     assert_eq!(Replay::from_bytes(&bytes).unwrap(), decoded);
 
     match Replay::from_bytes(&wrap_version(&payload, 6)) {
@@ -1272,7 +1272,7 @@ fn set_body_friction_command_roundtrips_and_requires_version_eight() {
         }
     );
     let bytes = decoded.to_bytes();
-    assert_eq!(&bytes[10..14], &9u32.to_le_bytes());
+    assert_eq!(&bytes[10..14], &10u32.to_le_bytes());
     assert_eq!(Replay::from_bytes(&bytes).unwrap(), decoded);
 
     // Version 8 files carrying body friction still decode unchanged.
@@ -1340,7 +1340,7 @@ fn sleep_and_static_friction_commands_roundtrip_and_require_version_nine() {
         ]
     );
     let bytes = decoded.to_bytes();
-    assert_eq!(&bytes[10..14], &9u32.to_le_bytes());
+    assert_eq!(&bytes[10..14], &10u32.to_le_bytes());
     assert_eq!(Replay::from_bytes(&bytes).unwrap(), decoded);
 
     match Replay::from_bytes(&wrap_version(&payload, 8)) {
@@ -1376,5 +1376,190 @@ fn sleep_and_static_friction_commands_roundtrip_and_require_version_nine() {
     assert!(matches!(
         Replay::from_bytes(&wrap(&truncated)),
         Err(ReplayError::Truncated)
+    ));
+}
+
+#[test]
+fn advanced_physics_commands_roundtrip_and_require_version_ten() {
+    let mut world = seeded_world();
+    let mut recorder = ReplayRecorder::new(&world, DT).unwrap();
+    let commands = vec![
+        ReplayCommand::SpawnCapsule {
+            zone: 1,
+            center_mm: [0, 100, 0],
+            radius_mm: 10,
+            half_height_mm: 20,
+            velocity_mm_s: [0, 0, 0],
+            mass: 5,
+            layer: 2,
+            mask: 0x00ff,
+            asset: 11,
+        },
+        ReplayCommand::SetBodyFilter {
+            zone: 1,
+            body: 1,
+            layer: 3,
+            mask: 0x0f0f,
+        },
+        ReplayCommand::ResizeBodyBox {
+            zone: 1,
+            body: 1,
+            half_mm: [12, 12, 12],
+        },
+        ReplayCommand::ResizeBodyCapsule {
+            zone: 1,
+            body: 1,
+            radius_mm: 12,
+            half_height_mm: 12,
+        },
+        ReplayCommand::ApplyBodyImpulse {
+            zone: 1,
+            body: 1,
+            impulse_mass_mm_s: [10, 0, 0],
+            offset_mm: [0, 2, 0],
+        },
+        ReplayCommand::ApplyBodyAngularImpulse {
+            zone: 1,
+            body: 1,
+            torque_impulse: [0, 0, 5],
+        },
+        ReplayCommand::WakeAllBodies,
+        ReplayCommand::AddStaticCapsule {
+            zone: 1,
+            center_mm: [500, 100, 0],
+            radius_mm: 20,
+            half_height_mm: 30,
+            layer: 3,
+            mask: 0x0f0f,
+            asset: 12,
+        },
+        ReplayCommand::MoveStatic {
+            zone: 1,
+            id: 1,
+            min_mm: [580, 50, -20],
+            max_mm: [620, 150, 20],
+        },
+        ReplayCommand::SetStaticFilter {
+            zone: 1,
+            id: 1,
+            layer: 5,
+            mask: 7,
+        },
+        ReplayCommand::SetStaticAsset {
+            zone: 1,
+            id: 1,
+            asset: 55,
+        },
+        ReplayCommand::SetStaticRollingGrip {
+            zone: 1,
+            id: 1,
+            grip_permille: 600,
+        },
+        ReplayCommand::AddPlatform {
+            zone: 1,
+            min_mm: [-500, 0, -500],
+            max_mm: [500, 40, 500],
+            velocity_mm_s: [100, 0, 0],
+            layer: 1,
+            mask: 0xffff,
+        },
+        ReplayCommand::AddCapsulePlatform {
+            zone: 1,
+            center_mm: [0, 500, 0],
+            radius_mm: 25,
+            half_height_mm: 50,
+            velocity_mm_s: [0, 50, 0],
+            layer: 1,
+            mask: 0xffff,
+        },
+        ReplayCommand::SetPlatformVelocity {
+            id: 2,
+            velocity_mm_s: [-20, 5, 0],
+        },
+        ReplayCommand::SetPlatformFriction {
+            id: 2,
+            friction_permille: 350,
+        },
+        ReplayCommand::SetPlatformRollingGrip {
+            id: 2,
+            grip_permille: 450,
+        },
+        ReplayCommand::AddTrigger {
+            zone: 1,
+            min_mm: [-50, -50, -50],
+            max_mm: [50, 50, 50],
+        },
+        ReplayCommand::RemoveTrigger { id: 1 },
+        ReplayCommand::SetBounds {
+            zone: 1,
+            bounds: Some(([-900, -100, -900], [900, 600, 900])),
+        },
+        ReplayCommand::ClearFields,
+        ReplayCommand::ClearJoints,
+    ];
+    recorder.step(&mut world, &commands).unwrap();
+    let replay = recorder.finish();
+    let bytes = replay.to_bytes();
+    assert_eq!(&bytes[10..14], &10u32.to_le_bytes());
+    let decoded = Replay::from_bytes(&bytes).unwrap();
+    assert_eq!(decoded.frames()[0].commands(), commands.as_slice());
+    assert_eq!(decoded.to_bytes(), bytes);
+
+    // A version-9 file cannot carry any v10 tag.
+    match Replay::from_bytes(&wrap_version(&bytes[22..], 9)) {
+        Err(ReplayError::UnknownCommandTag(tag)) => assert_eq!(tag, 23),
+        other => panic!("expected UnknownCommandTag(23) at v9, got {other:?}"),
+    }
+}
+
+#[test]
+fn malformed_v10_commands_are_rejected() {
+    let (text, digest) = valid_head_parts();
+    let frame_digest = WorldDigest::from_bytes([0x56; 16]);
+
+    let payload_for = |tag: u8, body: &[u8]| {
+        let mut payload = head(DT, &text, digest, 1);
+        frame_head(&mut payload, 0, frame_digest, 1);
+        payload.push(tag);
+        payload.extend_from_slice(body);
+        payload
+    };
+
+    // SetStaticRollingGrip above 1000‰.
+    let mut body = Vec::new();
+    push_u64(&mut body, 1);
+    push_u64(&mut body, 1);
+    body.extend_from_slice(&1001u16.to_le_bytes());
+    assert!(matches!(
+        Replay::from_bytes(&wrap(&payload_for(34, &body))),
+        Err(ReplayError::InvalidStaticGrip(1001))
+    ));
+
+    // SetPlatformFriction above 1000‰.
+    let mut body = Vec::new();
+    push_u64(&mut body, 2);
+    body.extend_from_slice(&1001u16.to_le_bytes());
+    assert!(matches!(
+        Replay::from_bytes(&wrap(&payload_for(38, &body))),
+        Err(ReplayError::InvalidPlatformFriction(1001))
+    ));
+
+    // SetPlatformRollingGrip above 1000‰.
+    let mut body = Vec::new();
+    push_u64(&mut body, 2);
+    body.extend_from_slice(&1001u16.to_le_bytes());
+    assert!(matches!(
+        Replay::from_bytes(&wrap(&payload_for(39, &body))),
+        Err(ReplayError::InvalidPlatformGrip(1001))
+    ));
+
+    // SetBounds with a flag byte other than 0 or 1.
+    let mut body = Vec::new();
+    push_u64(&mut body, 1);
+    body.push(2);
+    body.extend_from_slice(&[0u8; 48]);
+    assert!(matches!(
+        Replay::from_bytes(&wrap(&payload_for(42, &body))),
+        Err(ReplayError::InvalidBoundsFlag(2))
     ));
 }

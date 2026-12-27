@@ -58,7 +58,7 @@ pub enum ReplayError {
     InvalidBodyFriction(u16),
     /// A static friction command or record carried a value above 1000‰.
     InvalidStaticFriction(u16),
-    /// A sleep command hid an immovable body that can never sleep.
+    /// A command needed a dynamic body but found an immovable (`mass == 0`) one.
     ImmobileBody {
         /// Zone containing the body.
         zone: u64,
@@ -67,6 +67,23 @@ pub enum ReplayError {
     },
     /// A binary sleep command carried a flag byte other than `0` or `1`.
     InvalidSleepFlag(u8),
+    /// A capsule had a non-positive radius, a negative half height, or an
+    /// envelope that overflows `i64`.
+    InvalidCapsuleShape,
+    /// A static rolling-grip command or record carried a value above 1000‰.
+    InvalidStaticGrip(u16),
+    /// A platform friction command or record carried a value above 1000‰.
+    InvalidPlatformFriction(u16),
+    /// A platform rolling-grip command or record carried a value above 1000‰.
+    InvalidPlatformGrip(u16),
+    /// No platform (moving static) exists with this id.
+    PlatformNotFound(u64),
+    /// No trigger exists with this id.
+    TriggerNotFound(u64),
+    /// A capsule static may only be translated; resizing its envelope is refused.
+    InvalidStaticResize,
+    /// A binary bounds command carried a flag byte other than `0` or `1`.
+    InvalidBoundsFlag(u8),
     /// A binary field spec carried an enabled byte other than `0` or `1`.
     InvalidFieldEnabled(u8),
     /// A binary field spec carried a field-kind tag unknown to this crate.
@@ -75,6 +92,8 @@ pub enum ReplayError {
     InvalidFieldFlag(u8),
     /// `SpawnBox` needs every half extent strictly greater than zero.
     NonPositiveHalf([i64; 3]),
+    /// A body resize carried a negative half extent.
+    NegativeHalf([i64; 3]),
     /// A box had `min > max` on an axis.
     InvertedBounds {
         /// Offending axis: `0` = x, `1` = y, `2` = z.
@@ -185,13 +204,33 @@ impl fmt::Display for ReplayError {
                 write!(f, "static friction {value}‰ exceeds 1000")
             }
             Self::ImmobileBody { zone, body } => {
-                write!(
-                    f,
-                    "body {body} in zone {zone} is immovable and cannot sleep"
-                )
+                write!(f, "body {body} in zone {zone} is immovable")
             }
             Self::InvalidSleepFlag(byte) => {
                 write!(f, "sleep flag must be 0 or 1, found {byte}")
+            }
+            Self::InvalidCapsuleShape => {
+                write!(
+                    f,
+                    "capsule needs radius > 0, half height >= 0 and a checked envelope"
+                )
+            }
+            Self::InvalidStaticGrip(value) => {
+                write!(f, "static rolling grip {value}‰ exceeds 1000")
+            }
+            Self::InvalidPlatformFriction(value) => {
+                write!(f, "platform friction {value}‰ exceeds 1000")
+            }
+            Self::InvalidPlatformGrip(value) => {
+                write!(f, "platform rolling grip {value}‰ exceeds 1000")
+            }
+            Self::PlatformNotFound(id) => write!(f, "platform {id} does not exist"),
+            Self::TriggerNotFound(id) => write!(f, "trigger {id} does not exist"),
+            Self::InvalidStaticResize => {
+                write!(f, "a capsule static may only be translated, not resized")
+            }
+            Self::InvalidBoundsFlag(byte) => {
+                write!(f, "bounds flag must be 0 or 1, found {byte}")
             }
             Self::InvalidFieldEnabled(byte) => {
                 write!(f, "field enabled flag must be 0 or 1, found {byte}")
@@ -202,6 +241,9 @@ impl fmt::Display for ReplayError {
             }
             Self::NonPositiveHalf(half) => {
                 write!(f, "box half extents must all be > 0, got {half:?}")
+            }
+            Self::NegativeHalf(half) => {
+                write!(f, "box half extents must all be >= 0, got {half:?}")
             }
             Self::InvertedBounds { axis } => {
                 write!(

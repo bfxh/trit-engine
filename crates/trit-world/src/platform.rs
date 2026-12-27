@@ -172,11 +172,40 @@ impl World {
         self
     }
 
+    /// Turn the body sweep on or off (on by default); forwards to
+    /// [`trit_sim::Sim::with_swept`]. Serialized in scene v20 as `solver`.
+    pub fn with_swept(mut self, swept: bool) -> Self {
+        self.sim = self.sim.with_swept(swept);
+        self
+    }
+
+    /// Set the sweep passes per step; forwards to
+    /// [`trit_sim::Sim::with_sweep_passes`]. Serialized in scene v20.
+    pub fn with_sweep_passes(mut self, passes: u8) -> Self {
+        self.sim = self.sim.with_sweep_passes(passes);
+        self
+    }
+
+    /// Turn contact momentum exchange on or off; forwards to
+    /// [`trit_sim::Sim::with_impulses`]. Serialized in scene v20.
+    pub fn with_impulses(mut self, impulses: bool) -> Self {
+        self.sim = self.sim.with_impulses(impulses);
+        self
+    }
+
+    /// Set the maximum slides resolved per mover per step (`0` clamps to `1`);
+    /// forwards to [`trit_sim::Sim::with_max_slides`]. Serialized in scene v20.
+    pub fn with_max_slides(mut self, max_slides: u8) -> Self {
+        self.sim = self.sim.with_max_slides(max_slides);
+        self
+    }
+
     /// Record end-of-step touching pairs (off by default).
     ///
     /// Forwards to [`trit_sim::Sim::with_contacts`]. The pairs are available as
     /// [`World::contacts`] after the next tick; turning this on cannot change
-    /// where a body ends up.
+    /// where a body ends up. Serialized in scene v20 as `solver`, so a replay
+    /// rebuilt from scene text observes the same contact pairs.
     pub fn with_contacts(mut self, enabled: bool) -> Self {
         self.sim = self.sim.with_contacts(enabled);
         self

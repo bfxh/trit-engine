@@ -12,7 +12,7 @@ const SCENE_HEADER: &str = trit_scene::SCENE_HEADER;
 /// after it is validated by the world library (older versions still load).
 const WORLD_HEADER_PREFIX: &str = "trit-world ";
 /// Current world level header written by `World::to_scene_text`.
-const WORLD_HEADER: &str = "trit-world 19";
+const WORLD_HEADER: &str = "trit-world 20";
 /// Settings key selecting the level format.
 pub(crate) const FORMAT_SETTING: &str = "format";
 
@@ -22,7 +22,7 @@ pub(crate) const FORMAT_SETTING: &str = "format";
 ///
 /// - `auto` (default, also used when the setting is absent): the first line
 ///   (ignoring a trailing CR) must be `trit-scene 1` (generic scene) or
-///   `trit-world <n>` (world level, current is `trit-world 19`; older versions
+///   `trit-world <n>` (world level, current is `trit-world 20`; older versions
 ///   still load); anything else is rejected.
 /// - `scene`: parse with `trit_scene::Scene::from_text` and write with
 ///   `Scene::to_text`.

@@ -13,6 +13,17 @@ pub(super) fn write_world_lines(world: &World, out: &mut String) {
     if world.sleep_enabled {
         let _ = writeln!(out, "sleep_enabled 1");
     }
+    let sim = world.sim();
+    let _ = writeln!(
+        out,
+        "solver {} {} {} {} {} {}",
+        sim.push_passes(),
+        u8::from(sim.swept()),
+        sim.sweep_passes(),
+        u8::from(sim.impulses()),
+        sim.max_slides(),
+        u8::from(sim.contacts_enabled())
+    );
 
     let mut zone_ids: Vec<u64> = world.zones().iter().map(|zone| zone.id()).collect();
     zone_ids.sort_unstable();

@@ -1,13 +1,13 @@
 //! Versioned binary persistence for [`Replay`].
 //!
-//! # Format (version 9)
+//! # Format (version 10)
 //!
 //! All integer fields are little-endian. The file starts with a 22-byte header:
 //!
 //! | Offset | Size | Field |
 //! |--------|------|-------|
 //! | 0      | 10   | magic `TRITREPLAY` (ASCII) |
-//! | 10     | 4    | format version (`u32`, currently `9`) |
+//! | 10     | 4    | format version (`u32`, currently `10`) |
 //! | 14     | 8    | checksum: FNV-1a 64 of every byte after this field |
 //! | 22     | ...  | payload |
 //!
@@ -22,7 +22,9 @@
 //! `SetJointAngle` (tag `18`); older files decode unchanged. Version 8 adds
 //! `SetBodyFriction` (tag `19`); older files decode unchanged. Version 9 adds
 //! `SetWorldSleeping` (tag `20`), `SetBodySleeping` (tag `21`) and
-//! `SetStaticFriction` (tag `22`); older files decode unchanged.
+//! `SetStaticFriction` (tag `22`); older files decode unchanged. Version 10
+//! adds the remaining authoritative physics commands (tags `23`–`44`) listed
+//! below; older files decode unchanged.
 //!
 //! Payload, in order:
 //!
@@ -64,7 +66,45 @@
 //!   - `21` `SetBodySleeping` (v9): `zone u64`, `body u64`, `sleeping u8`
 //!     (`0` wakes, `1` sleeps);
 //!   - `22` `SetStaticFriction` (v9): `zone u64`, `id u64`,
-//!     `friction_permille u16` (`0..=1000`).
+//!     `friction_permille u16` (`0..=1000`);
+//!   - `23` `SpawnCapsule` (v10): `zone u64`, `center [i64; 3]`, `radius i64`,
+//!     `half_height i64`, `velocity [i64; 3]`, `mass u32`, `layer u16`,
+//!     `mask u16`, `asset u64`;
+//!   - `24` `SetBodyFilter` (v10): `zone u64`, `body u64`, `layer u16`,
+//!     `mask u16`;
+//!   - `25` `ResizeBodyBox` (v10): `zone u64`, `body u64`, `half [i64; 3]`;
+//!   - `26` `ResizeBodyCapsule` (v10): `zone u64`, `body u64`, `radius i64`,
+//!     `half_height i64`;
+//!   - `27` `ApplyBodyImpulse` (v10): `zone u64`, `body u64`,
+//!     `impulse [i64; 3]`, `offset [i64; 3]`;
+//!   - `28` `ApplyBodyAngularImpulse` (v10): `zone u64`, `body u64`,
+//!     `torque [i64; 3]`;
+//!   - `29` `WakeAllBodies` (v10): no payload;
+//!   - `30` `AddStaticCapsule` (v10): `zone u64`, `center [i64; 3]`,
+//!     `radius i64`, `half_height i64`, `layer u16`, `mask u16`, `asset u64`;
+//!   - `31` `MoveStatic` (v10): `zone u64`, `id u64`, `min [i64; 3]`,
+//!     `max [i64; 3]`;
+//!   - `32` `SetStaticFilter` (v10): `zone u64`, `id u64`, `layer u16`,
+//!     `mask u16`;
+//!   - `33` `SetStaticAsset` (v10): `zone u64`, `id u64`, `asset u64`;
+//!   - `34` `SetStaticRollingGrip` (v10): `zone u64`, `id u64`,
+//!     `grip_permille u16` (`0..=1000`);
+//!   - `35` `AddPlatform` (v10): `zone u64`, `min [i64; 3]`, `max [i64; 3]`,
+//!     `velocity [i64; 3]`, `layer u16`, `mask u16`;
+//!   - `36` `AddCapsulePlatform` (v10): `zone u64`, `center [i64; 3]`,
+//!     `radius i64`, `half_height i64`, `velocity [i64; 3]`, `layer u16`,
+//!     `mask u16`;
+//!   - `37` `SetPlatformVelocity` (v10): `id u64`, `velocity [i64; 3]`;
+//!   - `38` `SetPlatformFriction` (v10): `id u64`, `friction_permille u16`
+//!     (`0..=1000`);
+//!   - `39` `SetPlatformRollingGrip` (v10): `id u64`, `grip_permille u16`
+//!     (`0..=1000`);
+//!   - `40` `AddTrigger` (v10): `zone u64`, `min [i64; 3]`, `max [i64; 3]`;
+//!   - `41` `RemoveTrigger` (v10): `id u64`;
+//!   - `42` `SetBounds` (v10): `zone u64`, `has_bounds u8` (`0` or `1`),
+//!     `min [i64; 3]`, `max [i64; 3]` (both zero when absent);
+//!   - `43` `ClearFields` (v10): no payload;
+//!   - `44` `ClearJoints` (v10): no payload.
 //!
 //! A joint spec is `kind u8`, then `i64` parameters:
 //! - kind `1` distance: `anchor_a [i64; 3]`, `anchor_b [i64; 3]`, `rest_mm`;
@@ -112,7 +152,7 @@ use crate::{
 /// File magic: `TRITREPLAY`.
 pub(crate) const MAGIC: &[u8; 10] = b"TRITREPLAY";
 /// The format version this crate writes.
-pub(crate) const FORMAT_VERSION: u32 = 9;
+pub(crate) const FORMAT_VERSION: u32 = 10;
 /// Oldest format version this crate still decodes (version 1 has no field or
 /// joint commands, version 2 no joint commands, version 3 no orientation
 /// commands, version 4 no joint settings, version 5 no hinge limits/motors,
@@ -147,6 +187,28 @@ const TAG_SET_BODY_FRICTION: u8 = 19;
 const TAG_SET_WORLD_SLEEPING: u8 = 20;
 const TAG_SET_BODY_SLEEPING: u8 = 21;
 const TAG_SET_STATIC_FRICTION: u8 = 22;
+const TAG_SPAWN_CAPSULE: u8 = 23;
+const TAG_SET_BODY_FILTER: u8 = 24;
+const TAG_RESIZE_BODY_BOX: u8 = 25;
+const TAG_RESIZE_BODY_CAPSULE: u8 = 26;
+const TAG_APPLY_BODY_IMPULSE: u8 = 27;
+const TAG_APPLY_BODY_ANGULAR_IMPULSE: u8 = 28;
+const TAG_WAKE_ALL_BODIES: u8 = 29;
+const TAG_ADD_STATIC_CAPSULE: u8 = 30;
+const TAG_MOVE_STATIC: u8 = 31;
+const TAG_SET_STATIC_FILTER: u8 = 32;
+const TAG_SET_STATIC_ASSET: u8 = 33;
+const TAG_SET_STATIC_ROLLING_GRIP: u8 = 34;
+const TAG_ADD_PLATFORM: u8 = 35;
+const TAG_ADD_CAPSULE_PLATFORM: u8 = 36;
+const TAG_SET_PLATFORM_VELOCITY: u8 = 37;
+const TAG_SET_PLATFORM_FRICTION: u8 = 38;
+const TAG_SET_PLATFORM_ROLLING_GRIP: u8 = 39;
+const TAG_ADD_TRIGGER: u8 = 40;
+const TAG_REMOVE_TRIGGER: u8 = 41;
+const TAG_SET_BOUNDS: u8 = 42;
+const TAG_CLEAR_FIELDS: u8 = 43;
+const TAG_CLEAR_JOINTS: u8 = 44;
 
 const JOINT_KIND_DISTANCE: u8 = 1;
 const JOINT_KIND_HINGE: u8 = 2;
@@ -207,6 +269,27 @@ pub(crate) fn command_encoded_len(command: &ReplayCommand) -> usize {
         ReplayCommand::SetJointSettings { .. } => 1 + 8 + 1 + 8 + 1 + 1 + 8 + 8 + 1 + 8 + 8,
         ReplayCommand::SetJointAngle { .. } => 1 + 8 + 8,
         ReplayCommand::RemoveJoint { .. } => 1 + 8,
+        ReplayCommand::SpawnCapsule { .. } => 1 + 8 + 24 + 8 + 8 + 24 + 4 + 2 + 2 + 8,
+        ReplayCommand::SetBodyFilter { .. } => 1 + 8 + 8 + 2 + 2,
+        ReplayCommand::ResizeBodyBox { .. } => 1 + 8 + 8 + 24,
+        ReplayCommand::ResizeBodyCapsule { .. } => 1 + 8 + 8 + 8 + 8,
+        ReplayCommand::ApplyBodyImpulse { .. } => 1 + 8 + 8 + 24 + 24,
+        ReplayCommand::ApplyBodyAngularImpulse { .. } => 1 + 8 + 8 + 24,
+        ReplayCommand::WakeAllBodies => 1,
+        ReplayCommand::AddStaticCapsule { .. } => 1 + 8 + 24 + 8 + 8 + 2 + 2 + 8,
+        ReplayCommand::MoveStatic { .. } => 1 + 8 + 8 + 24 + 24,
+        ReplayCommand::SetStaticFilter { .. } => 1 + 8 + 8 + 2 + 2,
+        ReplayCommand::SetStaticAsset { .. } => 1 + 8 + 8 + 8,
+        ReplayCommand::SetStaticRollingGrip { .. } => 1 + 8 + 8 + 2,
+        ReplayCommand::AddPlatform { .. } => 1 + 8 + 24 + 24 + 24 + 2 + 2,
+        ReplayCommand::AddCapsulePlatform { .. } => 1 + 8 + 24 + 8 + 8 + 24 + 2 + 2,
+        ReplayCommand::SetPlatformVelocity { .. } => 1 + 8 + 24,
+        ReplayCommand::SetPlatformFriction { .. } => 1 + 8 + 2,
+        ReplayCommand::SetPlatformRollingGrip { .. } => 1 + 8 + 2,
+        ReplayCommand::AddTrigger { .. } => 1 + 8 + 24 + 24,
+        ReplayCommand::RemoveTrigger { .. } => 1 + 8,
+        ReplayCommand::SetBounds { .. } => 1 + 8 + 1 + 24 + 24,
+        ReplayCommand::ClearFields | ReplayCommand::ClearJoints => 1,
         ReplayCommand::Signal(text) => 1 + 4 + text.len(),
     }
 }
@@ -516,6 +599,225 @@ fn encode_command(out: &mut Vec<u8>, command: &ReplayCommand) {
             out.push(TAG_REMOVE_JOINT);
             push_u64(out, *id);
         }
+        ReplayCommand::SpawnCapsule {
+            zone,
+            center_mm,
+            radius_mm,
+            half_height_mm,
+            velocity_mm_s,
+            mass,
+            layer,
+            mask,
+            asset,
+        } => {
+            out.push(TAG_SPAWN_CAPSULE);
+            push_u64(out, *zone);
+            push_point(out, *center_mm);
+            push_i64(out, *radius_mm);
+            push_i64(out, *half_height_mm);
+            push_point(out, *velocity_mm_s);
+            push_u32(out, *mass);
+            push_u16(out, *layer);
+            push_u16(out, *mask);
+            push_u64(out, *asset);
+        }
+        ReplayCommand::SetBodyFilter {
+            zone,
+            body,
+            layer,
+            mask,
+        } => {
+            out.push(TAG_SET_BODY_FILTER);
+            push_u64(out, *zone);
+            push_u64(out, *body);
+            push_u16(out, *layer);
+            push_u16(out, *mask);
+        }
+        ReplayCommand::ResizeBodyBox {
+            zone,
+            body,
+            half_mm,
+        } => {
+            out.push(TAG_RESIZE_BODY_BOX);
+            push_u64(out, *zone);
+            push_u64(out, *body);
+            push_point(out, *half_mm);
+        }
+        ReplayCommand::ResizeBodyCapsule {
+            zone,
+            body,
+            radius_mm,
+            half_height_mm,
+        } => {
+            out.push(TAG_RESIZE_BODY_CAPSULE);
+            push_u64(out, *zone);
+            push_u64(out, *body);
+            push_i64(out, *radius_mm);
+            push_i64(out, *half_height_mm);
+        }
+        ReplayCommand::ApplyBodyImpulse {
+            zone,
+            body,
+            impulse_mass_mm_s,
+            offset_mm,
+        } => {
+            out.push(TAG_APPLY_BODY_IMPULSE);
+            push_u64(out, *zone);
+            push_u64(out, *body);
+            push_point(out, *impulse_mass_mm_s);
+            push_point(out, *offset_mm);
+        }
+        ReplayCommand::ApplyBodyAngularImpulse {
+            zone,
+            body,
+            torque_impulse,
+        } => {
+            out.push(TAG_APPLY_BODY_ANGULAR_IMPULSE);
+            push_u64(out, *zone);
+            push_u64(out, *body);
+            push_point(out, *torque_impulse);
+        }
+        ReplayCommand::WakeAllBodies => {
+            out.push(TAG_WAKE_ALL_BODIES);
+        }
+        ReplayCommand::AddStaticCapsule {
+            zone,
+            center_mm,
+            radius_mm,
+            half_height_mm,
+            layer,
+            mask,
+            asset,
+        } => {
+            out.push(TAG_ADD_STATIC_CAPSULE);
+            push_u64(out, *zone);
+            push_point(out, *center_mm);
+            push_i64(out, *radius_mm);
+            push_i64(out, *half_height_mm);
+            push_u16(out, *layer);
+            push_u16(out, *mask);
+            push_u64(out, *asset);
+        }
+        ReplayCommand::MoveStatic {
+            zone,
+            id,
+            min_mm,
+            max_mm,
+        } => {
+            out.push(TAG_MOVE_STATIC);
+            push_u64(out, *zone);
+            push_u64(out, *id);
+            push_point(out, *min_mm);
+            push_point(out, *max_mm);
+        }
+        ReplayCommand::SetStaticFilter {
+            zone,
+            id,
+            layer,
+            mask,
+        } => {
+            out.push(TAG_SET_STATIC_FILTER);
+            push_u64(out, *zone);
+            push_u64(out, *id);
+            push_u16(out, *layer);
+            push_u16(out, *mask);
+        }
+        ReplayCommand::SetStaticAsset { zone, id, asset } => {
+            out.push(TAG_SET_STATIC_ASSET);
+            push_u64(out, *zone);
+            push_u64(out, *id);
+            push_u64(out, *asset);
+        }
+        ReplayCommand::SetStaticRollingGrip {
+            zone,
+            id,
+            grip_permille,
+        } => {
+            out.push(TAG_SET_STATIC_ROLLING_GRIP);
+            push_u64(out, *zone);
+            push_u64(out, *id);
+            push_u16(out, *grip_permille);
+        }
+        ReplayCommand::AddPlatform {
+            zone,
+            min_mm,
+            max_mm,
+            velocity_mm_s,
+            layer,
+            mask,
+        } => {
+            out.push(TAG_ADD_PLATFORM);
+            push_u64(out, *zone);
+            push_point(out, *min_mm);
+            push_point(out, *max_mm);
+            push_point(out, *velocity_mm_s);
+            push_u16(out, *layer);
+            push_u16(out, *mask);
+        }
+        ReplayCommand::AddCapsulePlatform {
+            zone,
+            center_mm,
+            radius_mm,
+            half_height_mm,
+            velocity_mm_s,
+            layer,
+            mask,
+        } => {
+            out.push(TAG_ADD_CAPSULE_PLATFORM);
+            push_u64(out, *zone);
+            push_point(out, *center_mm);
+            push_i64(out, *radius_mm);
+            push_i64(out, *half_height_mm);
+            push_point(out, *velocity_mm_s);
+            push_u16(out, *layer);
+            push_u16(out, *mask);
+        }
+        ReplayCommand::SetPlatformVelocity { id, velocity_mm_s } => {
+            out.push(TAG_SET_PLATFORM_VELOCITY);
+            push_u64(out, *id);
+            push_point(out, *velocity_mm_s);
+        }
+        ReplayCommand::SetPlatformFriction {
+            id,
+            friction_permille,
+        } => {
+            out.push(TAG_SET_PLATFORM_FRICTION);
+            push_u64(out, *id);
+            push_u16(out, *friction_permille);
+        }
+        ReplayCommand::SetPlatformRollingGrip { id, grip_permille } => {
+            out.push(TAG_SET_PLATFORM_ROLLING_GRIP);
+            push_u64(out, *id);
+            push_u16(out, *grip_permille);
+        }
+        ReplayCommand::AddTrigger {
+            zone,
+            min_mm,
+            max_mm,
+        } => {
+            out.push(TAG_ADD_TRIGGER);
+            push_u64(out, *zone);
+            push_point(out, *min_mm);
+            push_point(out, *max_mm);
+        }
+        ReplayCommand::RemoveTrigger { id } => {
+            out.push(TAG_REMOVE_TRIGGER);
+            push_u64(out, *id);
+        }
+        ReplayCommand::ClearFields => {
+            out.push(TAG_CLEAR_FIELDS);
+        }
+        ReplayCommand::ClearJoints => {
+            out.push(TAG_CLEAR_JOINTS);
+        }
+        ReplayCommand::SetBounds { zone, bounds } => {
+            out.push(TAG_SET_BOUNDS);
+            push_u64(out, *zone);
+            out.push(u8::from(bounds.is_some()));
+            let (min_mm, max_mm) = bounds.unwrap_or(([0; 3], [0; 3]));
+            push_point(out, min_mm);
+            push_point(out, max_mm);
+        }
         ReplayCommand::Signal(text) => {
             out.push(TAG_SIGNAL);
             push_u32(out, text.len() as u32);
@@ -703,6 +1005,9 @@ fn decode_command(cursor: &mut Cursor<'_>, version: u32) -> Result<ReplayCommand
     if version < 9 && tag >= TAG_SET_WORLD_SLEEPING {
         return Err(ReplayError::UnknownCommandTag(tag));
     }
+    if version < 10 && tag >= TAG_SPAWN_CAPSULE {
+        return Err(ReplayError::UnknownCommandTag(tag));
+    }
     match tag {
         TAG_SPAWN_BOX => Ok(ReplayCommand::SpawnBox {
             zone: cursor.u64()?,
@@ -781,6 +1086,147 @@ fn decode_command(cursor: &mut Cursor<'_>, version: u32) -> Result<ReplayCommand
                 zone,
                 id,
                 friction_permille,
+            })
+        }
+        TAG_SPAWN_CAPSULE => Ok(ReplayCommand::SpawnCapsule {
+            zone: cursor.u64()?,
+            center_mm: cursor.point()?,
+            radius_mm: cursor.i64()?,
+            half_height_mm: cursor.i64()?,
+            velocity_mm_s: cursor.point()?,
+            mass: cursor.u32()?,
+            layer: cursor.u16()?,
+            mask: cursor.u16()?,
+            asset: cursor.u64()?,
+        }),
+        TAG_SET_BODY_FILTER => Ok(ReplayCommand::SetBodyFilter {
+            zone: cursor.u64()?,
+            body: cursor.u64()?,
+            layer: cursor.u16()?,
+            mask: cursor.u16()?,
+        }),
+        TAG_RESIZE_BODY_BOX => Ok(ReplayCommand::ResizeBodyBox {
+            zone: cursor.u64()?,
+            body: cursor.u64()?,
+            half_mm: cursor.point()?,
+        }),
+        TAG_RESIZE_BODY_CAPSULE => Ok(ReplayCommand::ResizeBodyCapsule {
+            zone: cursor.u64()?,
+            body: cursor.u64()?,
+            radius_mm: cursor.i64()?,
+            half_height_mm: cursor.i64()?,
+        }),
+        TAG_APPLY_BODY_IMPULSE => Ok(ReplayCommand::ApplyBodyImpulse {
+            zone: cursor.u64()?,
+            body: cursor.u64()?,
+            impulse_mass_mm_s: cursor.point()?,
+            offset_mm: cursor.point()?,
+        }),
+        TAG_APPLY_BODY_ANGULAR_IMPULSE => Ok(ReplayCommand::ApplyBodyAngularImpulse {
+            zone: cursor.u64()?,
+            body: cursor.u64()?,
+            torque_impulse: cursor.point()?,
+        }),
+        TAG_WAKE_ALL_BODIES => Ok(ReplayCommand::WakeAllBodies),
+        TAG_ADD_STATIC_CAPSULE => Ok(ReplayCommand::AddStaticCapsule {
+            zone: cursor.u64()?,
+            center_mm: cursor.point()?,
+            radius_mm: cursor.i64()?,
+            half_height_mm: cursor.i64()?,
+            layer: cursor.u16()?,
+            mask: cursor.u16()?,
+            asset: cursor.u64()?,
+        }),
+        TAG_MOVE_STATIC => Ok(ReplayCommand::MoveStatic {
+            zone: cursor.u64()?,
+            id: cursor.u64()?,
+            min_mm: cursor.point()?,
+            max_mm: cursor.point()?,
+        }),
+        TAG_SET_STATIC_FILTER => Ok(ReplayCommand::SetStaticFilter {
+            zone: cursor.u64()?,
+            id: cursor.u64()?,
+            layer: cursor.u16()?,
+            mask: cursor.u16()?,
+        }),
+        TAG_SET_STATIC_ASSET => Ok(ReplayCommand::SetStaticAsset {
+            zone: cursor.u64()?,
+            id: cursor.u64()?,
+            asset: cursor.u64()?,
+        }),
+        TAG_SET_STATIC_ROLLING_GRIP => {
+            let zone = cursor.u64()?;
+            let id = cursor.u64()?;
+            let grip_permille = cursor.u16()?;
+            if grip_permille > trit_world::MAX_BODY_FRICTION_PERMILLE {
+                return Err(ReplayError::InvalidStaticGrip(grip_permille));
+            }
+            Ok(ReplayCommand::SetStaticRollingGrip {
+                zone,
+                id,
+                grip_permille,
+            })
+        }
+        TAG_ADD_PLATFORM => Ok(ReplayCommand::AddPlatform {
+            zone: cursor.u64()?,
+            min_mm: cursor.point()?,
+            max_mm: cursor.point()?,
+            velocity_mm_s: cursor.point()?,
+            layer: cursor.u16()?,
+            mask: cursor.u16()?,
+        }),
+        TAG_ADD_CAPSULE_PLATFORM => Ok(ReplayCommand::AddCapsulePlatform {
+            zone: cursor.u64()?,
+            center_mm: cursor.point()?,
+            radius_mm: cursor.i64()?,
+            half_height_mm: cursor.i64()?,
+            velocity_mm_s: cursor.point()?,
+            layer: cursor.u16()?,
+            mask: cursor.u16()?,
+        }),
+        TAG_SET_PLATFORM_VELOCITY => Ok(ReplayCommand::SetPlatformVelocity {
+            id: cursor.u64()?,
+            velocity_mm_s: cursor.point()?,
+        }),
+        TAG_SET_PLATFORM_FRICTION => {
+            let id = cursor.u64()?;
+            let friction_permille = cursor.u16()?;
+            if friction_permille > trit_world::MAX_BODY_FRICTION_PERMILLE {
+                return Err(ReplayError::InvalidPlatformFriction(friction_permille));
+            }
+            Ok(ReplayCommand::SetPlatformFriction {
+                id,
+                friction_permille,
+            })
+        }
+        TAG_SET_PLATFORM_ROLLING_GRIP => {
+            let id = cursor.u64()?;
+            let grip_permille = cursor.u16()?;
+            if grip_permille > trit_world::MAX_BODY_FRICTION_PERMILLE {
+                return Err(ReplayError::InvalidPlatformGrip(grip_permille));
+            }
+            Ok(ReplayCommand::SetPlatformRollingGrip { id, grip_permille })
+        }
+        TAG_ADD_TRIGGER => Ok(ReplayCommand::AddTrigger {
+            zone: cursor.u64()?,
+            min_mm: cursor.point()?,
+            max_mm: cursor.point()?,
+        }),
+        TAG_REMOVE_TRIGGER => Ok(ReplayCommand::RemoveTrigger { id: cursor.u64()? }),
+        TAG_CLEAR_FIELDS => Ok(ReplayCommand::ClearFields),
+        TAG_CLEAR_JOINTS => Ok(ReplayCommand::ClearJoints),
+        TAG_SET_BOUNDS => {
+            let zone = cursor.u64()?;
+            let has_bounds = match cursor.u8()? {
+                0 => false,
+                1 => true,
+                other => return Err(ReplayError::InvalidBoundsFlag(other)),
+            };
+            let min_mm = cursor.point()?;
+            let max_mm = cursor.point()?;
+            Ok(ReplayCommand::SetBounds {
+                zone,
+                bounds: has_bounds.then_some((min_mm, max_mm)),
             })
         }
         TAG_ADD_STATIC => Ok(ReplayCommand::AddStatic {

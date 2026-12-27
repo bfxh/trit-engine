@@ -186,6 +186,7 @@ fn recorded_world_replays_clean_and_reproduces_scene_text_every_frame() {
             statics_added: 1,
             fields_added: 0,
             joints_added: 0,
+            triggers_added: 0,
             changed: 6,
             signals: 3,
         }
@@ -408,6 +409,7 @@ fn mod_commands_convert_and_drive_a_recorded_replay() {
             statics_added: 0,
             fields_added: 0,
             joints_added: 0,
+            triggers_added: 0,
             changed: 4, // teleport, set_velocity, set_velocity, despawn
             signals: 1,
         }
@@ -724,6 +726,7 @@ fn play_with_hook_injection_reports_divergence_and_stops() {
             statics_added: 1,
             fields_added: 0,
             joints_added: 0,
+            triggers_added: 0,
             changed: 2,
             signals: 2,
         }
@@ -867,7 +870,7 @@ fn replay_seed_carries_force_fields_through_recording_and_playback() {
     assert_ne!(text0, text1, "the fields actually move the body");
     let replay = recorder.finish();
 
-    assert!(replay.initial_text().starts_with("trit-world 19\n"));
+    assert!(replay.initial_text().starts_with("trit-world 20\n"));
     assert!(
         replay
             .initial_text()
@@ -1006,6 +1009,7 @@ fn field_commands_add_set_and_remove_fields_during_replay() {
             statics_added: 0,
             fields_added: 2,
             joints_added: 0,
+            triggers_added: 0,
             changed: 2, // set_field, remove_field
             signals: 0,
         }
@@ -1108,6 +1112,7 @@ fn joint_commands_add_set_and_remove_joints_during_replay() {
             statics_added: 0,
             fields_added: 0,
             joints_added: 1,
+            triggers_added: 0,
             changed: 2, // set_joint, remove_joint
             signals: 0,
         }
@@ -1230,6 +1235,7 @@ fn joint_settings_commands_record_and_replay_cleanly() {
             statics_added: 0,
             fields_added: 0,
             joints_added: 2,
+            triggers_added: 0,
             changed: 4, // two SetVelocity, two SetJointSettings
             signals: 0,
         }
@@ -1343,6 +1349,7 @@ fn sleep_and_static_friction_commands_record_and_replay_cleanly() {
             statics_added: 1,
             fields_added: 0,
             joints_added: 0,
+            triggers_added: 0,
             changed: 3, // sleep enable, static friction, body sleep
             signals: 0,
         }
@@ -1352,4 +1359,50 @@ fn sleep_and_static_friction_commands_record_and_replay_cleanly() {
     assert!(texts[0].contains("grip:1000 friction:250"), "{}", texts[0]);
     assert!(texts[1].contains("asleep 1 1\n"), "{}", texts[1]);
     assert!(texts[1].contains("grip:1000 friction:250"), "{}", texts[1]);
+}
+
+#[test]
+fn solver_configuration_and_trigger_effects_survive_replay_roundtrip() {
+    let mut world = World::new(2_000)
+        .with_push_passes(3)
+        .with_swept(false)
+        .with_sweep_passes(2)
+        .with_impulses(false)
+        .with_max_slides(7)
+        .with_contacts(true);
+    world.zone_mut(1);
+    let mut recorder = ReplayRecorder::new(&world, DT).unwrap();
+    recorder
+        .step(
+            &mut world,
+            &[ReplayCommand::AddTrigger {
+                zone: 1,
+                min_mm: [-100, -100, -100],
+                max_mm: [100, 100, 100],
+            }],
+        )
+        .unwrap();
+    let replay = recorder.finish();
+    let mut decoded = Replay::from_bytes(&replay.to_bytes()).unwrap();
+
+    let mut observed = None;
+    let report = decoded
+        .play_with(|_, world| {
+            if observed.is_none() {
+                let sim = world.sim();
+                observed = Some((
+                    sim.push_passes(),
+                    sim.swept(),
+                    sim.sweep_passes(),
+                    sim.impulses(),
+                    sim.max_slides(),
+                    sim.contacts_enabled(),
+                ));
+            }
+        })
+        .unwrap();
+    assert_eq!(observed, Some((3, false, 2, false, 7, true)));
+    assert_eq!(report.effects.triggers_added, 1);
+    assert_eq!(report.final_digest, digest_world(&world));
+    assert!(decoded.to_bytes() == replay.to_bytes());
 }

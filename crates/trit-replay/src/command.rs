@@ -15,7 +15,9 @@
 //! Empty zones survive `World::to_scene_text`, so a replay rebuilt from the initial
 //! text has the same zones as the recorded world.
 
-use trit_world::{Aabb, Body, FieldSpec, JointKind, World, WorldJointSettings, LAYER_DEFAULT};
+use trit_world::{
+    Aabb, Body, Capsule, FieldSpec, JointKind, World, WorldJointSettings, LAYER_DEFAULT,
+};
 
 use crate::error::ReplayError;
 use crate::MAX_SIGNAL_BYTES;
@@ -163,6 +165,226 @@ pub enum ReplayCommand {
         /// New friction coefficient per mille (`0..=1000`).
         friction_permille: u16,
     },
+    /// Spawn a vertical capsule body in an existing zone.
+    ///
+    /// Mirrors `spawn_capsule_filtered_asset`: `center_mm` is the capsule
+    /// centre, `radius_mm > 0`, `half_height_mm >= 0` is the cylindrical half
+    /// length, and the envelope `center ± (r, r + h, r)` must be checked and
+    /// within the broad-phase cell budget.
+    SpawnCapsule {
+        /// Target zone; must exist and be non-zero.
+        zone: u64,
+        /// Capsule centre in millimetres.
+        center_mm: [i64; 3],
+        /// Hemisphere radius in millimetres; must be positive.
+        radius_mm: i64,
+        /// Cylindrical half height in millimetres; must be non-negative.
+        half_height_mm: i64,
+        /// Initial velocity in millimetres per second.
+        velocity_mm_s: [i64; 3],
+        /// Mass; `0` means immovable.
+        mass: u32,
+        /// Collision category bits.
+        layer: u16,
+        /// Collision mask bits.
+        mask: u16,
+        /// Package asset id; `0` selects the frame default.
+        asset: u64,
+    },
+    /// Replace an existing body's collision layer and mask.
+    SetBodyFilter {
+        /// Zone holding the body; must exist and be non-zero.
+        zone: u64,
+        /// Body id.
+        body: u64,
+        /// Collision category bits.
+        layer: u16,
+        /// Collision mask bits.
+        mask: u16,
+    },
+    /// Resize a body to a box while keeping the sole of its feet at the same
+    /// height (`set_body_half_keep_feet`). Non-negative extents only.
+    ResizeBodyBox {
+        /// Zone holding the body; must exist and be non-zero.
+        zone: u64,
+        /// Body id.
+        body: u64,
+        /// New box half extents in millimetres; each must be `>= 0`.
+        half_mm: [i64; 3],
+    },
+    /// Reshape a body into a vertical capsule while keeping its feet at the
+    /// same height (`set_body_capsule_keep_feet`).
+    ResizeBodyCapsule {
+        /// Zone holding the body; must exist and be non-zero.
+        zone: u64,
+        /// Body id.
+        body: u64,
+        /// Hemisphere radius in millimetres; must be positive.
+        radius_mm: i64,
+        /// Cylindrical half height in millimetres; must be non-negative.
+        half_height_mm: i64,
+    },
+    /// Apply a world-space linear impulse at an offset from the centre of mass
+    /// (`apply_body_impulse_at_point`); an off-centre kick also spins the body.
+    ApplyBodyImpulse {
+        /// Zone holding the body; must exist and be non-zero.
+        zone: u64,
+        /// Body id; must be dynamic (`mass > 0`).
+        body: u64,
+        /// Impulse `mass · mm / s`.
+        impulse_mass_mm_s: [i64; 3],
+        /// Offset from the body centre in millimetres.
+        offset_mm: [i64; 3],
+    },
+    /// Apply a pure world-space torque impulse (`apply_body_angular_impulse`).
+    ApplyBodyAngularImpulse {
+        /// Zone holding the body; must exist and be non-zero.
+        zone: u64,
+        /// Body id; must be dynamic (`mass > 0`).
+        body: u64,
+        /// Torque impulse `mass · mm² / s`.
+        torque_impulse: [i64; 3],
+    },
+    /// Wake every sleeping body and clear all sleep idle counters
+    /// (`World::wake_all`).
+    WakeAllBodies,
+    /// Add a vertical capsule static with a filter and asset id.
+    AddStaticCapsule {
+        /// Target zone; must exist and be non-zero.
+        zone: u64,
+        /// Capsule centre in millimetres.
+        center_mm: [i64; 3],
+        /// Hemisphere radius in millimetres; must be positive.
+        radius_mm: i64,
+        /// Cylindrical half height in millimetres; must be non-negative.
+        half_height_mm: i64,
+        /// Collision category bits.
+        layer: u16,
+        /// Collision mask bits.
+        mask: u16,
+        /// Package asset id; `0` selects the frame default.
+        asset: u64,
+    },
+    /// Move or resize an existing static (`World::move_static`); a capsule
+    /// static may only be translated.
+    MoveStatic {
+        /// Zone holding the static; must exist and be non-zero.
+        zone: u64,
+        /// Static id.
+        id: u64,
+        /// New lower corner in millimetres.
+        min_mm: [i64; 3],
+        /// New upper corner in millimetres.
+        max_mm: [i64; 3],
+    },
+    /// Replace an existing static's collision layer and mask.
+    SetStaticFilter {
+        /// Zone holding the static; must exist and be non-zero.
+        zone: u64,
+        /// Static id.
+        id: u64,
+        /// Collision category bits.
+        layer: u16,
+        /// Collision mask bits.
+        mask: u16,
+    },
+    /// Replace an existing static's package asset id (`0` clears it).
+    SetStaticAsset {
+        /// Zone holding the static; must exist and be non-zero.
+        zone: u64,
+        /// Static id.
+        id: u64,
+        /// Package asset id; `0` clears it.
+        asset: u64,
+    },
+    /// Replace a static's rolling grip in per mille (`0..=1000`).
+    SetStaticRollingGrip {
+        /// Zone holding the static; must exist and be non-zero.
+        zone: u64,
+        /// Static id.
+        id: u64,
+        /// Rolling grip coefficient per mille.
+        grip_permille: u16,
+    },
+    /// Add a moving box platform (`World::add_platform`). The returned id is
+    /// the static id, usable by `SetPlatform*` and `RemoveStatic`.
+    AddPlatform {
+        /// Target zone; must exist and be non-zero.
+        zone: u64,
+        /// Lower corner in millimetres.
+        min_mm: [i64; 3],
+        /// Upper corner in millimetres.
+        max_mm: [i64; 3],
+        /// Platform velocity in millimetres per second.
+        velocity_mm_s: [i64; 3],
+        /// Collision category bits.
+        layer: u16,
+        /// Collision mask bits.
+        mask: u16,
+    },
+    /// Add a moving vertical capsule platform (`World::add_capsule_platform`).
+    AddCapsulePlatform {
+        /// Target zone; must exist and be non-zero.
+        zone: u64,
+        /// Capsule centre in millimetres.
+        center_mm: [i64; 3],
+        /// Hemisphere radius in millimetres; must be positive.
+        radius_mm: i64,
+        /// Cylindrical half height in millimetres; must be non-negative.
+        half_height_mm: i64,
+        /// Platform velocity in millimetres per second.
+        velocity_mm_s: [i64; 3],
+        /// Collision category bits.
+        layer: u16,
+        /// Collision mask bits.
+        mask: u16,
+    },
+    /// Replace a platform's velocity.
+    SetPlatformVelocity {
+        /// Platform (static) id; must be a platform.
+        id: u64,
+        /// New velocity in millimetres per second.
+        velocity_mm_s: [i64; 3],
+    },
+    /// Replace a platform's sideways friction in per mille (`0..=1000`).
+    SetPlatformFriction {
+        /// Platform (static) id; must be a platform.
+        id: u64,
+        /// Sideways friction coefficient per mille.
+        friction_permille: u16,
+    },
+    /// Replace a platform's rolling grip in per mille (`0..=1000`).
+    SetPlatformRollingGrip {
+        /// Platform (static) id; must be a platform.
+        id: u64,
+        /// Rolling grip coefficient per mille.
+        grip_permille: u16,
+    },
+    /// Add an axis-aligned trigger volume to an existing zone.
+    AddTrigger {
+        /// Target zone; must exist and be non-zero.
+        zone: u64,
+        /// Lower corner in millimetres.
+        min_mm: [i64; 3],
+        /// Upper corner in millimetres.
+        max_mm: [i64; 3],
+    },
+    /// Remove an existing trigger by id.
+    RemoveTrigger {
+        /// Trigger id; must exist.
+        id: u64,
+    },
+    /// Remove every force field from every zone (`World::clear_fields`).
+    ClearFields,
+    /// Remove every joint from every zone (`World::clear_joints`).
+    ClearJoints,
+    /// Set or clear a zone's out-of-bounds volume (`World::set_bounds`).
+    SetBounds {
+        /// Target zone; must exist and be non-zero.
+        zone: u64,
+        /// `Some((min, max))` sets the volume; `None` clears it.
+        bounds: Option<([i64; 3], [i64; 3])>,
+    },
     /// Add an axis-aligned static box to an existing zone.
     AddStatic {
         /// Target zone; must exist and be non-zero.
@@ -305,7 +527,9 @@ pub enum ReplayEffect {
     Field(u64),
     /// A new joint was added with this id.
     Joint(u64),
-    /// An existing body, static or field was changed or removed.
+    /// A new trigger was added with this id.
+    Trigger(u64),
+    /// An existing body, static, field, joint, platform or trigger was changed or removed.
     Changed,
     /// A signal was emitted; the world was not changed.
     Signal(String),
@@ -513,6 +737,349 @@ pub fn apply_command(
                 })
             }
         }
+        ReplayCommand::SpawnCapsule {
+            zone,
+            center_mm,
+            radius_mm,
+            half_height_mm,
+            velocity_mm_s,
+            mass,
+            layer,
+            mask,
+            asset,
+        } => {
+            require_zone(world, *zone)?;
+            let (capsule, aabb) = checked_capsule(*center_mm, *radius_mm, *half_height_mm)?;
+            check_box_cells(&aabb, zone_cell_mm(world, *zone))?;
+            let id = world.spawn_capsule_filtered_asset(
+                *zone,
+                *center_mm,
+                capsule,
+                *velocity_mm_s,
+                *mass,
+                *layer,
+                *mask,
+                *asset,
+            );
+            Ok(ReplayEffect::Body(id))
+        }
+        ReplayCommand::SetBodyFilter {
+            zone,
+            body,
+            layer,
+            mask,
+        } => {
+            body_in_zone(world, *zone, *body)?;
+            if world.set_body_filter(*zone, *body, *layer, *mask) {
+                Ok(ReplayEffect::Changed)
+            } else {
+                Err(ReplayError::BodyNotFound {
+                    zone: *zone,
+                    body: *body,
+                })
+            }
+        }
+        ReplayCommand::ResizeBodyBox {
+            zone,
+            body,
+            half_mm,
+        } => {
+            let existing = body_in_zone(world, *zone, *body)?;
+            if half_mm.iter().any(|extent| *extent < 0) {
+                return Err(ReplayError::NegativeHalf(*half_mm));
+            }
+            let feet = existing.center_mm[1]
+                .checked_sub(existing.half_mm[1])
+                .ok_or(ReplayError::CoordinateOverflow { axis: 1 })?;
+            let center_y = feet
+                .checked_add(half_mm[1])
+                .ok_or(ReplayError::CoordinateOverflow { axis: 1 })?;
+            let center = [existing.center_mm[0], center_y, existing.center_mm[2]];
+            let aabb = checked_box(center, *half_mm)?;
+            check_box_cells(&aabb, zone_cell_mm(world, *zone))?;
+            if world.set_body_half_keep_feet(*zone, *body, *half_mm) {
+                Ok(ReplayEffect::Changed)
+            } else {
+                Err(ReplayError::BodyNotFound {
+                    zone: *zone,
+                    body: *body,
+                })
+            }
+        }
+        ReplayCommand::ResizeBodyCapsule {
+            zone,
+            body,
+            radius_mm,
+            half_height_mm,
+        } => {
+            let existing = body_in_zone(world, *zone, *body)?;
+            let (capsule, extents) = capsule_shape(*radius_mm, *half_height_mm)?;
+            let feet = existing.center_mm[1]
+                .checked_sub(existing.half_mm[1])
+                .ok_or(ReplayError::CoordinateOverflow { axis: 1 })?;
+            let center_y = feet
+                .checked_add(extents[1])
+                .ok_or(ReplayError::CoordinateOverflow { axis: 1 })?;
+            let center = [existing.center_mm[0], center_y, existing.center_mm[2]];
+            let aabb = checked_box(center, extents)?;
+            check_box_cells(&aabb, zone_cell_mm(world, *zone))?;
+            if world.set_body_capsule_keep_feet(*zone, *body, capsule) {
+                Ok(ReplayEffect::Changed)
+            } else {
+                Err(ReplayError::BodyNotFound {
+                    zone: *zone,
+                    body: *body,
+                })
+            }
+        }
+        ReplayCommand::ApplyBodyImpulse {
+            zone,
+            body,
+            impulse_mass_mm_s,
+            offset_mm,
+        } => {
+            let existing = body_in_zone(world, *zone, *body)?;
+            if existing.mass == 0 {
+                return Err(ReplayError::ImmobileBody {
+                    zone: *zone,
+                    body: *body,
+                });
+            }
+            if world.apply_body_impulse_at_point(*zone, *body, *impulse_mass_mm_s, *offset_mm) {
+                Ok(ReplayEffect::Changed)
+            } else {
+                Err(ReplayError::BodyNotFound {
+                    zone: *zone,
+                    body: *body,
+                })
+            }
+        }
+        ReplayCommand::ApplyBodyAngularImpulse {
+            zone,
+            body,
+            torque_impulse,
+        } => {
+            let existing = body_in_zone(world, *zone, *body)?;
+            if existing.mass == 0 {
+                return Err(ReplayError::ImmobileBody {
+                    zone: *zone,
+                    body: *body,
+                });
+            }
+            if world.apply_body_angular_impulse(*zone, *body, *torque_impulse) {
+                Ok(ReplayEffect::Changed)
+            } else {
+                Err(ReplayError::BodyNotFound {
+                    zone: *zone,
+                    body: *body,
+                })
+            }
+        }
+        ReplayCommand::WakeAllBodies => {
+            world.wake_all();
+            Ok(ReplayEffect::Changed)
+        }
+        ReplayCommand::AddStaticCapsule {
+            zone,
+            center_mm,
+            radius_mm,
+            half_height_mm,
+            layer,
+            mask,
+            asset,
+        } => {
+            require_zone(world, *zone)?;
+            let (capsule, aabb) = checked_capsule(*center_mm, *radius_mm, *half_height_mm)?;
+            check_box_cells(&aabb, zone_cell_mm(world, *zone))?;
+            let id = world.add_static_capsule_filtered_asset(
+                *zone, *center_mm, capsule, *layer, *mask, *asset,
+            );
+            Ok(ReplayEffect::Static(id))
+        }
+        ReplayCommand::MoveStatic {
+            zone,
+            id,
+            min_mm,
+            max_mm,
+        } => {
+            require_zone(world, *zone)?;
+            let existing = world
+                .zone(*zone)
+                .and_then(|zone_ref| zone_ref.statics().iter().find(|wall| wall.id() == *id))
+                .copied()
+                .ok_or(ReplayError::StaticNotFound {
+                    zone: *zone,
+                    id: *id,
+                })?;
+            let aabb = checked_static_bounds(*min_mm, *max_mm)?;
+            check_box_cells(&aabb, zone_cell_mm(world, *zone))?;
+            let old = existing.aabb();
+            if existing.shape().is_capsule() && (0..3).any(|axis| old.half(axis) != aabb.half(axis))
+            {
+                return Err(ReplayError::InvalidStaticResize);
+            }
+            if world.move_static(*zone, *id, aabb) {
+                Ok(ReplayEffect::Changed)
+            } else {
+                Err(ReplayError::StaticNotFound {
+                    zone: *zone,
+                    id: *id,
+                })
+            }
+        }
+        ReplayCommand::SetStaticFilter {
+            zone,
+            id,
+            layer,
+            mask,
+        } => {
+            static_exists(world, *zone, *id)?;
+            if world.set_static_filter(*zone, *id, *layer, *mask) {
+                Ok(ReplayEffect::Changed)
+            } else {
+                Err(ReplayError::StaticNotFound {
+                    zone: *zone,
+                    id: *id,
+                })
+            }
+        }
+        ReplayCommand::SetStaticAsset { zone, id, asset } => {
+            static_exists(world, *zone, *id)?;
+            if world.set_static_asset(*zone, *id, *asset) {
+                Ok(ReplayEffect::Changed)
+            } else {
+                Err(ReplayError::StaticNotFound {
+                    zone: *zone,
+                    id: *id,
+                })
+            }
+        }
+        ReplayCommand::SetStaticRollingGrip {
+            zone,
+            id,
+            grip_permille,
+        } => {
+            static_exists(world, *zone, *id)?;
+            if *grip_permille > trit_world::MAX_BODY_FRICTION_PERMILLE {
+                return Err(ReplayError::InvalidStaticGrip(*grip_permille));
+            }
+            if world.set_static_rolling_grip(*zone, *id, *grip_permille) {
+                Ok(ReplayEffect::Changed)
+            } else {
+                Err(ReplayError::StaticNotFound {
+                    zone: *zone,
+                    id: *id,
+                })
+            }
+        }
+        ReplayCommand::AddPlatform {
+            zone,
+            min_mm,
+            max_mm,
+            velocity_mm_s,
+            layer,
+            mask,
+        } => {
+            require_zone(world, *zone)?;
+            let aabb = checked_static_bounds(*min_mm, *max_mm)?;
+            check_box_cells(&aabb, zone_cell_mm(world, *zone))?;
+            let id = world.add_platform(*zone, aabb, *velocity_mm_s, *layer, *mask);
+            Ok(ReplayEffect::Static(id))
+        }
+        ReplayCommand::AddCapsulePlatform {
+            zone,
+            center_mm,
+            radius_mm,
+            half_height_mm,
+            velocity_mm_s,
+            layer,
+            mask,
+        } => {
+            require_zone(world, *zone)?;
+            let (capsule, aabb) = checked_capsule(*center_mm, *radius_mm, *half_height_mm)?;
+            check_box_cells(&aabb, zone_cell_mm(world, *zone))?;
+            let id = world.add_capsule_platform(
+                *zone,
+                *center_mm,
+                capsule,
+                *velocity_mm_s,
+                *layer,
+                *mask,
+            );
+            Ok(ReplayEffect::Static(id))
+        }
+        ReplayCommand::SetPlatformVelocity { id, velocity_mm_s } => {
+            platform_exists(world, *id)?;
+            if world.set_platform_velocity(*id, *velocity_mm_s) {
+                Ok(ReplayEffect::Changed)
+            } else {
+                Err(ReplayError::PlatformNotFound(*id))
+            }
+        }
+        ReplayCommand::SetPlatformFriction {
+            id,
+            friction_permille,
+        } => {
+            platform_exists(world, *id)?;
+            if *friction_permille > trit_world::MAX_BODY_FRICTION_PERMILLE {
+                return Err(ReplayError::InvalidPlatformFriction(*friction_permille));
+            }
+            if world.set_platform_friction(*id, *friction_permille) {
+                Ok(ReplayEffect::Changed)
+            } else {
+                Err(ReplayError::PlatformNotFound(*id))
+            }
+        }
+        ReplayCommand::SetPlatformRollingGrip { id, grip_permille } => {
+            platform_exists(world, *id)?;
+            if *grip_permille > trit_world::MAX_BODY_FRICTION_PERMILLE {
+                return Err(ReplayError::InvalidPlatformGrip(*grip_permille));
+            }
+            if world.set_platform_rolling_grip(*id, *grip_permille) {
+                Ok(ReplayEffect::Changed)
+            } else {
+                Err(ReplayError::PlatformNotFound(*id))
+            }
+        }
+        ReplayCommand::AddTrigger {
+            zone,
+            min_mm,
+            max_mm,
+        } => {
+            require_zone(world, *zone)?;
+            let aabb = checked_static_bounds(*min_mm, *max_mm)?;
+            let id = world.add_trigger(*zone, aabb);
+            Ok(ReplayEffect::Trigger(id))
+        }
+        ReplayCommand::RemoveTrigger { id } => {
+            if world.trigger(*id).is_none() {
+                return Err(ReplayError::TriggerNotFound(*id));
+            }
+            if world.remove_trigger(*id) {
+                Ok(ReplayEffect::Changed)
+            } else {
+                Err(ReplayError::TriggerNotFound(*id))
+            }
+        }
+        ReplayCommand::ClearFields => {
+            world.clear_fields();
+            Ok(ReplayEffect::Changed)
+        }
+        ReplayCommand::ClearJoints => {
+            world.clear_joints();
+            Ok(ReplayEffect::Changed)
+        }
+        ReplayCommand::SetBounds { zone, bounds } => {
+            require_zone(world, *zone)?;
+            match bounds {
+                Some((min_mm, max_mm)) => {
+                    let aabb = checked_static_bounds(*min_mm, *max_mm)?;
+                    world.set_bounds(*zone, Some(aabb));
+                }
+                None => world.set_bounds(*zone, None),
+            }
+            Ok(ReplayEffect::Changed)
+        }
         ReplayCommand::AddStatic {
             zone,
             min_mm,
@@ -662,6 +1229,57 @@ fn joint_exists(world: &World, id: u64) -> Result<(), ReplayError> {
         Ok(())
     } else {
         Err(ReplayError::JointNotFound { id })
+    }
+}
+
+/// A capsule from raw parts: positive radius, non-negative half height and a
+/// checked vertical envelope half-extent `[r, r + h, r]`.
+fn capsule_shape(radius_mm: i64, half_height_mm: i64) -> Result<(Capsule, [i64; 3]), ReplayError> {
+    if radius_mm <= 0 || half_height_mm < 0 {
+        return Err(ReplayError::InvalidCapsuleShape);
+    }
+    let vertical = radius_mm
+        .checked_add(half_height_mm)
+        .ok_or(ReplayError::CoordinateOverflow { axis: 1 })?;
+    Ok((
+        Capsule {
+            radius_mm,
+            half_height_mm,
+        },
+        [radius_mm, vertical, radius_mm],
+    ))
+}
+
+/// A capsule and its checked `center ± envelope` box.
+fn checked_capsule(
+    center_mm: [i64; 3],
+    radius_mm: i64,
+    half_height_mm: i64,
+) -> Result<(Capsule, Aabb), ReplayError> {
+    let (capsule, extents) = capsule_shape(radius_mm, half_height_mm)?;
+    let aabb = checked_box(center_mm, extents)?;
+    Ok((capsule, aabb))
+}
+
+/// Reject a static that does not exist in `zone`.
+fn static_exists(world: &World, zone: u64, id: u64) -> Result<(), ReplayError> {
+    require_zone(world, zone)?;
+    let exists = world
+        .zone(zone)
+        .is_some_and(|zone_ref| zone_ref.statics().iter().any(|wall| wall.id() == id));
+    if exists {
+        Ok(())
+    } else {
+        Err(ReplayError::StaticNotFound { zone, id })
+    }
+}
+
+/// Reject an id that is not a moving platform.
+fn platform_exists(world: &World, id: u64) -> Result<(), ReplayError> {
+    if world.platform(id).is_some() {
+        Ok(())
+    } else {
+        Err(ReplayError::PlatformNotFound(id))
     }
 }
 

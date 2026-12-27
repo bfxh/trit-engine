@@ -68,6 +68,7 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
     let mut world_joints: Vec<(usize, crate::WorldJoint, bool)> = Vec::new();
     let mut platforms: Vec<(usize, Platform)> = Vec::new();
     let mut sleep_enabled = false;
+    let mut solver_seen = false;
     let mut sleep_enabled_seen = false;
     let mut sleeping_ids = HashSet::new();
     let mut sleeping_entries: Vec<(usize, u64, u64)> = Vec::new();
@@ -78,6 +79,46 @@ pub(super) fn parse_world(reader: &mut Reader<'_>, start: usize) -> Result<World
             .ok_or_else(|| parse_error(line, "missing `end`"))?;
         let fields = tokens(text);
         match fields[0] {
+            "solver" => {
+                expect(&fields, 7, line)?;
+                if solver_seen {
+                    return Err(parse_error(line, "duplicate `solver` record"));
+                }
+                let byte = |index: usize| -> Result<u8, SceneError> {
+                    let value = u64_at(&fields, index, line, "solver option")?;
+                    u8::try_from(value).map_err(|_| {
+                        parse_error(line, format!("solver option `{value}` exceeds 255"))
+                    })
+                };
+                let flag = |index: usize, name: &str| -> Result<bool, SceneError> {
+                    match fields[index] {
+                        "0" => Ok(false),
+                        "1" => Ok(true),
+                        other => Err(parse_error(
+                            line,
+                            format!("`{name}` must be 0 or 1, found `{other}`"),
+                        )),
+                    }
+                };
+                let push_passes = byte(1)?;
+                let swept = flag(2, "swept")?;
+                let sweep_passes = byte(3)?;
+                let impulses = flag(4, "impulses")?;
+                let max_slides = byte(5)?;
+                let contacts = flag(6, "contacts")?;
+                if max_slides == 0 {
+                    return Err(parse_error(line, "`max_slides` must be at least 1"));
+                }
+                world.sim = world
+                    .sim
+                    .with_push_passes(push_passes)
+                    .with_swept(swept)
+                    .with_sweep_passes(sweep_passes)
+                    .with_impulses(impulses)
+                    .with_max_slides(max_slides)
+                    .with_contacts(contacts);
+                solver_seen = true;
+            }
             "sleep_enabled" => {
                 expect(&fields, 2, line)?;
                 if sleep_enabled_seen {

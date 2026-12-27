@@ -1449,3 +1449,567 @@ fn static_friction_command_validates_static_and_domain() {
         |error| matches!(error, ReplayError::ZoneNotFound(0)),
     );
 }
+
+#[test]
+fn advanced_physics_commands_apply_and_report_effects() {
+    let mut world = world_with_zones();
+
+    // SpawnCapsule: vertical envelope is [r, r + h, r].
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SpawnCapsule {
+                zone: 1,
+                center_mm: [0, 100, 0],
+                radius_mm: 10,
+                half_height_mm: 20,
+                velocity_mm_s: [0, 0, 0],
+                mass: 5,
+                layer: 2,
+                mask: 0x00ff,
+                asset: 11,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Body(1)
+    );
+    {
+        let body = world.zone(1).unwrap().body(1).unwrap();
+        assert_eq!(body.center_mm, [0, 100, 0]);
+        assert_eq!(body.half_mm, [10, 30, 10]);
+        assert_eq!(body.layer, 2);
+        assert_eq!(body.mask, 0x00ff);
+        assert_eq!(body.asset, 11);
+        assert_eq!(body.mass, 5);
+    }
+
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetBodyFilter {
+                zone: 1,
+                body: 1,
+                layer: 7,
+                mask: 9,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_eq!(world.zone(1).unwrap().body(1).unwrap().layer, 7);
+    assert_eq!(world.zone(1).unwrap().body(1).unwrap().mask, 9);
+
+    // ResizeBodyBox keeps the feet at 70 mm: new half_y 15 -> center_y 85.
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::ResizeBodyBox {
+                zone: 1,
+                body: 1,
+                half_mm: [20, 15, 25],
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    {
+        let body = world.zone(1).unwrap().body(1).unwrap();
+        assert_eq!(body.center_mm, [0, 85, 0]);
+        assert_eq!(body.half_mm, [20, 15, 25]);
+    }
+
+    // ResizeBodyCapsule keeps the same 70 mm feet: r=10, h=30 -> half_y 40, center_y 110.
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::ResizeBodyCapsule {
+                zone: 1,
+                body: 1,
+                radius_mm: 10,
+                half_height_mm: 30,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    {
+        let body = world.zone(1).unwrap().body(1).unwrap();
+        assert_eq!(body.center_mm, [0, 110, 0]);
+        assert_eq!(body.half_mm, [10, 40, 10]);
+    }
+
+    // Impulse of 10 mass·(mm/s) on a 5 mass body adds 2 mm/s on x.
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::ApplyBodyImpulse {
+                zone: 1,
+                body: 1,
+                impulse_mass_mm_s: [10, 0, 0],
+                offset_mm: [0, 5, 0],
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_eq!(world.zone(1).unwrap().body(1).unwrap().velocity_mm_s[0], 2);
+
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::ApplyBodyAngularImpulse {
+                zone: 1,
+                body: 1,
+                torque_impulse: [0, 0, 100],
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_eq!(
+        apply_command(&mut world, &ReplayCommand::WakeAllBodies).unwrap(),
+        ReplayEffect::Changed
+    );
+
+    // Capsule static, then translate it and edit its filter, asset and rolling grip.
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::AddStaticCapsule {
+                zone: 1,
+                center_mm: [500, 100, 0],
+                radius_mm: 20,
+                half_height_mm: 30,
+                layer: 3,
+                mask: 0x0f0f,
+                asset: 12,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Static(1)
+    );
+    {
+        let wall = world
+            .zone(1)
+            .unwrap()
+            .statics()
+            .iter()
+            .find(|wall| wall.id() == 1)
+            .copied()
+            .unwrap();
+        assert!(wall.shape().is_capsule());
+        assert_eq!(wall.layer(), 3);
+        assert_eq!(wall.mask(), 0x0f0f);
+        assert_eq!(wall.aabb().min, [480, 50, -20]);
+        assert_eq!(wall.aabb().max, [520, 150, 20]);
+    }
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::MoveStatic {
+                zone: 1,
+                id: 1,
+                min_mm: [580, 50, -20],
+                max_mm: [620, 150, 20],
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_eq!(
+        world.zone(1).unwrap().statics()[0].aabb().min,
+        [580, 50, -20]
+    );
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetStaticFilter {
+                zone: 1,
+                id: 1,
+                layer: 7,
+                mask: 9,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_eq!(world.zone(1).unwrap().statics()[0].layer(), 7);
+    assert_eq!(world.zone(1).unwrap().statics()[0].mask(), 9);
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetStaticAsset {
+                zone: 1,
+                id: 1,
+                asset: 55,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_eq!(world.static_asset(1), Some(55));
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetStaticRollingGrip {
+                zone: 1,
+                id: 1,
+                grip_permille: 600,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_eq!(world.static_rolling_grip(1), Some(600));
+
+    // Box and capsule platforms with editable velocity, friction and grip.
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::AddPlatform {
+                zone: 1,
+                min_mm: [-500, 0, -500],
+                max_mm: [500, 40, 500],
+                velocity_mm_s: [100, 0, 0],
+                layer: 1,
+                mask: 0xffff,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Static(2)
+    );
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::AddCapsulePlatform {
+                zone: 1,
+                center_mm: [0, 500, 0],
+                radius_mm: 25,
+                half_height_mm: 50,
+                velocity_mm_s: [0, 50, 0],
+                layer: 1,
+                mask: 0xffff,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Static(3)
+    );
+    assert_eq!(world.platform(2).unwrap().velocity_mm_s, [100, 0, 0]);
+    assert_eq!(world.platform(3).unwrap().velocity_mm_s, [0, 50, 0]);
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetPlatformVelocity {
+                id: 2,
+                velocity_mm_s: [-20, 5, 0],
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_eq!(world.platform(2).unwrap().velocity_mm_s, [-20, 5, 0]);
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetPlatformFriction {
+                id: 2,
+                friction_permille: 350,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_eq!(world.platform(2).unwrap().friction_permille, 350);
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetPlatformRollingGrip {
+                id: 2,
+                grip_permille: 450,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_eq!(world.platform(2).unwrap().rolling_grip_permille, 450);
+
+    // Triggers add and remove with their own effect.
+    let trigger_effect = apply_command(
+        &mut world,
+        &ReplayCommand::AddTrigger {
+            zone: 1,
+            min_mm: [-50, -50, -50],
+            max_mm: [50, 50, 50],
+        },
+    )
+    .unwrap();
+    let ReplayEffect::Trigger(trigger_id) = trigger_effect else {
+        panic!("expected a trigger effect, got {trigger_effect:?}");
+    };
+    assert!(world.trigger(trigger_id).is_some());
+    assert_eq!(
+        apply_command(&mut world, &ReplayCommand::RemoveTrigger { id: trigger_id },).unwrap(),
+        ReplayEffect::Changed
+    );
+    assert!(world.trigger(trigger_id).is_none());
+
+    // Zone bounds can be installed and cleared.
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetBounds {
+                zone: 1,
+                bounds: Some(([-900, -100, -900], [900, 600, 900])),
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert_eq!(
+        world.bounds(1).map(|aabb| (aabb.min, aabb.max)),
+        Some(([-900, -100, -900], [900, 600, 900]))
+    );
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SetBounds {
+                zone: 1,
+                bounds: None,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Changed
+    );
+    assert!(world.bounds(1).is_none());
+}
+
+#[test]
+fn advanced_physics_command_errors_leave_the_world_unchanged() {
+    let mut world = world_with_zones();
+    assert_eq!(
+        apply_command(&mut world, &spawn_box(1, [0, 100, 0])).unwrap(),
+        ReplayEffect::Body(1)
+    );
+    assert_eq!(
+        apply_command(&mut world, &add_static(1)).unwrap(),
+        ReplayEffect::Static(1)
+    );
+
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SpawnCapsule {
+            zone: 1,
+            center_mm: [0, 100, 0],
+            radius_mm: 0,
+            half_height_mm: 10,
+            velocity_mm_s: [0; 3],
+            mass: 1,
+            layer: 1,
+            mask: u16::MAX,
+            asset: 0,
+        },
+        |error| matches!(error, ReplayError::InvalidCapsuleShape),
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SpawnCapsule {
+            zone: 1,
+            center_mm: [0, 100, 0],
+            radius_mm: 10,
+            half_height_mm: -1,
+            velocity_mm_s: [0; 3],
+            mass: 1,
+            layer: 1,
+            mask: u16::MAX,
+            asset: 0,
+        },
+        |error| matches!(error, ReplayError::InvalidCapsuleShape),
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::ResizeBodyBox {
+            zone: 1,
+            body: 1,
+            half_mm: [10, -1, 10],
+        },
+        |error| matches!(error, ReplayError::NegativeHalf([10, -1, 10])),
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetStaticRollingGrip {
+            zone: 1,
+            id: 1,
+            grip_permille: 1001,
+        },
+        |error| matches!(error, ReplayError::InvalidStaticGrip(1001)),
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetPlatformVelocity {
+            id: 99,
+            velocity_mm_s: [1, 0, 0],
+        },
+        |error| matches!(error, ReplayError::PlatformNotFound(99)),
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetPlatformFriction {
+            id: 99,
+            friction_permille: 1001,
+        },
+        |error| matches!(error, ReplayError::PlatformNotFound(99)),
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetPlatformRollingGrip {
+            id: 99,
+            grip_permille: 1001,
+        },
+        |error| matches!(error, ReplayError::PlatformNotFound(99)),
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::RemoveTrigger { id: 99 },
+        |error| matches!(error, ReplayError::TriggerNotFound(99)),
+    );
+
+    // A capsule static can be translated but not resized.
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::AddStaticCapsule {
+                zone: 1,
+                center_mm: [300, 100, 0],
+                radius_mm: 20,
+                half_height_mm: 30,
+                layer: 1,
+                mask: u16::MAX,
+                asset: 0,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Static(2)
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::MoveStatic {
+            zone: 1,
+            id: 2,
+            min_mm: [280, 40, -30],
+            max_mm: [320, 160, 30],
+        },
+        |error| matches!(error, ReplayError::InvalidStaticResize),
+    );
+
+    // Massless bodies refuse impulses.
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::SpawnCapsule {
+                zone: 1,
+                center_mm: [0, 300, 0],
+                radius_mm: 10,
+                half_height_mm: 10,
+                velocity_mm_s: [0; 3],
+                mass: 0,
+                layer: 1,
+                mask: u16::MAX,
+                asset: 0,
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Body(2)
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::ApplyBodyImpulse {
+            zone: 1,
+            body: 2,
+            impulse_mass_mm_s: [10, 0, 0],
+            offset_mm: [0; 3],
+        },
+        |error| matches!(error, ReplayError::ImmobileBody { zone: 1, body: 2 }),
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::ApplyBodyAngularImpulse {
+            zone: 1,
+            body: 2,
+            torque_impulse: [10, 0, 0],
+        },
+        |error| matches!(error, ReplayError::ImmobileBody { zone: 1, body: 2 }),
+    );
+    assert_err_unchanged(
+        &mut world,
+        &ReplayCommand::SetStaticAsset {
+            zone: 1,
+            id: 99,
+            asset: 5,
+        },
+        |error| matches!(error, ReplayError::StaticNotFound { zone: 1, id: 99 }),
+    );
+}
+
+#[test]
+fn clear_commands_empty_fields_and_joints_and_report_changes() {
+    let mut world = world_with_zones();
+    assert_eq!(
+        apply_command(&mut world, &spawn_box(1, [0, 100, 0])).unwrap(),
+        ReplayEffect::Body(1)
+    );
+    assert_eq!(
+        apply_command(&mut world, &spawn_box(1, [0, 300, 0])).unwrap(),
+        ReplayEffect::Body(2)
+    );
+    assert_eq!(
+        apply_command(
+            &mut world,
+            &ReplayCommand::AddField {
+                zone: 1,
+                spec: FieldSpec::new(FieldKind::BoxAccel {
+                    min_mm: [-100, 0, -100],
+                    max_mm: [100, 400, 100],
+                    accel_mm_s2: [0, -500, 0],
+                }),
+            },
+        )
+        .unwrap(),
+        ReplayEffect::Field(1)
+    );
+    assert_eq!(world.fields().len(), 1);
+    assert_eq!(
+        apply_command(&mut world, &ReplayCommand::ClearFields).unwrap(),
+        ReplayEffect::Changed
+    );
+    assert!(world.fields().is_empty());
+
+    let joint = apply_command(
+        &mut world,
+        &ReplayCommand::AddJoint {
+            zone: 1,
+            a: 1,
+            b: 2,
+            kind: JointKind::Distance {
+                anchor_a_mm: [0; 3],
+                anchor_b_mm: [0; 3],
+                rest_mm: 200,
+            },
+        },
+    )
+    .unwrap();
+    let ReplayEffect::Joint(joint_id) = joint else {
+        panic!("expected a joint effect, got {joint:?}");
+    };
+    assert_eq!(world.joints().len(), 1);
+    assert_eq!(
+        apply_command(&mut world, &ReplayCommand::ClearJoints).unwrap(),
+        ReplayEffect::Changed
+    );
+    assert!(world.joints().is_empty());
+    assert_eq!(
+        apply_command(&mut world, &ReplayCommand::RemoveJoint { id: joint_id },)
+            .unwrap_err()
+            .to_string(),
+        format!("joint {joint_id} does not exist")
+    );
+}
