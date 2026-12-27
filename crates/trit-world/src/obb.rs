@@ -3,7 +3,8 @@
 //! `trit-sim`'s swept slider works on axis-aligned envelopes. This module
 //! resolves the remaining oriented-box overlap in the world layer: SAT over
 //! the 15 face/edge axes in integer arithmetic (unit directions in
-//! millionths), with a single contact point and depth in millimetres. The
+//! millionths), with reference-face clipping for face contacts (up to four
+//! contact points) and a single point for edge contacts. The
 //! solver in `world_solver/solver_obb.rs` turns those contacts into position
 //! correction plus a normal impulse and angular impulse. An identity
 //! orientation gives exactly the old axis-aligned answer.
@@ -214,6 +215,427 @@ pub fn box_box_obb_contact(
     })
 }
 
+/// Up to four contact points sharing one SAT normal and penetration depth.
+///
+/// Face contacts come from clipping the incident face polygon against the four
+/// side planes of the reference face; edge contacts keep the single support
+/// midpoint. `points()` returns only the populated prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObbManifold {
+    /// Unit normal from A to B, scaled by 1_000_000.
+    pub normal_millionths: [i64; 3],
+    /// Penetration depth, rounded up to whole millimetres; zero means touch.
+    pub depth_mm: i64,
+    /// Contact points in zone millimetres; only `point_count` entries are used.
+    pub points: [[i64; 3]; 4],
+    /// Number of populated points (`1..=4`).
+    pub point_count: usize,
+}
+
+impl ObbManifold {
+    /// The populated contact points, in deterministic deepest-first order.
+    pub fn points(&self) -> &[[i64; 3]] {
+        &self.points[..self.point_count.min(4)]
+    }
+
+    fn single(normal_millionths: [i64; 3], depth_mm: i64, point_mm: [i64; 3]) -> Self {
+        Self {
+            normal_millionths,
+            depth_mm,
+            points: [point_mm, [0; 3], [0; 3], [0; 3]],
+            point_count: 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SatFeature {
+    FaceA(usize),
+    FaceB(usize),
+    Edge,
+}
+
+fn sub3(a: [i128; 3], b: [i128; 3]) -> [i128; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn scaled_point(point_mm: [i64; 3]) -> [i128; 3] {
+    [
+        point_mm[0] as i128 * MILLION,
+        point_mm[1] as i128 * MILLION,
+        point_mm[2] as i128 * MILLION,
+    ]
+}
+
+fn axis_offset(axes: &[[i128; 3]; 3], column: usize, amount_mm: i128) -> [i128; 3] {
+    [
+        axes[column][0] * amount_mm,
+        axes[column][1] * amount_mm,
+        axes[column][2] * amount_mm,
+    ]
+}
+
+fn round_scaled(value: i128) -> i64 {
+    let rounded = if value >= 0 {
+        (value + MILLION / 2) / MILLION
+    } else {
+        (value - MILLION / 2) / MILLION
+    };
+    rounded.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
+fn support_midpoint_mm(
+    a_center_mm: [i64; 3],
+    a_half_mm: [i64; 3],
+    axes_a: &[[i128; 3]; 3],
+    b_center_mm: [i64; 3],
+    b_half_mm: [i64; 3],
+    axes_b: &[[i128; 3]; 3],
+    normal: [i128; 3],
+) -> [i64; 3] {
+    let point_a = support_point(a_center_mm, a_half_mm, axes_a, normal);
+    let point_b = support_point(b_center_mm, b_half_mm, axes_b, neg3(normal));
+    [
+        ((point_a[0] + point_b[0]) / 2) as i64,
+        ((point_a[1] + point_b[1]) / 2) as i64,
+        ((point_a[2] + point_b[2]) / 2) as i64,
+    ]
+}
+
+/// Clip one convex polygon against the half-space
+/// `dot(point - plane_point, plane_normal) / 1e12 <= half_mm` (points and
+/// normals are both scaled by 1e6).
+fn clip_polygon_plane(
+    poly: Vec<[i128; 3]>,
+    plane_point: [i128; 3],
+    plane_normal: [i128; 3],
+    half_mm: i128,
+) -> Vec<[i128; 3]> {
+    if poly.is_empty() {
+        return poly;
+    }
+    // Points are millimetres scaled by 1e6; the normal is scaled by 1e6, so
+    // the dot product is millimetres scaled by 1e12.
+    let offset_scaled = half_mm * MILLION * MILLION;
+    let mut out = Vec::with_capacity(poly.len() + 1);
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        let da = dot3(sub3(a, plane_point), plane_normal) - offset_scaled;
+        let db = dot3(sub3(b, plane_point), plane_normal) - offset_scaled;
+        let inside_a = da <= 0;
+        let inside_b = db <= 0;
+        if inside_a {
+            out.push(a);
+        }
+        if inside_a != inside_b {
+            let denom = da - db;
+            if denom != 0 {
+                out.push([
+                    a[0] + (b[0] - a[0]) * da / denom,
+                    a[1] + (b[1] - a[1]) * da / denom,
+                    a[2] + (b[2] - a[2]) * da / denom,
+                ]);
+            }
+        }
+    }
+    out
+}
+
+/// Reference-face clipping for a face-axis contact. `normal` points from A to
+/// B; when `reference_is_b` the reference face belongs to B and its outward
+/// normal is `-normal`.
+#[allow(clippy::too_many_arguments)]
+fn face_manifold(
+    a_center_mm: [i64; 3],
+    axes_a: &[[i128; 3]; 3],
+    a_half_mm: [i64; 3],
+    b_center_mm: [i64; 3],
+    axes_b: &[[i128; 3]; 3],
+    b_half_mm: [i64; 3],
+    normal: [i128; 3],
+    reference_is_b: bool,
+    k: usize,
+    depth_mm: i64,
+) -> Option<ObbManifold> {
+    let (ref_center, ref_axes, ref_half, ref_normal, other_center, other_axes, other_half) =
+        if reference_is_b {
+            (
+                b_center_mm,
+                axes_b,
+                b_half_mm,
+                neg3(normal),
+                a_center_mm,
+                axes_a,
+                a_half_mm,
+            )
+        } else {
+            (
+                a_center_mm,
+                axes_a,
+                a_half_mm,
+                normal,
+                b_center_mm,
+                axes_b,
+                b_half_mm,
+            )
+        };
+
+    let sign = if dot3(ref_axes[k], ref_normal) >= 0 {
+        1
+    } else {
+        -1
+    };
+    let face_center = {
+        let base = scaled_point(ref_center);
+        let offset = axis_offset(ref_axes, k, sign * ref_half[k].max(0) as i128);
+        [
+            base[0] + offset[0],
+            base[1] + offset[1],
+            base[2] + offset[2],
+        ]
+    };
+
+    let u = (k + 1) % 3;
+    let v = (k + 2) % 3;
+    let side_u = ref_axes[u];
+    let side_v = ref_axes[v];
+
+    // Incident face on the other box: its face normal most anti-parallel to
+    // the reference outward normal.
+    let mut inc_k = 0usize;
+    let mut inc_abs = -1i128;
+    for (index, axis) in other_axes.iter().enumerate() {
+        let d = dot3(*axis, ref_normal).abs();
+        if d > inc_abs {
+            inc_abs = d;
+            inc_k = index;
+        }
+    }
+    let inc_sign = if dot3(other_axes[inc_k], ref_normal) > 0 {
+        -1
+    } else {
+        1
+    };
+    let inc_center = {
+        let base = scaled_point(other_center);
+        let offset = axis_offset(
+            other_axes,
+            inc_k,
+            inc_sign * other_half[inc_k].max(0) as i128,
+        );
+        [
+            base[0] + offset[0],
+            base[1] + offset[1],
+            base[2] + offset[2],
+        ]
+    };
+    let iu = (inc_k + 1) % 3;
+    let iv = (inc_k + 2) % 3;
+    let eu = axis_offset(other_axes, iu, other_half[iu].max(0) as i128);
+    let ev = axis_offset(other_axes, iv, other_half[iv].max(0) as i128);
+    let corner = |su: i128, sv: i128| {
+        [
+            inc_center[0] + eu[0] * su + ev[0] * sv,
+            inc_center[1] + eu[1] * su + ev[1] * sv,
+            inc_center[2] + eu[2] * su + ev[2] * sv,
+        ]
+    };
+    let mut poly = vec![corner(1, 1), corner(-1, 1), corner(-1, -1), corner(1, -1)];
+
+    let half_u = ref_half[u].max(0) as i128;
+    let half_v = ref_half[v].max(0) as i128;
+    poly = clip_polygon_plane(poly, face_center, side_u, half_u);
+    if poly.is_empty() {
+        return None;
+    }
+    poly = clip_polygon_plane(poly, face_center, neg3(side_u), half_u);
+    if poly.is_empty() {
+        return None;
+    }
+    poly = clip_polygon_plane(poly, face_center, side_v, half_v);
+    if poly.is_empty() {
+        return None;
+    }
+    poly = clip_polygon_plane(poly, face_center, neg3(side_v), half_v);
+    if poly.is_empty() {
+        return None;
+    }
+
+    let mut contacts: Vec<(i128, [i64; 3])> = Vec::new();
+    for point in poly {
+        // Negative separation means the incident vertex lies behind the
+        // reference face (penetrating); the dot product is mm * 1e12.
+        let separation = dot3(sub3(point, face_center), ref_normal);
+        if separation > 0 {
+            continue;
+        }
+        let point_mm = [
+            round_scaled(point[0]),
+            round_scaled(point[1]),
+            round_scaled(point[2]),
+        ];
+        if contacts.iter().any(|(_, existing)| *existing == point_mm) {
+            continue;
+        }
+        contacts.push((-separation, point_mm));
+    }
+    contacts.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    contacts.truncate(4);
+    if contacts.is_empty() {
+        return None;
+    }
+
+    let normal_millionths = [normal[0] as i64, normal[1] as i64, normal[2] as i64];
+    let mut manifold = ObbManifold::single(normal_millionths, depth_mm, contacts[0].1);
+    manifold.point_count = contacts.len();
+    for (slot, (_, point_mm)) in contacts.into_iter().enumerate() {
+        manifold.points[slot] = point_mm;
+    }
+    Some(manifold)
+}
+
+/// Integer SAT between two oriented boxes returning a contact manifold.
+///
+/// Face axes clip the incident face against the reference face sides, yielding
+/// up to four points; an edge axis returns the single support midpoint.
+pub fn box_box_obb_manifold(
+    a_center_mm: [i64; 3],
+    a_orientation_q30: [i32; 4],
+    a_half_mm: [i64; 3],
+    b_center_mm: [i64; 3],
+    b_orientation_q30: [i32; 4],
+    b_half_mm: [i64; 3],
+) -> Option<ObbManifold> {
+    let axes_a = axes_millionths(a_orientation_q30);
+    let axes_b = axes_millionths(b_orientation_q30);
+    let delta = [
+        b_center_mm[0] as i128 - a_center_mm[0] as i128,
+        b_center_mm[1] as i128 - a_center_mm[1] as i128,
+        b_center_mm[2] as i128 - a_center_mm[2] as i128,
+    ];
+    let mut best_overlap = i128::MAX;
+    let mut best_score = i128::MAX;
+    let mut best_normal = [0i128; 3];
+    let mut best_feature = SatFeature::FaceA(0);
+    let mut consider = |axis: [i128; 3], feature: SatFeature, edge: bool| -> bool {
+        let norm_sq = dot3(axis, axis);
+        if norm_sq <= 1_000_000 {
+            return true;
+        }
+        let normal = unit(axis);
+        if normal == [0; 3] {
+            return true;
+        }
+        let ra = support_radius(a_half_mm, &axes_a, normal);
+        let rb = support_radius(b_half_mm, &axes_b, normal);
+        let projection = dot3(delta, normal);
+        let overlap = ra + rb - projection.abs();
+        if overlap < 0 {
+            return false;
+        }
+        // Slightly prefer face axes on a tie so resting boxes keep a stable
+        // clipped face manifold instead of flipping to an edge axis.
+        let score = overlap + if edge { MILLION / 10 } else { 0 };
+        if score < best_score {
+            best_score = score;
+            best_overlap = overlap;
+            best_normal = if projection < 0 { neg3(normal) } else { normal };
+            best_feature = feature;
+        }
+        true
+    };
+    for (index, axis) in axes_a.iter().enumerate() {
+        if !consider(*axis, SatFeature::FaceA(index), false) {
+            return None;
+        }
+    }
+    for (index, axis) in axes_b.iter().enumerate() {
+        if !consider(*axis, SatFeature::FaceB(index), false) {
+            return None;
+        }
+    }
+    for &ea in &axes_a {
+        for &eb in &axes_b {
+            if !consider(cross3(ea, eb), SatFeature::Edge, true) {
+                return None;
+            }
+        }
+    }
+    let normal = best_normal;
+    if normal == [0; 3] {
+        return None;
+    }
+    let depth_mm = if best_overlap <= 0 {
+        0
+    } else {
+        ((best_overlap + MILLION - 1) / MILLION) as i64
+    };
+    let normal_millionths = [normal[0] as i64, normal[1] as i64, normal[2] as i64];
+    match best_feature {
+        SatFeature::Edge => {
+            let point_mm = support_midpoint_mm(
+                a_center_mm,
+                a_half_mm,
+                &axes_a,
+                b_center_mm,
+                b_half_mm,
+                &axes_b,
+                normal,
+            );
+            Some(ObbManifold::single(normal_millionths, depth_mm, point_mm))
+        }
+        SatFeature::FaceA(k) => face_manifold(
+            a_center_mm,
+            &axes_a,
+            a_half_mm,
+            b_center_mm,
+            &axes_b,
+            b_half_mm,
+            normal,
+            false,
+            k,
+            depth_mm,
+        )
+        .or_else(|| {
+            let point_mm = support_midpoint_mm(
+                a_center_mm,
+                a_half_mm,
+                &axes_a,
+                b_center_mm,
+                b_half_mm,
+                &axes_b,
+                normal,
+            );
+            Some(ObbManifold::single(normal_millionths, depth_mm, point_mm))
+        }),
+        SatFeature::FaceB(k) => face_manifold(
+            a_center_mm,
+            &axes_a,
+            a_half_mm,
+            b_center_mm,
+            &axes_b,
+            b_half_mm,
+            normal,
+            true,
+            k,
+            depth_mm,
+        )
+        .or_else(|| {
+            let point_mm = support_midpoint_mm(
+                a_center_mm,
+                a_half_mm,
+                &axes_a,
+                b_center_mm,
+                b_half_mm,
+                &axes_b,
+                normal,
+            );
+            Some(ObbManifold::single(normal_millionths, depth_mm, point_mm))
+        }),
+    }
+}
+
 /// One oriented box in the swept-SAT frame: centre, three unit world-space
 /// axis columns (derived from a Q30 orientation) and non-negative half extents.
 #[derive(Clone, Copy)]
@@ -362,8 +784,8 @@ pub(crate) fn swept_aabb_obb_toi(
     swept_obb_toi(a, b, delta, limit)
 }
 
-/// OBB contact between a box body and an axis-aligned static box.
-pub(crate) fn body_static_contact(body: &Body, wall: &StaticBox) -> Option<ObbContact> {
+/// OBB contact manifold between a box body and an axis-aligned static box.
+pub(crate) fn body_static_manifold(body: &Body, wall: &StaticBox) -> Option<ObbManifold> {
     if !matches!(body.shape, Shape::Box) || !matches!(wall.shape(), Shape::Box) {
         return None;
     }
@@ -376,7 +798,7 @@ pub(crate) fn body_static_contact(body: &Body, wall: &StaticBox) -> Option<ObbCo
         (max[1] - min[1]) / 2,
         (max[2] - min[2]) / 2,
     ];
-    box_box_obb_contact(
+    box_box_obb_manifold(
         center,
         IDENTITY_ORIENTATION_Q30,
         half,
@@ -386,12 +808,12 @@ pub(crate) fn body_static_contact(body: &Body, wall: &StaticBox) -> Option<ObbCo
     )
 }
 
-/// OBB contact between two box bodies.
-pub(crate) fn body_body_contact(a: &Body, b: &Body) -> Option<ObbContact> {
+/// OBB contact manifold between two box bodies.
+pub(crate) fn body_body_manifold(a: &Body, b: &Body) -> Option<ObbManifold> {
     if !matches!(a.shape, Shape::Box) || !matches!(b.shape, Shape::Box) {
         return None;
     }
-    box_box_obb_contact(
+    box_box_obb_manifold(
         a.center_mm,
         a.orientation_q30,
         a.half_mm,
@@ -484,6 +906,74 @@ mod tests {
             [1_000, 1_000, 1_000],
         )
         .is_none());
+    }
+
+    #[test]
+    fn face_face_manifold_has_four_clipped_corners() {
+        let manifold = box_box_obb_manifold(
+            [0, 0, 0],
+            IDENTITY_ORIENTATION_Q30,
+            [1_000, 1_000, 1_000],
+            [1_500, 0, 0],
+            IDENTITY_ORIENTATION_Q30,
+            [1_000, 1_000, 1_000],
+        )
+        .expect("overlapping upright boxes");
+        assert_eq!(manifold.normal_millionths, [1_000_000, 0, 0]);
+        assert_eq!(manifold.depth_mm, 500);
+        assert_eq!(manifold.point_count, 4);
+        let mut points: Vec<[i64; 3]> = manifold.points().to_vec();
+        points.sort();
+        assert_eq!(
+            points,
+            vec![
+                [500, -1_000, -1_000],
+                [500, -1_000, 1_000],
+                [500, 1_000, -1_000],
+                [500, 1_000, 1_000],
+            ]
+        );
+    }
+
+    #[test]
+    fn diagonal_face_overlap_clips_to_reference_face_sides() {
+        let manifold = box_box_obb_manifold(
+            [0, 0, 0],
+            IDENTITY_ORIENTATION_Q30,
+            [1_000, 1_000, 1_000],
+            [1_500, 1_500, 0],
+            IDENTITY_ORIENTATION_Q30,
+            [1_000, 1_000, 1_000],
+        )
+        .expect("overlapping diagonal faces");
+        assert_eq!(manifold.normal_millionths, [1_000_000, 0, 0]);
+        assert_eq!(manifold.depth_mm, 500);
+        assert_eq!(manifold.point_count, 4);
+        let mut ys: Vec<i64> = manifold.points().iter().map(|point| point[1]).collect();
+        ys.sort();
+        assert_eq!(ys, vec![500, 500, 1_000, 1_000]);
+        assert!(manifold.points().iter().all(|point| point[0] == 500));
+    }
+
+    #[test]
+    fn rotated_box_on_floor_gets_two_edge_contact_points() {
+        let manifold = box_box_obb_manifold(
+            [0, -250, 0],
+            IDENTITY_ORIENTATION_Q30,
+            [4_000, 250, 4_000],
+            [0, 150, 0],
+            turn_z_45(),
+            [200, 100, 100],
+        )
+        .expect("rotated box edge penetrates the floor");
+        assert_eq!(manifold.normal_millionths, [0, 1_000_000, 0]);
+        assert_eq!(manifold.depth_mm, 63);
+        assert_eq!(manifold.point_count, 2);
+        let points = manifold.points();
+        assert_eq!(points[0][0], points[1][0]);
+        assert_eq!(points[0][1], points[1][1]);
+        assert_eq!(points[0][2], -points[1][2]);
+        assert!(points[0][2] < 0 && points[1][2] > 0);
     }
 
     #[test]

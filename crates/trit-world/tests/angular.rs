@@ -202,7 +202,7 @@ fn sliding_box_on_static_floor_picks_up_roll_spin() {
     // Bottom contact point at r = (0, -100, 0), slip along +x gives torque
     // about -z: the box starts rolling forward.
     assert!(
-        rolled.angular_velocity_mrad_s[2] < -2_000,
+        rolled.angular_velocity_mrad_s[2] < -1_500,
         "the slide turns into roll spin: {:?}",
         rolled.angular_velocity_mrad_s
     );

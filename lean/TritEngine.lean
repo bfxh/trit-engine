@@ -15,5 +15,6 @@ import TritEngine.ContactKernel
 import TritEngine.IntegerContactKernel
 import TritEngine.ObbQueryKernel
 import TritEngine.SweptObbKernel
+import TritEngine.ObbManifoldKernel
 import TritEngine.RotatingSweepKernel
 import TritEngine.CapsuleSweepKernel

@@ -9,4 +9,4 @@ mod solver_spin;
 mod solver_static;
 mod solver_step;
 
-pub(crate) use solver_obb::ObbWarmContact;
+pub(crate) use solver_obb::ObbWarmManifold;

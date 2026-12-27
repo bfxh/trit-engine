@@ -145,7 +145,7 @@ pub struct World {
     /// Warm-start impulses for OBB contacts, keyed by `(zone, body_a, body_b)`
     /// (a static wall uses body id 0 for `a`). Runtime solver state only.
     pub(super) obb_warm:
-        std::collections::BTreeMap<(u64, u64, u64), crate::world_solver::ObbWarmContact>,
+        std::collections::BTreeMap<(u64, u64, u64), crate::world_solver::ObbWarmManifold>,
     /// Whether low-speed bodies are allowed to fall asleep (opt-in, off by default).
     pub(super) sleep_enabled: bool,
     /// Bodies currently asleep, keyed by `(zone, body_id)`. Runtime state only.

@@ -50,7 +50,7 @@ mod world_solver;
 mod world_statics;
 
 pub use level_pack::{Asset, LevelPack, PackError, PackMeta};
-pub use obb::{box_box_obb_contact, ObbContact};
+pub use obb::{box_box_obb_contact, box_box_obb_manifold, ObbContact, ObbManifold};
 pub use scene_file::{SceneError, SCENE_VERSION};
 
 pub use trit_sim::{interacts, Contact, ContactOther, StaticBody, StaticBox, LAYER_DEFAULT};

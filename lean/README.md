@@ -98,6 +98,10 @@
   - 未建模：trit-world 整数解缠的 `i128` 最近 `2π` 取整与半圈远离零 tie、限位方向 `Q30` 换算截断与 `i64` 饱和、`trit-physics` `f64` 位置修正系数（由 Rust 单测与跨层 parity 覆盖）。
 
 - 逐体摩擦配对组合内核（第 127 轮，`TritEngine/IntegerContactKernel.lean`，对应 `crates/trit-world/src/types.rs` 的 `combine_friction_permille` / `isqrt(a·b)`，静态墙按 500‰）：`combineFriction_le_max`（配对摩擦不超过两面中较抓的一侧）、`combineFriction_between_min_max`（配对摩擦在两面之间，混合不越界）、`combineFriction_mono_left` / `combineFriction_mono_right`（任一表面增大，配对摩擦不降，对应 OBB 摩擦锥随系数单调收紧）、`combineFriction_self` / `combineFriction_zero_left` / `combineFriction_zero_right`（相同表面保持系数，零摩擦一侧使配对无摩擦）、`combineFriction_full_static`（1000‰ 动体对 500‰ 静态墙混合为 707‰，与 OBB parity 实测一致）；`nat_sqrt_zero` 记录 `Nat.sqrt 0 = 0`。未建模：`i128` 乘法溢出（输入已夹在 `0..=1000`）、Rust `isqrt` 实现细节（由 Rust 单测断言）。
+- 参考面裁剪多点流形内核（第 128 轮，`TritEngine/ObbManifoldKernel.lean`，对应 `crates/trit-world/src/obb.rs::box_box_obb_manifold`）：
+  - 线段/平面交点参数：`clipT da db = da / (da − db)`，`clipSegment` 把入射边端点按该参数插值到平面 `n·x = c`；`clip_segment_on_plane` 证明交点投影恰好等于 `c`（Rust 侧随后才四舍五入到整毫米），`clip_segment_unique` 证明落在该平面上的插值参数唯一，等于 `clipT`；
+  - 跨界裁剪不越出边：`clip_t_bounds` 证明外端 `da > 0`、内端 `db ≤ 0` 时 `0 ≤ t ≤ 1`，裁剪点是入射面两端点的凸组合，逐条 reference-face 侧平面裁剪后多边形仍留在入射矩形内；
+  - 另含 `dotQ_qsmul` 线性辅助引理。未建模：整数裁剪坐标的取整、`10^12` 半空间比较缩放、排序去重与四点上限（由 Rust 单测与跨层 parity 覆盖）。
 - 以上定理都在各自文件末尾 `#print axioms` 自检，只依赖 `propext` / `Classical.choice` / `Quot.sound`（或零公理），没有 `sorry`。
 
 ## 未验证

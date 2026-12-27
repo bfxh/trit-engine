@@ -9,19 +9,21 @@
 //! the overlap along the normal by inverse-mass weights, builds one constraint
 //! row per contact with the point effective mass (linear + lever-arm angular
 //! term), and solves the rows iteratively with Coulomb friction on two tangent
-//! directions. The friction cone combines the two surfaces with
-//! `isqrt(fa · fb)` (a static wall uses the default 500‰), matching the
-//! `sqrt(fa · fb)` rule of `trit-physics`. Accumulated impulses warm-start the
-//! next tick's matching contacts. Upright box pairs are untouched: the AABB
-//! solver already solved them.
+//! directions. Face contacts carry up to four clipped contact points, so a
+//! resting face gets a stable multi-point support polygon instead of one
+//! corner; edge contacts keep a single point. The friction cone combines the
+//! two surfaces with `isqrt(fa · fb)` (a static wall uses the default 500‰),
+//! matching the `sqrt(fa · fb)` rule of `trit-physics`. Accumulated impulses
+//! warm-start the next tick's matching contact points. Upright box pairs are
+//! untouched: the AABB solver already solved them.
 
 use std::collections::BTreeMap;
 
 use super::*;
 use crate::joints::{isqrt, point_axis_inv_scaled, tangent_basis_q30};
 use crate::obb::{
-    axes_millionths, body_body_contact, body_static_contact, is_rotated, rotated_extents_mm,
-    ObbContact,
+    axes_millionths, body_body_manifold, body_static_manifold, is_rotated, rotated_extents_mm,
+    ObbManifold,
 };
 
 const MILLION: i128 = 1_000_000;
@@ -29,21 +31,32 @@ const Q30: i128 = 1 << 30;
 /// Scalar impulse fixed-point scale (`kg·mm/s × 1000`).
 const OBB_IMPULSE_SCALE: i128 = 1_000;
 /// Sequential-impulse velocity iterations per OBB contact.
-const OBB_VELOCITY_ITERATIONS: usize = 4;
+const OBB_VELOCITY_ITERATIONS: usize = 16;
 /// Warm-start cache reuse threshold: cached normal must stay within ~18° of
 /// the current contact normal (`dot >= 0.95` for unit vectors).
 const OBB_WARM_NORMAL_COS_PERCENT: i128 = 95;
+/// Maximum world-space distance (mm) for reusing a cached contact point.
+const OBB_WARM_POINT_MATCH_MM: i128 = 20;
 
-/// Warm-start impulses cached from the previous tick for one OBB contact key.
+/// One cached contact point inside an OBB pair's warm-start manifold.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ObbWarmContact {
-    normal_millionths: [i128; 3],
+    point_mm: [i64; 3],
     jn_scaled: i128,
     impulse_scaled: [i128; 3],
 }
 
+/// Warm-start impulses cached from the previous tick for one OBB pair
+/// (up to four face-clipped points). Runtime solver state only.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ObbWarmManifold {
+    normal_millionths: [i128; 3],
+    points: Vec<ObbWarmContact>,
+}
+
 struct ObbConstraint {
     key: (u64, u64, u64),
+    point_mm: [i64; 3],
     a: Option<usize>,
     b: usize,
     normal: [i128; 3],
@@ -242,6 +255,7 @@ fn build_constraint(
     };
     let mut constraint = ObbConstraint {
         key,
+        point_mm,
         a: static_body.map(|(index, _)| index),
         b: dynamic_body.0,
         normal,
@@ -257,32 +271,29 @@ fn build_constraint(
     };
 
     if let Some(cached) = warm {
-        let alignment = MILLION * MILLION * OBB_WARM_NORMAL_COS_PERCENT / 100;
-        if dot3(cached.normal_millionths, normal) >= alignment {
-            let jn = cached.jn_scaled.max(0);
-            let normal_part = scale_vec(normal, jn, MILLION);
-            let mut tangent_part = [
-                cached.impulse_scaled[0] - normal_part[0],
-                cached.impulse_scaled[1] - normal_part[1],
-                cached.impulse_scaled[2] - normal_part[2],
-            ];
-            let max_tangent = constraint.friction_permille * jn / 1_000;
-            let len = isqrt(dot3(tangent_part, tangent_part));
-            if len > max_tangent && len > 0 {
-                tangent_part = scale_vec(tangent_part, max_tangent, len);
-            }
-            let jt0 = dot3(tangent_part, tangents[0]) / MILLION;
-            let jt1 = dot3(tangent_part, tangents[1]) / MILLION;
-            constraint.jn = jn;
-            constraint.jt = [jt0, jt1];
-            let warm = [
-                normal_part[0] + tangents[0][0] * jt0 / MILLION + tangents[1][0] * jt1 / MILLION,
-                normal_part[1] + tangents[0][1] * jt0 / MILLION + tangents[1][1] * jt1 / MILLION,
-                normal_part[2] + tangents[0][2] * jt0 / MILLION + tangents[1][2] * jt1 / MILLION,
-            ];
-            if jn > 0 || jt0 != 0 || jt1 != 0 {
-                constraint.warm_impulse = warm;
-            }
+        let jn = cached.jn_scaled.max(0);
+        let normal_part = scale_vec(normal, jn, MILLION);
+        let mut tangent_part = [
+            cached.impulse_scaled[0] - normal_part[0],
+            cached.impulse_scaled[1] - normal_part[1],
+            cached.impulse_scaled[2] - normal_part[2],
+        ];
+        let max_tangent = constraint.friction_permille * jn / 1_000;
+        let len = isqrt(dot3(tangent_part, tangent_part));
+        if len > max_tangent && len > 0 {
+            tangent_part = scale_vec(tangent_part, max_tangent, len);
+        }
+        let jt0 = dot3(tangent_part, tangents[0]) / MILLION;
+        let jt1 = dot3(tangent_part, tangents[1]) / MILLION;
+        constraint.jn = jn;
+        constraint.jt = [jt0, jt1];
+        let warm = [
+            normal_part[0] + tangents[0][0] * jt0 / MILLION + tangents[1][0] * jt1 / MILLION,
+            normal_part[1] + tangents[0][1] * jt0 / MILLION + tangents[1][1] * jt1 / MILLION,
+            normal_part[2] + tangents[0][2] * jt0 / MILLION + tangents[1][2] * jt1 / MILLION,
+        ];
+        if jn > 0 || jt0 != 0 || jt1 != 0 {
+            constraint.warm_impulse = warm;
         }
     }
     Some(constraint)
@@ -331,44 +342,94 @@ fn apply_constraint_impulse(
     }
 }
 
-/// Position-project one contact, then build its scaled constraint row.
+/// Pick the nearest unused cached contact point for `point_mm` when the
+/// cached normal is still aligned with the current normal.
+fn matching_warm_point(
+    cached: Option<&ObbWarmManifold>,
+    normal: [i128; 3],
+    point_mm: [i64; 3],
+    used: &[bool; 4],
+) -> Option<(usize, ObbWarmContact)> {
+    let cached = cached?;
+    let alignment = MILLION * MILLION * OBB_WARM_NORMAL_COS_PERCENT / 100;
+    if dot3(cached.normal_millionths, normal) < alignment {
+        return None;
+    }
+    let max_sq = OBB_WARM_POINT_MATCH_MM * OBB_WARM_POINT_MATCH_MM;
+    let mut best: Option<(i128, usize, ObbWarmContact)> = None;
+    for (slot, candidate) in cached.points.iter().enumerate().take(4) {
+        if used.get(slot).copied().unwrap_or(false) {
+            continue;
+        }
+        let dx = point_mm[0] as i128 - candidate.point_mm[0] as i128;
+        let dy = point_mm[1] as i128 - candidate.point_mm[1] as i128;
+        let dz = point_mm[2] as i128 - candidate.point_mm[2] as i128;
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        if dist_sq > max_sq {
+            continue;
+        }
+        if best.is_none_or(|(best_sq, _, _)| dist_sq < best_sq) {
+            best = Some((dist_sq, slot, *candidate));
+        }
+    }
+    best.map(|(_, slot, contact)| (slot, contact))
+}
+
+/// Position-project one manifold once, then build one scaled constraint row
+/// per contact point (matching cached points to warm-start each row).
 #[allow(clippy::too_many_arguments)]
-fn project_and_add(
+fn project_and_add_manifold(
     key: (u64, u64, u64),
     static_body: Option<(usize, &mut Body)>,
     dynamic_body: (usize, &mut Body),
     force_pair_split: bool,
-    contact: ObbContact,
-    warm: Option<&ObbWarmContact>,
+    mut manifold: ObbManifold,
+    warm: Option<&ObbWarmManifold>,
     constraints: &mut Vec<ObbConstraint>,
     dirty: &mut [bool],
 ) {
-    let normal = contact.normal_millionths.map(i128::from);
-    let depth = i128::from(contact.depth_mm);
+    let normal = manifold.normal_millionths.map(i128::from);
+    let depth = i128::from(manifold.depth_mm);
+    let point_count = manifold.point_count.min(4);
     match static_body {
         None => {
             let (body_index, body) = dynamic_body;
-            if contact.depth_mm > 0 {
+            if manifold.depth_mm > 0 {
                 let shift = shift_along(normal, depth);
                 body.center_mm = add_shift(body.center_mm, shift);
+                for point in manifold.points.iter_mut().take(point_count) {
+                    *point = add_shift(*point, shift);
+                }
                 dirty[body_index] = true;
             }
-            if let Some(constraint) = build_constraint(
-                key,
-                None,
-                (body_index, body),
-                contact.point_mm,
-                contact.normal_millionths,
-                warm,
-            ) {
-                constraints.push(constraint);
+            let mut used = [false; 4];
+            for point_mm in manifold.points[..point_count].iter().copied() {
+                let cached = matching_warm_point(warm, normal, point_mm, &used);
+                let warm_point = if let Some((slot, contact)) = cached {
+                    if slot < 4 {
+                        used[slot] = true;
+                    }
+                    Some(contact)
+                } else {
+                    None
+                };
+                if let Some(constraint) = build_constraint(
+                    key,
+                    None,
+                    (body_index, body),
+                    point_mm,
+                    manifold.normal_millionths,
+                    warm_point.as_ref(),
+                ) {
+                    constraints.push(constraint);
+                }
             }
         }
         Some((a_index, a_body)) => {
             let (b_index, b_body) = dynamic_body;
             let mass_a = a_body.mass as i128;
             let mass_b = b_body.mass as i128;
-            if force_pair_split && contact.depth_mm > 0 && mass_a > 0 && mass_b > 0 {
+            if force_pair_split && manifold.depth_mm > 0 && mass_a > 0 && mass_b > 0 {
                 let inv_a = MILLION / mass_a;
                 let inv_b = MILLION / mass_b;
                 let some = inv_a + inv_b;
@@ -377,19 +438,35 @@ fn project_and_add(
                     let shift_b = depth - shift_a;
                     a_body.center_mm = sub_shift(a_body.center_mm, shift_along(normal, shift_a));
                     b_body.center_mm = add_shift(b_body.center_mm, shift_along(normal, shift_b));
+                    let interface_shift = shift_along(normal, (shift_b - shift_a) / 2);
+                    for point in manifold.points.iter_mut().take(point_count) {
+                        *point = add_shift(*point, interface_shift);
+                    }
                     dirty[a_index] = true;
                     dirty[b_index] = true;
                 }
             }
-            if let Some(constraint) = build_constraint(
-                key,
-                Some((a_index, a_body)),
-                (b_index, b_body),
-                contact.point_mm,
-                contact.normal_millionths,
-                warm,
-            ) {
-                constraints.push(constraint);
+            let mut used = [false; 4];
+            for point_mm in manifold.points[..point_count].iter().copied() {
+                let cached = matching_warm_point(warm, normal, point_mm, &used);
+                let warm_point = if let Some((slot, contact)) = cached {
+                    if slot < 4 {
+                        used[slot] = true;
+                    }
+                    Some(contact)
+                } else {
+                    None
+                };
+                if let Some(constraint) = build_constraint(
+                    key,
+                    Some((a_index, &*a_body)),
+                    (b_index, &*b_body),
+                    point_mm,
+                    manifold.normal_millionths,
+                    warm_point.as_ref(),
+                ) {
+                    constraints.push(constraint);
+                }
             }
         }
     }
@@ -415,7 +492,7 @@ impl World {
             omega: [i64; 3],
         }
         let prev_warm = std::mem::take(&mut self.obb_warm);
-        let mut next_warm: BTreeMap<(u64, u64, u64), ObbWarmContact> = BTreeMap::new();
+        let mut next_warm: BTreeMap<(u64, u64, u64), ObbWarmManifold> = BTreeMap::new();
         let mut updates: Vec<Update> = Vec::new();
         for zone in &self.zones {
             let mut local = zone.bodies.clone();
@@ -441,14 +518,14 @@ impl World {
                     {
                         continue;
                     }
-                    if let Some(contact) = body_static_contact(&*body_slot, wall) {
+                    if let Some(manifold) = body_static_manifold(&*body_slot, wall) {
                         let key = (zone.id, 0, body.id);
-                        project_and_add(
+                        project_and_add_manifold(
                             key,
                             None,
                             (index, &mut *body_slot),
                             false,
-                            contact,
+                            manifold,
                             prev_warm.get(&key),
                             &mut constraints,
                             &mut dirty,
@@ -490,17 +567,17 @@ impl World {
                     if !overlaps_aabb(local[i].center_mm, ext_a, local[j].center_mm, ext_b) {
                         continue;
                     }
-                    if let Some(contact) = body_body_contact(&local[i], &local[j]) {
+                    if let Some(manifold) = body_body_manifold(&local[i], &local[j]) {
                         let id_a = local[i].id;
                         let id_b = local[j].id;
                         let key = (zone.id, id_a.min(id_b), id_a.max(id_b));
                         let (left, right) = local.split_at_mut(j);
-                        project_and_add(
+                        project_and_add_manifold(
                             key,
                             Some((i, &mut left[i])),
                             (j, &mut right[0]),
                             true,
-                            contact,
+                            manifold,
                             prev_warm.get(&key),
                             &mut constraints,
                             &mut dirty,
@@ -582,6 +659,9 @@ impl World {
                 }
             }
             for constraint in &constraints {
+                if constraint.jn <= 0 && constraint.jt == [0; 2] {
+                    continue;
+                }
                 let normal_part = scale_vec(constraint.normal, constraint.jn, MILLION);
                 let t0_part = scale_vec(constraint.tangents[0], constraint.jt[0], MILLION);
                 let t1_part = scale_vec(constraint.tangents[1], constraint.jt[1], MILLION);
@@ -590,15 +670,18 @@ impl World {
                     normal_part[1] + t0_part[1] + t1_part[1],
                     normal_part[2] + t0_part[2] + t1_part[2],
                 ];
-                if constraint.jn > 0 || constraint.jt != [0; 2] {
-                    next_warm.insert(
-                        constraint.key,
-                        ObbWarmContact {
-                            normal_millionths: constraint.normal,
-                            jn_scaled: constraint.jn,
-                            impulse_scaled,
-                        },
-                    );
+                let entry = next_warm
+                    .entry(constraint.key)
+                    .or_insert_with(|| ObbWarmManifold {
+                        normal_millionths: constraint.normal,
+                        points: Vec::with_capacity(4),
+                    });
+                if entry.points.len() < 4 {
+                    entry.points.push(ObbWarmContact {
+                        point_mm: constraint.point_mm,
+                        jn_scaled: constraint.jn,
+                        impulse_scaled,
+                    });
                 }
             }
 
@@ -655,9 +738,13 @@ mod tests {
         assert!(world.teleport_body(1, id, [0, 150, 0]));
         world.tick(16_666_666);
         assert_eq!(world.obb_warm.len(), 1);
-        let first = *world.obb_warm.values().next().unwrap();
-        assert!(first.jn_scaled > 0);
-        assert_ne!(first.impulse_scaled, [0; 3]);
+        let first = world.obb_warm.values().next().unwrap();
+        assert!(!first.points.is_empty());
+        assert!(first.points.iter().any(|point| point.jn_scaled > 0));
+        assert!(first
+            .points
+            .iter()
+            .any(|point| point.impulse_scaled != [0; 3]));
 
         world.teleport_body(1, id, [0, 5_000, 0]);
         world.tick(16_666_666);
