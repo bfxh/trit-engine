@@ -14,7 +14,7 @@ use std::fmt;
 
 use trit_cloth::{ClothCollider, ClothError, ClothSystem};
 use trit_scene::Scene;
-use trit_world::{Shape, World, WorldSet};
+use trit_world::{Shape, World, WorldSet, IDENTITY_ORIENTATION_Q30};
 
 use crate::{Runtime, SceneId};
 
@@ -74,8 +74,24 @@ fn body_collider(body: &crate::Body) -> Option<ClothCollider> {
             capsule_collider(body.center_mm, capsule.radius_mm, capsule.half_height_mm)
         }
         Shape::Box => {
-            let aabb = body.broad_aabb();
-            box_collider(aabb.center(), [aabb.half(0), aabb.half(1), aabb.half(2)])
+            if body.orientation_q30 == IDENTITY_ORIENTATION_Q30 {
+                let aabb = body.broad_aabb();
+                box_collider(aabb.center(), [aabb.half(0), aabb.half(1), aabb.half(2)])
+            } else if body.half_mm.iter().all(|&half| half > 0) {
+                let collider = ClothCollider::Obb {
+                    center: mm_to_m(body.center_mm),
+                    half: mm_to_m(body.half_mm),
+                    orientation_q30: body.orientation_q30,
+                };
+                if collider.validate().is_ok() {
+                    Some(collider)
+                } else {
+                    let aabb = body.broad_aabb();
+                    box_collider(aabb.center(), [aabb.half(0), aabb.half(1), aabb.half(2)])
+                }
+            } else {
+                None
+            }
         }
     }
 }
@@ -85,14 +101,14 @@ fn body_collider(body: &crate::Body) -> Option<ClothCollider> {
 ///
 /// - Capsules and zero-length capsules (spheres) map exactly: vertical capsules
 ///   keep their segment endpoints and radius, spheres use their centre/radius.
-/// - Boxes use the axis-aligned envelope of their real shape (`broad_aabb`), so
-///   a rotated box conservatively covers its rotated volume instead of its
-///   unrotated half extents.
+/// - Axis-aligned boxes become `Box`. Rotated body boxes become exact `Obb`
+///   colliders carrying the body's Q30 orientation; static boxes use `Box`.
 /// - Degenerate solids (a zero half extent or non-positive radius) are skipped.
-///
-/// Output order is deterministic: all bodies in zone/body order, then all
-/// statics in zone/static order. The list is not stored in cloth checkpoints;
-/// runtime coupling recomputes it after each world tick.
+///   A body carrying an invalid orientation falls back to its axis-aligned
+///   `broad_aabb` envelope.
+/// - Output order is deterministic: all bodies in zone/body order, then all
+///   statics in zone/static order. The list is not stored in cloth checkpoints;
+///   runtime coupling recomputes it after each world tick.
 #[must_use]
 pub fn cloth_world_colliders(world: &World) -> Vec<ClothCollider> {
     let mut out = Vec::new();

@@ -877,7 +877,7 @@ fn bending(
 // Body (static collision mesh components)
 // ---------------------------------------------------------------------------
 
-struct BodyComponent {
+pub(crate) struct BodyComponent {
     verts: Vec<V3>,
     faces: Vec<[usize; 3]>,
     /// Optional analytic signed-distance shape (mesh fields are then ignored).
@@ -921,7 +921,7 @@ fn ray_hits_triangle(origin: V3, dir: V3, a: V3, b: V3, c: V3) -> bool {
 }
 
 impl BodyComponent {
-    fn from_mesh(verts: Vec<V3>, faces: Vec<[usize; 3]>) -> Self {
+    pub(crate) fn from_mesh(verts: Vec<V3>, faces: Vec<[usize; 3]>) -> Self {
         assert!(!verts.is_empty() && !faces.is_empty(), "empty mesh body");
         let closed = mesh_is_closed(&faces);
         Self {
@@ -939,7 +939,7 @@ impl BodyComponent {
         Self::from_mesh(verts, faces)
     }
 
-    fn from_sdf(shape: SdfShape) -> Self {
+    pub(crate) fn from_sdf(shape: SdfShape) -> Self {
         Self {
             verts: Vec::new(),
             faces: Vec::new(),
@@ -2141,12 +2141,9 @@ pub(crate) fn empty_body() -> Body {
     }
 }
 
-/// Builds a collision body from analytic SDF shapes exposed through the public
-/// cloth API.
-pub(crate) fn body_from_sdf_shapes(shapes: Vec<SdfShape>) -> Body {
-    Body {
-        components: shapes.into_iter().map(BodyComponent::from_sdf).collect(),
-    }
+/// Builds a collision body from prepared SDF or triangle-mesh components.
+pub(crate) fn body_from_components(components: Vec<BodyComponent>) -> Body {
+    Body { components }
 }
 
 #[derive(Clone, Debug)]

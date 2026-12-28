@@ -281,6 +281,93 @@ fn box_collider(center_mm: [i64; 3], half_mm: [i64; 3]) -> ComponentValue {
     ComponentValue::Map(map)
 }
 
+fn obb_collider(center_mm: [i64; 3], half_mm: [i64; 3], q30: [i64; 4]) -> ComponentValue {
+    let mut map = BTreeMap::new();
+    map.insert("kind".to_owned(), ComponentValue::Text("obb".to_owned()));
+    map.insert("center_mm".to_owned(), ComponentValue::Vec3i(center_mm));
+    map.insert("half_mm".to_owned(), ComponentValue::Vec3i(half_mm));
+    map.insert(
+        "orientation_q30".to_owned(),
+        ComponentValue::List(q30.into_iter().map(ComponentValue::Int).collect()),
+    );
+    ComponentValue::Map(map)
+}
+
+fn mesh_box_collider() -> ComponentValue {
+    let corners = [
+        [-500, -100, -500],
+        [500, -100, -500],
+        [500, 0, -500],
+        [-500, 0, -500],
+        [-500, -100, 500],
+        [500, -100, 500],
+        [500, 0, 500],
+        [-500, 0, 500],
+    ];
+    let faces = [
+        [0, 1, 2],
+        [0, 2, 3],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 1, 5],
+        [0, 5, 4],
+        [1, 2, 6],
+        [1, 6, 5],
+        [2, 3, 7],
+        [2, 7, 6],
+        [3, 0, 4],
+        [3, 4, 7],
+    ];
+    let mut map = BTreeMap::new();
+    map.insert("kind".to_owned(), ComponentValue::Text("mesh".to_owned()));
+    map.insert(
+        "vertices_mm".to_owned(),
+        ComponentValue::List(corners.into_iter().map(ComponentValue::Vec3i).collect()),
+    );
+    map.insert(
+        "faces".to_owned(),
+        ComponentValue::List(faces.into_iter().map(ComponentValue::Vec3i).collect()),
+    );
+    ComponentValue::Map(map)
+}
+
+#[test]
+fn scene_obb_and_mesh_colliders_hold_falling_cloth() {
+    let spec = ClothSpec {
+        res: 2,
+        side_mm: 100,
+        height_mm: 100,
+        iterations: 6,
+        dt_ns: 4_000_000,
+        pin_row: false,
+        ..ClothSpec::default()
+    };
+    for collider in [
+        obb_collider([0, -50, 0], [500, 50, 500], [0, 0, 0, 1 << 30]),
+        mesh_box_collider(),
+    ] {
+        let mut scene = Scene::new();
+        let entity = spawn_cloth(&mut scene, &spec).expect("spawn");
+        scene
+            .set_component(
+                entity,
+                CLOTH_COLLIDERS_COMPONENT,
+                ComponentValue::List(vec![collider]),
+            )
+            .expect("set collider");
+        let mut system = ClothSystem::default();
+        for _ in 0..120 {
+            system.step_scene(&mut scene).expect("step");
+        }
+        let positions = read_cloth_positions(&scene, entity).expect("positions");
+        let min_y = positions.iter().map(|p| p[1]).min().expect("min y");
+        assert!(
+            min_y > -50,
+            "collider must hold the cloth above the floor, min_y={min_y}"
+        );
+    }
+}
+
 fn mesh_square(rest: &[[i64; 3]]) -> (Vec<[i64; 3]>, Vec<[usize; 3]>) {
     (rest.to_vec(), vec![[0, 1, 2], [0, 2, 3]])
 }

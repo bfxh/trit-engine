@@ -230,6 +230,27 @@ fn world_colliders_cover_bodies_and_statics() {
 }
 
 #[test]
+fn rotated_box_body_becomes_exact_obb_collider() {
+    let mut world = World::new(1_000);
+    let id = world.spawn(1, Aabb::new([-500, -100, -200], [500, 100, 200]), [0; 3], 1);
+    let q90_y = [0, 759_250_125, 0, 759_250_125];
+    assert!(world.set_body_orientation_q30(1, id, q90_y));
+    let stored = world.bodies().next().expect("body").orientation_q30;
+    let colliders = cloth_world_colliders(&world);
+    assert_eq!(colliders.len(), 1, "{colliders:?}");
+    assert!(matches!(
+        colliders[0],
+        ClothCollider::Obb {
+            center,
+            half,
+            orientation_q30,
+        } if center == [0.0, 0.0, 0.0]
+            && half == [0.5, 0.1, 0.2]
+            && orientation_q30 == stored
+    ));
+}
+
+#[test]
 fn runtime_cloth_couples_to_world_static_colliders() {
     let with_floor = run_cloth_layer(floor_world(), 300);
     let without_floor = run_cloth_layer(World::new(1_000), 300);

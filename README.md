@@ -270,6 +270,19 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/quality.ps1
 
 **边界**：布料耦合是单向的（世界刚体/静态体影响布料，布料不回推世界刚体），没有每层开关；旋转盒用 `broad_aabb` 轴对齐包络近似而不是精确 OBB SDF；布料仍不进入 `WorldSet` 整数 body 表，非 owned `frame_with_dt` 路径不步进布料；尚未接 OBJ 网格碰撞体、tet 可变形体、多层 stitches/attachment 组件化或布料渲染实例；全仓 `cargo test --workspace` 与 Lean 本轮未跑。
 
+### OBB 与 OBJ/网格布料碰撞体（第 137 轮，2026-12-28）
+
+| 项 | 实现 |
+| --- | --- |
+| 精确 OBB SDF | `nedo-trit::api::ClothCollider` 新增 `Obb { center, half, orientation_q30 }`；Q30 四元数转 3 条世界轴，查询在盒局部系做最近点/内外法线再旋回世界；`validate` 拒绝非正半长与零/异常四元数 |
+| 网格 / OBJ 碰撞体 | `ClothCollider` 新增 `Mesh { vertices, faces }`（上限 512 顶点 / 1024 三角形）与 `ClothCollider::from_obj(&str)`；OBJ 通过 `parse_obj_checked` 严格解析（非有限坐标、空几何、越界面索引报错）；`ClothSim::set_colliders` 可混合解析体、OBB 与网格，网格沿用最近三角形 + 闭合奇偶内外判定 |
+| 场景组件 | `trit-cloth` 的 `cloth.colliders` 新增 `obb`（`center_mm`/`half_mm`/`orientation_q30`）与 `mesh`（`vertices_mm`/`faces`）元素，严格校验字段、数量与索引范围 |
+| Runtime 精确旋转盒 | `trit-runtime::cloth_world_colliders` 对单位朝向盒仍返回 `Box`，对带有效 `orientation_q30` 的旋转盒返回精确 `Obb`（保留 body 朝向），朝向无效才回退 `broad_aabb` 包络；静态盒仍为 `Box` |
+
+**验证**：`cargo test -p nedo-trit -p trit-cloth -p trit-runtime --offline`：`nedo-trit` **27 passed**、`trit-cloth` **14 passed**（6 unit + 8 integration）、`trit-runtime` **112 passed**（40 unit + 72 integration，其中 `runtime_cloth` 6 项）；三 crate `cargo clippy --all-targets --offline -- -D warnings` 与 `cargo fmt -- --check` 通过；VM 无 `pwsh`，用等价 Bash 扫描 46 manifests + `Cargo.lock` 无 OpenGL/wgpu 等禁用依赖。
+
+**边界**：布料耦合仍是单向的（世界刚体/静态体影响布料，布料不回推），没有每层开关；布料仍不进入 `WorldSet` 整数 body 表，非 owned `frame_with_dt` 路径不步进布料；网格/OBJ 碰撞体仅提供文本入口（文件读取由调用方负责），开放网格沿用面法向符号；tet 可变形体、多层 stitches/attachment 场景组件化与布料渲染实例尚未接入；全仓 `cargo test --workspace` 与 Lean 本轮未跑。
+
 ## 分支、标签与换行
 
 - 主线只有 `main`：一个里程碑一次提交，直接落主干（125 次提交、零长期分支）。要并行实验就开

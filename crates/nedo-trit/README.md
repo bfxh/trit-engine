@@ -4,7 +4,7 @@
 
 - 不再依赖旧仓 `C:\Users\lbx13\trit\crates\trit-core`：NTP 线格式所需的 5-trit/byte 打包/严格解码已内置于 `src/pack.rs`（行为与原 `trit-core::pack` 一致，并带独立单测）。
 - 蒙皮体 `SkinnedBody` 已改为消费 `trit-rig`：自动生成骨架、测地教师权重 + 本地神经细化，每顶点最多 4 个影响、Q16 权重转 f32；`auto_rig_with_min_joints` 保证直管/长骨也有中间弯曲关节；`trit-rig` 拒绝退化网格时才回退旧的按轴均匀绑骨。`pose` 已从 LBS 换成双四元数蒙皮（DQS），大扭转下保持骨长刚性。
-- 已库化：`src/lib.rs` 为库入口、`main.rs` 仅调用 `run_cli()`；`api.rs` 提供 `Network` / `ClothOptions` / `ClothSim` / `ClothCollider` / `grid_cloth_mesh` / `grid_pin_row`，并支持 `set_colliders`（静态解析 SDF：`Sphere` / `Box` / `Capsule` / `Torus`，空切片清除）、公开的 `ClothCollider::validate`（供场景适配层在改状态前校验）与 `snapshot_text` / `restore_snapshot_text` 供场景检查点精确恢复。无 NTP 权重时可用 `Network::gradient_descent(gain)` 作为确定性解析负梯度优化器。场景/回放适配见 `crates/trit-cloth`，`trit-runtime` 已可直接挂载并步进布料层。
+- 已库化：`src/lib.rs` 为库入口、`main.rs` 仅调用 `run_cli()`；`api.rs` 提供 `Network` / `ClothOptions` / `ClothSim` / `ClothCollider` / `grid_cloth_mesh` / `grid_pin_row`，并支持 `set_colliders`（`Sphere` / `Box` / `Obb` / `Capsule` / `Torus` 解析 SDF 与任意三角网格 `Mesh`，可混合，空切片清除；上限 512 顶点 / 1024 三角形）、`ClothCollider::from_obj(text)` 严格 OBJ 文本解析、公开的 `ClothCollider::validate`（供场景适配层在改状态前校验）与 `snapshot_text` / `restore_snapshot_text` 供场景检查点精确恢复。无 NTP 权重时可用 `Network::gradient_descent(gain)` 作为确定性解析负梯度优化器。场景/回放适配见 `crates/trit-cloth`，`trit-runtime` 已可直接挂载并步进布料层。
 
 ## 能力
 
@@ -20,8 +20,8 @@
   - 四面体（tet）网格：NeDO stable neo-Hookean 弹性、边界三角面/边与邻接图构建，tet 场景独立求解路径
   - 静态碰撞体：
     - icosphere 与地面盒
-    - 解析 SDF 体：`sphere` / `box` / `torus` / `capsule`，直接返回最近点 / 法向 / 有符号距离
-    - 任意 OBJ 三角网格（`parse_obj`，支持多边形扇形三角化与负索引；闭合网格用射线奇偶判内外，开放网格保留法向符号）
+    - 解析 SDF 体：`sphere` / `box` / `obb`（Q30 四元数朝向）/ `torus` / `capsule`，直接返回最近点 / 法向 / 有符号距离
+    - 任意 OBJ/三角网格（`parse_obj_checked` 严格校验非有限坐标与越界索引，`parse_obj` 保持旧 panic 语义；支持多边形扇形三角化与负索引；闭合网格用射线奇偶判内外，开放网格保留法向符号）
   - 多 component 独立 `scale_scope`：连通分量由面边 / tet 图边计算，网络特征 RMS 与更新尺度按分量独立。
   - 广相加速：均匀网格空间哈希（`detect_contacts_grid`），按半径扩张 AABB 插入单元格，超大跨度图元自动落入 fallback 列表；`broad_phase=false` 可切回暴力遍历，测试验证结果集合一致。
 - 耦合场景（`rollout_extra.rs`）：
@@ -37,7 +37,7 @@
 ```powershell
 Set-Location 'C:\Users\lbx13\Doubao\chats\2026-12-01\new-chat-12\30-engine\code'
 $env:CARGO_TARGET_DIR = 'D:\cargo-target\trit-engine-133'
-cargo test -p nedo-trit --offline   # 25 passed（含 trit-rig 蒙皮体、DQS、snapshot、碰撞体与 pack 单测）
+cargo test -p nedo-trit --offline   # 27 passed（含 trit-rig 蒙皮体、DQS、snapshot、OBB/网格碰撞体与 pack 单测）
 cargo build --release -p nedo-trit --offline
 
 $exe = 'D:\cargo-target\trit-engine-133\release\nedo-trit.exe'
@@ -87,7 +87,7 @@ $ntp = 'C:\Users\lbx13\tmp\nedo_2026-12-05_4trit.ntp'
 
 ## 验证结果（4-trit NTP）
 
-- 质量门：`cargo test -p nedo-trit --offline` 25 passed（含 `pack` 线格式、`SkinnedBody` 消费 `trit-rig`、DQS、snapshot 与 `ClothCollider` 落箱后清除碰撞体再下落单测）；`cargo clippy -p nedo-trit --all-targets --offline -- -D warnings` 与 `cargo fmt -p nedo-trit --check` 通过。
+- 质量门：`cargo test -p nedo-trit --offline` 27 passed（含 `pack` 线格式、`SkinnedBody` 消费 `trit-rig`、DQS、snapshot、`ClothCollider` 落箱后清除碰撞体再下落、OBB SDF 朝向与 OBJ/网格碰撞下单测）；`cargo clippy -p nedo-trit --all-targets --offline -- -D warnings` 与 `cargo fmt -p nedo-trit --check` 通过。
 - 梯度自测：布料能量（elastic / 含 body / 含自接触）、tet 弹性、stitch + attachment、耦合场景（含跨体接触与 body target/membrane）、tet body 弹性、SDF / OBJ / skinned 基础行为、表面 attachment 跟随、组件特征独立缩放、广相等价性、动态 pin / attachment 控制均通过。
 - pins：10 帧 `pins count=6 max_drift_mm=0.000000`。
 - stitches + attach（2 层）：`stitch=9.848e-4`、`attachment=1.274e-3` 非零，0 穿模。
@@ -110,4 +110,4 @@ $ntp = 'C:\Users\lbx13\tmp\nedo_2026-12-05_4trit.ntp'
 - 已覆盖：三角织物、四面体网格、SDF 解析体、任意 OBJ 体、骨骼蒙皮体、tet 可变形体 / 关节体、动态 pins（含 twist）、动态 / 表面绑定 attachment、组件级 `scale_scope`、均匀网格广相。
 - 纯推理 / rollout：不包含训练反向传播与 CUDA 内核。
 - `SkinnedBody` 由 `trit-rig` 生成拓扑骨架（4 影响 Q16 权重），`pose` 已改为双四元数蒙皮（DQS）；`SkinnedBody::auto_rig` 保留旧的轴对齐均匀绑骨作为退化网格回退路径。
-- SDF 仅四种解析基元，不支持布尔组合或任意 SDF 文件；任意网格碰撞体走三角网格最近点 + 奇偶内外判定。
+- SDF 仅五种解析基元（Sphere / Box / Obb / Capsule / Torus），不支持布尔组合或任意 SDF 文件；任意网格碰撞体走三角网格最近点 + 闭合网格奇偶内外判定，公开 API 仅接收 OBJ 文本（`from_obj`），文件读取由调用方负责。

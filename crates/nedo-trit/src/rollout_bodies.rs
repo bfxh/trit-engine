@@ -9,6 +9,7 @@ use super::*;
 pub(crate) enum SdfShape {
     Sphere { center: V3, radius: f32 },
     Box { center: V3, half: V3 },
+    Obb { center: V3, half: V3, axes: [V3; 3] },
     Torus { center: V3, major: f32, minor: f32 },
     Capsule { a: V3, b: V3, radius: f32 },
 }
@@ -18,6 +19,7 @@ impl SdfShape {
         match self {
             SdfShape::Sphere { center, .. }
             | SdfShape::Box { center, .. }
+            | SdfShape::Obb { center, .. }
             | SdfShape::Torus { center, .. } => {
                 *center += off;
             }
@@ -86,6 +88,44 @@ impl SdfShape {
                 n.set(axis, s);
                 (p + n * d, n, -d)
             }
+            SdfShape::Obb { center, half, axes } => {
+                let rel = p - center;
+                let local = V3::new(rel.dot(axes[0]), rel.dot(axes[1]), rel.dot(axes[2]));
+                let to_world = |v: V3| axes[0] * v.x() + axes[1] * v.y() + axes[2] * v.z();
+                let q = V3::new(
+                    clamp(local.x(), -half.x(), half.x()),
+                    clamp(local.y(), -half.y(), half.y()),
+                    clamp(local.z(), -half.z(), half.z()),
+                );
+                let outside = local - q;
+                if outside.len_sq() > 1e-16 {
+                    let d = outside.len();
+                    let n_local = outside / d;
+                    return (center + to_world(q), to_world(n_local), d);
+                }
+                let dx = half.x() - local.x().abs();
+                let dy = half.y() - local.y().abs();
+                let dz = half.z() - local.z().abs();
+                let (d, axis) = if dx <= dy && dx <= dz {
+                    (dx, 0)
+                } else if dy <= dz {
+                    (dy, 1)
+                } else {
+                    (dz, 2)
+                };
+                let local_n = if axis == 0 {
+                    V3::new(if local.x() >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0)
+                } else if axis == 1 {
+                    V3::new(0.0, if local.y() >= 0.0 { 1.0 } else { -1.0 }, 0.0)
+                } else {
+                    V3::new(0.0, 0.0, if local.z() >= 0.0 { 1.0 } else { -1.0 })
+                };
+                (
+                    center + to_world(local + local_n * d),
+                    to_world(local_n),
+                    -d,
+                )
+            }
             SdfShape::Torus {
                 center,
                 major,
@@ -129,10 +169,10 @@ impl SdfShape {
 
 /// Parse a Wavefront OBJ (vertices and polygonal faces, fan-triangulated).
 /// Texture/normal indices after `/` are ignored.
-pub(crate) fn parse_obj(text: &str) -> (Vec<V3>, Vec<[usize; 3]>) {
+pub(crate) fn parse_obj_checked(text: &str) -> Result<(Vec<V3>, Vec<[usize; 3]>), String> {
     let mut verts: Vec<V3> = Vec::new();
     let mut faces: Vec<[usize; 3]> = Vec::new();
-    for line in text.lines() {
+    for (line_index, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -143,6 +183,12 @@ pub(crate) fn parse_obj(text: &str) -> (Vec<V3>, Vec<[usize; 3]>) {
                 let x: f32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
                 let y: f32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
                 let z: f32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                    return Err(format!(
+                        "OBJ line {} has a non-finite vertex coordinate",
+                        line_index + 1
+                    ));
+                }
                 verts.push(V3::new(x, y, z));
             }
             Some("f") => {
@@ -168,16 +214,24 @@ pub(crate) fn parse_obj(text: &str) -> (Vec<V3>, Vec<[usize; 3]>) {
             _ => {}
         }
     }
-    assert!(
-        !verts.is_empty() && !faces.is_empty(),
-        "OBJ contains no geometry"
-    );
-    for f in &faces {
-        for &i in f {
-            assert!(i < verts.len(), "OBJ face index out of range");
+    if verts.is_empty() || faces.is_empty() {
+        return Err("OBJ contains no geometry".to_owned());
+    }
+    for (face_index, face) in faces.iter().enumerate() {
+        for &index in face {
+            if index >= verts.len() {
+                return Err(format!(
+                    "OBJ face {face_index} references vertex {index} out of range ({})",
+                    verts.len()
+                ));
+            }
         }
     }
-    (verts, faces)
+    Ok((verts, faces))
+}
+
+pub(crate) fn parse_obj(text: &str) -> (Vec<V3>, Vec<[usize; 3]>) {
+    parse_obj_checked(text).unwrap_or_else(|error| panic!("{error}"))
 }
 
 #[derive(Clone, Copy, Debug)]

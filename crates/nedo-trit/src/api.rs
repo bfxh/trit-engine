@@ -14,17 +14,26 @@
 //!   scene components, tests and demos.
 
 pub use crate::infer::Network;
+use crate::rollout::BodyComponent;
 use crate::rollout::bodies::SdfShape;
+use crate::rollout::bodies::parse_obj_checked;
 use crate::rollout::{
-    ClothModel, Config, Control, StitchData, V3, body_from_sdf_shapes, empty_body, initial_state,
+    ClothModel, Config, Control, StitchData, V3, body_from_components, empty_body, initial_state,
     new_solver, state_from_snapshot_text, state_snapshot_text,
 };
 
-/// Analytic signed-distance collider in world coordinates (metres).
+/// Maximum triangle-mesh collider vertices accepted by [`ClothCollider::Mesh`].
+pub const MAX_COLLIDER_MESH_VERTICES: usize = 512;
+/// Maximum triangle-mesh collider triangles accepted by [`ClothCollider::Mesh`].
+pub const MAX_COLLIDER_MESH_FACES: usize = 1024;
+
+/// Static collider in world coordinates (metres).
 ///
-/// Colliders are static and shared by every cloth vertex; contacts are handled
-/// by NeDO's incremental body-contact potential and friction. The torus is
-/// aligned with the Y axis (major radius in XZ, minor radius tube).
+/// Colliders are shared by every cloth vertex; contacts are handled by NeDO's
+/// incremental body-contact potential and friction. The torus is aligned with
+/// the Y axis (major radius in XZ, minor radius tube). `Obb` uses a Q30
+/// quaternion (`[x, y, z, w]`) for exact orientation; `Mesh` is an arbitrary
+/// triangle mesh (closed meshes use parity for inside/outside).
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClothCollider {
     /// Sphere at `center` with positive `radius`.
@@ -40,6 +49,15 @@ pub enum ClothCollider {
         center: [f32; 3],
         /// Half extents in metres, each `> 0`.
         half: [f32; 3],
+    },
+    /// Oriented box at `center` with positive half extents and Q30 rotation.
+    Obb {
+        /// Centre in metres.
+        center: [f32; 3],
+        /// Half extents in local box axes, each `> 0`.
+        half: [f32; 3],
+        /// Unit quaternion `[x, y, z, w]` scaled by `1 << 30`.
+        orientation_q30: [i32; 4],
     },
     /// Capsule from `a` to `b` with positive `radius`.
     Capsule {
@@ -58,6 +76,16 @@ pub enum ClothCollider {
         major_radius: f32,
         /// Tube radius, `> 0`.
         minor_radius: f32,
+    },
+    /// Arbitrary triangle mesh in metres.
+    Mesh {
+        /// Vertex positions in metres (at least 1, at most
+        /// [`MAX_COLLIDER_MESH_VERTICES`]).
+        vertices: Vec<[f32; 3]>,
+        /// Triangle vertex indices (at least 1, at most
+        /// [`MAX_COLLIDER_MESH_FACES`]); each face's three indices must be
+        /// distinct and in range.
+        faces: Vec<[u32; 3]>,
     },
 }
 
@@ -94,6 +122,29 @@ impl ClothCollider {
                     Err("cloth collider half extents must be finite and positive".to_owned())
                 }
             }
+            Self::Obb {
+                center,
+                half,
+                orientation_q30,
+            } => {
+                point("center", center)?;
+                if !half.iter().all(|v| v.is_finite() && *v > 0.0) {
+                    return Err(
+                        "cloth collider half extents must be finite and positive".to_owned()
+                    );
+                }
+                let norm_sq: f64 = orientation_q30
+                    .iter()
+                    .map(|&value| f64::from(value) * f64::from(value))
+                    .sum();
+                let norm = norm_sq.sqrt() / f64::from(1u32 << 30);
+                if !norm.is_finite() || !(0.5..=2.0).contains(&norm) {
+                    return Err(
+                        "cloth collider orientation_q30 must be a unit quaternion".to_owned()
+                    );
+                }
+                Ok(())
+            }
             Self::Capsule { a, b, radius } => {
                 point("a", a)?;
                 point("b", b)?;
@@ -108,35 +159,129 @@ impl ClothCollider {
                 positive("major_radius", *major_radius)?;
                 positive("minor_radius", *minor_radius)
             }
+            Self::Mesh { vertices, faces } => {
+                if vertices.is_empty() || vertices.len() > MAX_COLLIDER_MESH_VERTICES {
+                    return Err(format!(
+                        "cloth collider mesh vertex count must be in 1..={MAX_COLLIDER_MESH_VERTICES}"
+                    ));
+                }
+                if faces.is_empty() || faces.len() > MAX_COLLIDER_MESH_FACES {
+                    return Err(format!(
+                        "cloth collider mesh face count must be in 1..={MAX_COLLIDER_MESH_FACES}"
+                    ));
+                }
+                for (index, vertex) in vertices.iter().enumerate() {
+                    point(&format!("mesh.vertices[{index}]"), vertex)?;
+                }
+                for (index, face) in faces.iter().enumerate() {
+                    if face[0] == face[1] || face[1] == face[2] || face[0] == face[2] {
+                        return Err(format!(
+                            "cloth collider mesh face {index} must reference three distinct vertices"
+                        ));
+                    }
+                    for &vertex in face {
+                        if vertex as usize >= vertices.len() {
+                            return Err(format!(
+                                "cloth collider mesh face {index} references vertex {vertex} out of range ({})",
+                                vertices.len()
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
-    fn to_sdf(&self) -> SdfShape {
-        match *self {
-            Self::Sphere { center, radius } => SdfShape::Sphere {
-                center: V3(center),
-                radius,
-            },
-            Self::Box { center, half } => SdfShape::Box {
-                center: V3(center),
-                half: V3(half),
-            },
-            Self::Capsule { a, b, radius } => SdfShape::Capsule {
-                a: V3(a),
-                b: V3(b),
-                radius,
-            },
+    /// Parses a Wavefront OBJ string into a validated [`ClothCollider::Mesh`].
+    pub fn from_obj(text: &str) -> Result<Self, String> {
+        let (verts, faces) = parse_obj_checked(text)?;
+        if verts.len() > MAX_COLLIDER_MESH_VERTICES {
+            return Err(format!(
+                "OBJ collider has {} vertices (max {MAX_COLLIDER_MESH_VERTICES})",
+                verts.len()
+            ));
+        }
+        if faces.len() > MAX_COLLIDER_MESH_FACES {
+            return Err(format!(
+                "OBJ collider has {} faces (max {MAX_COLLIDER_MESH_FACES})",
+                faces.len()
+            ));
+        }
+        let collider = Self::Mesh {
+            vertices: verts.iter().map(|vertex| vertex.0).collect(),
+            faces: faces
+                .iter()
+                .map(|face| [face[0] as u32, face[1] as u32, face[2] as u32])
+                .collect(),
+        };
+        collider.validate()?;
+        Ok(collider)
+    }
+
+    fn to_component(&self) -> BodyComponent {
+        match self {
+            Self::Sphere { center, radius } => BodyComponent::from_sdf(SdfShape::Sphere {
+                center: V3(*center),
+                radius: *radius,
+            }),
+            Self::Box { center, half } => BodyComponent::from_sdf(SdfShape::Box {
+                center: V3(*center),
+                half: V3(*half),
+            }),
+            Self::Obb {
+                center,
+                half,
+                orientation_q30,
+            } => BodyComponent::from_sdf(SdfShape::Obb {
+                center: V3(*center),
+                half: V3(*half),
+                axes: q30_axes(*orientation_q30),
+            }),
+            Self::Capsule { a, b, radius } => BodyComponent::from_sdf(SdfShape::Capsule {
+                a: V3(*a),
+                b: V3(*b),
+                radius: *radius,
+            }),
             Self::Torus {
                 center,
                 major_radius,
                 minor_radius,
-            } => SdfShape::Torus {
-                center: V3(center),
-                major: major_radius,
-                minor: minor_radius,
-            },
+            } => BodyComponent::from_sdf(SdfShape::Torus {
+                center: V3(*center),
+                major: *major_radius,
+                minor: *minor_radius,
+            }),
+            Self::Mesh { vertices, faces } => BodyComponent::from_mesh(
+                vertices.iter().map(|vertex| V3(*vertex)).collect(),
+                faces
+                    .iter()
+                    .map(|face| [face[0] as usize, face[1] as usize, face[2] as usize])
+                    .collect(),
+            ),
         }
     }
+}
+
+fn q30_axes(orientation_q30: [i32; 4]) -> [V3; 3] {
+    const Q30_SCALE: f32 = 1_073_741_824.0;
+    let [mut x, mut y, mut z, mut w] = orientation_q30.map(|value| value as f32 / Q30_SCALE);
+    let norm = (x * x + y * y + z * z + w * w).sqrt();
+    if norm > 0.0 {
+        let inv = 1.0 / norm;
+        x *= inv;
+        y *= inv;
+        z *= inv;
+        w *= inv;
+    }
+    let (xx, yy, zz) = (x * x, y * y, z * z);
+    let (xy, xz, yz) = (x * y, x * z, y * z);
+    let (wx, wy, wz) = (w * x, w * y, w * z);
+    [
+        V3([1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz), 2.0 * (xz - wy)]),
+        V3([2.0 * (xy - wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx)]),
+        V3([2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy)]),
+    ]
 }
 
 /// Configuration for one cloth simulation.
@@ -337,7 +482,8 @@ impl ClothSim {
         self.prescribe_pins = prescribe;
     }
 
-    /// Replaces the static collision bodies with analytic SDF colliders.
+    /// Replaces the static collision bodies with analytic SDF or triangle-mesh
+    /// colliders.
     ///
     /// Passing an empty slice clears all colliders. Colliders do not enter the
     /// solver state snapshot: the caller owns them and must restore them again
@@ -349,7 +495,7 @@ impl ClothSim {
         self.body = if colliders.is_empty() {
             empty_body()
         } else {
-            body_from_sdf_shapes(colliders.iter().map(ClothCollider::to_sdf).collect())
+            body_from_components(colliders.iter().map(ClothCollider::to_component).collect())
         };
         Ok(())
     }
@@ -590,6 +736,120 @@ mod tests {
                 radius: 0.0,
             }])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn obb_sdf_tracks_orientation_and_rejects_bad_quaternion() {
+        const Q30: f32 = 1_073_741_824.0;
+        let q90_y = [
+            0,
+            (Q30 * 0.707_106_77) as i32,
+            0,
+            (Q30 * 0.707_106_77) as i32,
+        ];
+        let collider = ClothCollider::Obb {
+            center: [0.0, 0.0, 0.0],
+            half: [0.5, 0.05, 0.2],
+            orientation_q30: q90_y,
+        };
+        collider.validate().expect("valid obb");
+        let shape = SdfShape::Obb {
+            center: V3([0.0, 0.0, 0.0]),
+            half: V3([0.5, 0.05, 0.2]),
+            axes: q30_axes(q90_y),
+        };
+        // After a 90 degree Y rotation the long +/-0.5 axis lies on world Z.
+        let (_, _, inside_sd) = shape.query(V3([0.0, 0.0, 0.4]));
+        assert!(
+            (inside_sd + 0.05).abs() < 1e-3,
+            "inside point is 0.05 from the nearest +/-y face, got {inside_sd}"
+        );
+        let (contact, normal, outside_sd) = shape.query(V3([0.0, 0.0, 0.6]));
+        assert!(outside_sd > 0.05, "outside sdf={outside_sd}");
+        assert!((contact.0[2] - 0.5).abs() < 2e-3, "contact={contact:?}");
+        assert!(normal.0[2] > 0.9, "normal={normal:?}");
+        let (_, _, sideways_sd) = shape.query(V3([0.4, 0.0, 0.0]));
+        assert!(
+            sideways_sd > 0.1,
+            "x=0.4 is outside the rotated 0.2 half extent, got {sideways_sd}"
+        );
+        let bad = ClothCollider::Obb {
+            center: [0.0, 0.0, 0.0],
+            half: [0.5, 0.05, 0.2],
+            orientation_q30: [0, 0, 0, 0],
+        };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn mesh_and_obj_colliders_are_validated_and_block_cloth() {
+        let obj = r#"
+            v -0.5 -0.1 -0.5
+            v 0.5 -0.1 -0.5
+            v 0.5 0.0 -0.5
+            v -0.5 0.0 -0.5
+            v -0.5 -0.1 0.5
+            v 0.5 -0.1 0.5
+            v 0.5 0.0 0.5
+            v -0.5 0.0 0.5
+            f 1 2 3
+            f 1 3 4
+            f 5 6 7
+            f 5 7 8
+            f 1 2 6
+            f 1 6 5
+            f 2 3 7
+            f 2 7 6
+            f 3 4 8
+            f 3 8 7
+            f 4 1 5
+            f 4 5 8
+        "#;
+        let collider = ClothCollider::from_obj(obj).expect("valid obj collider");
+        assert!(matches!(collider, ClothCollider::Mesh { .. }));
+        collider.validate().expect("validated mesh");
+        assert!(ClothCollider::from_obj("v 0 0 0\nf 1 2 3\n").is_err());
+        assert!(ClothCollider::from_obj("not an obj").is_err());
+        let bad_mesh = ClothCollider::Mesh {
+            vertices: vec![[0.0, 0.0, 0.0]; 3],
+            faces: vec![[0, 0, 1]],
+        };
+        assert!(bad_mesh.validate().is_err());
+
+        let options = ClothOptions {
+            iterations: 6,
+            ..ClothOptions::default()
+        };
+        let (rest, faces) = grid_cloth_mesh(3, 0.1, 0.15).expect("grid");
+        let mut sim =
+            ClothSim::new(&rest, &faces, &options, Network::gradient_descent(4.0)).expect("sim");
+        sim.set_colliders(std::slice::from_ref(&collider))
+            .expect("mesh collider");
+        for _ in 0..120 {
+            sim.step().expect("step");
+        }
+        let min_y = sim
+            .positions()
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            min_y > -0.1,
+            "cloth should rest on the mesh box top, min_y={min_y}"
+        );
+        sim.set_colliders(&[]).expect("clear colliders");
+        for _ in 0..120 {
+            sim.step().expect("step");
+        }
+        let cleared_y = sim
+            .positions()
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            cleared_y < -0.1,
+            "cleared mesh collider must stop constraining cloth, min_y={cleared_y}"
         );
     }
 }

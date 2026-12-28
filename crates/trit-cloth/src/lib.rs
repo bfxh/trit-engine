@@ -33,8 +33,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-pub use nedo_trit::api::ClothCollider;
 use nedo_trit::api::{grid_cloth_mesh, grid_pin_row, ClothOptions, ClothSim, Network};
+pub use nedo_trit::api::{ClothCollider, MAX_COLLIDER_MESH_FACES, MAX_COLLIDER_MESH_VERTICES};
 use trit_replay::{
     SceneReplay, SceneReplayCommand, SceneReplayError, SceneReplayRecorder, SceneReplayReport,
 };
@@ -61,9 +61,11 @@ pub const CLOTH_IMPULSE_COMPONENT: &str = "cloth.impulse";
 /// and the solver uses `vertices` as rest millimetre positions and `faces` as
 /// triangle indices.
 pub const CLOTH_MESH_COMPONENT: &str = "cloth.mesh";
-/// Optional `List<Map>` of analytic SDF colliders in millimetres.
+/// Optional `List<Map>` of static colliders in millimetres.
 ///
-/// Supported `kind` values: `sphere`, `box`, `capsule`, `torus` (Y axis).
+/// Supported `kind` values: `sphere`, `box`, `obb` (oriented box with Q30
+/// `orientation_q30`), `capsule`, `torus` (Y axis), and `mesh` (`vertices_mm`
+/// + `faces` triangle indices).
 pub const CLOTH_COLLIDERS_COMPONENT: &str = "cloth.colliders";
 /// Default registered system name in a [`trit_scene_runtime::Schedule`].
 pub const CLOTH_SYSTEM_NAME: &str = "cloth.step";
@@ -1419,6 +1421,158 @@ fn parse_colliders(value: &ComponentValue) -> Result<Vec<ClothCollider>, ClothEr
                     half: half.map(mm_value_to_m),
                 }
             }
+            "obb" => {
+                check_map_keys(
+                    map,
+                    &["kind", "center_mm", "half_mm", "orientation_q30"],
+                    &what,
+                )?;
+                let center = map_vec3(map, "center_mm", &what)?;
+                let half = map_vec3(map, "half_mm", &what)?;
+                if half.iter().any(|value| *value <= 0) {
+                    return Err(ClothError::Invalid(format!(
+                        "{what}.half_mm must be positive on every axis"
+                    )));
+                }
+                let orientation_q30 = match map.get("orientation_q30") {
+                    Some(ComponentValue::List(items)) if items.len() == 4 => {
+                        let mut q = [0i32; 4];
+                        for (slot, item) in items.iter().enumerate() {
+                            let ComponentValue::Int(value) = item else {
+                                return Err(ClothError::Invalid(format!(
+                                    "{what}.orientation_q30[{slot}] must be an integer"
+                                )));
+                            };
+                            q[slot] = i32::try_from(*value).map_err(|_| {
+                                ClothError::Invalid(format!(
+                                    "{what}.orientation_q30[{slot}] is out of i32 range"
+                                ))
+                            })?;
+                        }
+                        q
+                    }
+                    Some(_) => {
+                        return Err(ClothError::Invalid(format!(
+                            "{what}.orientation_q30 must be a list of 4 integers"
+                        )));
+                    }
+                    None => {
+                        return Err(ClothError::Invalid(format!(
+                            "{what}.orientation_q30 is missing"
+                        )));
+                    }
+                };
+                let collider = ClothCollider::Obb {
+                    center: center.map(mm_value_to_m),
+                    half: half.map(mm_value_to_m),
+                    orientation_q30,
+                };
+                collider
+                    .validate()
+                    .map_err(|error| ClothError::Invalid(format!("{what}: {error}")))?;
+                collider
+            }
+            "mesh" => {
+                check_map_keys(map, &["kind", "vertices_mm", "faces"], &what)?;
+                let vertices_mm = match map.get("vertices_mm") {
+                    Some(ComponentValue::List(items)) => {
+                        if items.is_empty() || items.len() > MAX_COLLIDER_MESH_VERTICES {
+                            return Err(ClothError::Invalid(format!(
+                                "{what}.vertices_mm count must be in 1..={MAX_COLLIDER_MESH_VERTICES}"
+                            )));
+                        }
+                        let mut vertices = Vec::with_capacity(items.len());
+                        for (index, item) in items.iter().enumerate() {
+                            let ComponentValue::Vec3i(vertex) = item else {
+                                return Err(ClothError::Invalid(format!(
+                                    "{what}.vertices_mm[{index}] must be vec3i"
+                                )));
+                            };
+                            if vertex.iter().any(|value| value.abs() > 1_000_000) {
+                                return Err(ClothError::Invalid(format!(
+                                    "{what}.vertices_mm[{index}] is outside ±1000000 mm"
+                                )));
+                            }
+                            vertices.push(*vertex);
+                        }
+                        vertices
+                    }
+                    Some(_) => {
+                        return Err(ClothError::Invalid(format!(
+                            "{what}.vertices_mm must be a list"
+                        )));
+                    }
+                    None => {
+                        return Err(ClothError::Invalid(format!(
+                            "{what}.vertices_mm is missing"
+                        )));
+                    }
+                };
+                let faces = match map.get("faces") {
+                    Some(ComponentValue::List(items)) => {
+                        if items.is_empty() || items.len() > MAX_COLLIDER_MESH_FACES {
+                            return Err(ClothError::Invalid(format!(
+                                "{what}.faces count must be in 1..={MAX_COLLIDER_MESH_FACES}"
+                            )));
+                        }
+                        let mut faces = Vec::with_capacity(items.len());
+                        for (index, item) in items.iter().enumerate() {
+                            let ComponentValue::Vec3i(face) = item else {
+                                return Err(ClothError::Invalid(format!(
+                                    "{what}.faces[{index}] must be vec3i"
+                                )));
+                            };
+                            if face.iter().any(|value| *value < 0) {
+                                return Err(ClothError::Invalid(format!(
+                                    "{what}.faces[{index}] has a negative index"
+                                )));
+                            }
+                            if face
+                                .iter()
+                                .any(|value| *value as usize >= vertices_mm.len())
+                            {
+                                return Err(ClothError::Invalid(format!(
+                                    "{what}.faces[{index}] references a vertex out of range ({})",
+                                    vertices_mm.len()
+                                )));
+                            }
+                            let face = [
+                                u32::try_from(face[0]).map_err(|_| {
+                                    ClothError::Invalid(format!(
+                                        "{what}.faces[{index}] index is out of u32 range"
+                                    ))
+                                })?,
+                                u32::try_from(face[1]).map_err(|_| {
+                                    ClothError::Invalid(format!(
+                                        "{what}.faces[{index}] index is out of u32 range"
+                                    ))
+                                })?,
+                                u32::try_from(face[2]).map_err(|_| {
+                                    ClothError::Invalid(format!(
+                                        "{what}.faces[{index}] index is out of u32 range"
+                                    ))
+                                })?,
+                            ];
+                            faces.push(face);
+                        }
+                        faces
+                    }
+                    Some(_) => {
+                        return Err(ClothError::Invalid(format!("{what}.faces must be a list")));
+                    }
+                    None => {
+                        return Err(ClothError::Invalid(format!("{what}.faces is missing")));
+                    }
+                };
+                let collider = ClothCollider::Mesh {
+                    vertices: vertices_mm.iter().map(|p| p.map(mm_value_to_m)).collect(),
+                    faces,
+                };
+                collider
+                    .validate()
+                    .map_err(|error| ClothError::Invalid(format!("{what}: {error}")))?;
+                collider
+            }
             "capsule" => {
                 check_map_keys(map, &["kind", "a_mm", "b_mm", "radius_mm"], &what)?;
                 let a = map_vec3(map, "a_mm", &what)?;
@@ -1601,6 +1755,92 @@ mod tests {
             ("extra", ComponentValue::Int(1)),
         ])]);
         assert!(parse_colliders(&extra_key).is_err());
+    }
+
+    #[test]
+    fn collider_component_parses_obb_and_mesh_and_rejects_bad_fields() {
+        let identity = 1_073_741_824i64;
+        let value = ComponentValue::List(vec![
+            map(&[
+                ("kind", ComponentValue::Text("obb".to_owned())),
+                ("center_mm", ComponentValue::Vec3i([0, 500, 0])),
+                ("half_mm", ComponentValue::Vec3i([200, 50, 300])),
+                (
+                    "orientation_q30",
+                    ComponentValue::List(vec![
+                        ComponentValue::Int(0),
+                        ComponentValue::Int(0),
+                        ComponentValue::Int(0),
+                        ComponentValue::Int(identity),
+                    ]),
+                ),
+            ]),
+            map(&[
+                ("kind", ComponentValue::Text("mesh".to_owned())),
+                (
+                    "vertices_mm",
+                    ComponentValue::List(vec![
+                        ComponentValue::Vec3i([0, 0, 0]),
+                        ComponentValue::Vec3i([1000, 0, 0]),
+                        ComponentValue::Vec3i([0, 0, 1000]),
+                    ]),
+                ),
+                (
+                    "faces",
+                    ComponentValue::List(vec![ComponentValue::Vec3i([0, 1, 2])]),
+                ),
+            ]),
+        ]);
+        let parsed = parse_colliders(&value).expect("obb + mesh");
+        assert_eq!(parsed.len(), 2);
+        assert!(matches!(
+            parsed[0],
+            ClothCollider::Obb {
+                center,
+                half,
+                orientation_q30,
+            } if center == [0.0, 0.5, 0.0]
+                && half == [0.2, 0.05, 0.3]
+                && orientation_q30 == [0, 0, 0, 1 << 30]
+        ));
+        assert!(matches!(
+            parsed[1],
+            ClothCollider::Mesh { ref vertices, ref faces }
+                if vertices.len() == 3 && faces.len() == 1 && faces[0] == [0, 1, 2]
+        ));
+
+        let bad_obb = ComponentValue::List(vec![map(&[
+            ("kind", ComponentValue::Text("obb".to_owned())),
+            ("center_mm", ComponentValue::Vec3i([0, 0, 0])),
+            ("half_mm", ComponentValue::Vec3i([200, 50, 300])),
+            (
+                "orientation_q30",
+                ComponentValue::List(vec![
+                    ComponentValue::Int(0),
+                    ComponentValue::Int(0),
+                    ComponentValue::Int(0),
+                    ComponentValue::Int(0),
+                ]),
+            ),
+        ])]);
+        assert!(parse_colliders(&bad_obb).is_err());
+
+        let bad_mesh = ComponentValue::List(vec![map(&[
+            ("kind", ComponentValue::Text("mesh".to_owned())),
+            (
+                "vertices_mm",
+                ComponentValue::List(vec![
+                    ComponentValue::Vec3i([0, 0, 0]),
+                    ComponentValue::Vec3i([1000, 0, 0]),
+                    ComponentValue::Vec3i([0, 0, 1000]),
+                ]),
+            ),
+            (
+                "faces",
+                ComponentValue::List(vec![ComponentValue::Vec3i([0, 1, 9])]),
+            ),
+        ])]);
+        assert!(parse_colliders(&bad_mesh).is_err());
     }
 
     fn small_spec(dt_ns: u64) -> ClothSpec {
