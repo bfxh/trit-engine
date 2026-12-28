@@ -218,6 +218,19 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/quality.ps1
 
 **边界与后续**：骨架为几何启发式，无左右/人体语义、对称性、模板或关节限制；站点预算上限 12 小于 `MAX_JOINTS=32`；`auto_rig` 为诊断体素化一次、`skin_mesh` 内部再体素化一次；没有场景/资产序列化，也尚未接入 `trit-anim` / 导入器 / 编辑器；无 GPU 批处理或跨资产预训练权重。调研与路线见当前工作目录 `01-自动绑骨与蒙皮调研与方案.md`。
 
+### 神经布料入仓与 `trit-rig` 蒙皮接入：`nedo-trit`（第 133 轮，2026-12-28）
+
+把原先位于 `C:\Users\lbx13\tmp\nedo-trit` 的纯 Rust NeDO 神经布料工程复制进引擎 workspace，成为第 43 个成员 `crates/nedo-trit`（package `nedo-trit`，edition 2024），只依赖 `trit-rig`，不再依赖旧仓 `C:\Users\lbx13\trit\crates\trit-core`。
+
+| 项 | 实现 |
+| --- | --- |
+| 三值线格式内置 | 新增 `src/pack.rs`：`Ternary` + 5-trit/byte `pack` / `unpack_canonical`（`False=0/Unknown=1/True=2`，低位优先，非法字节 `>=243` 与高位非零 padding 均报错），替代外部 `trit-core` 依赖；带独立单测 |
+| `SkinnedBody` 消费 `trit-rig` | `rollout_bodies.rs` 的 `SkinnedBody` 改为每顶点 4 影响 `[usize;4]` + `[f32;4]`；`auto_rig` 把米制顶点 ×1000 转成 `trit_rig::Mesh`，调 `trit_rig::auto_rig`（`voxel_resolution=20`、`max_joints=bone_count.clamp(2,32)`、默认测地教师 + 本地神经细化），把骨架关节/父级、`skeleton.bones()` 的 `child_joint` 映射回 LBS 关节索引，Q16 权重 /65535 转 f32；`trit-rig` 拒绝退化网格时才回退旧的按轴均匀绑骨 |
+| 兼容性 | `tube_x` 保留将关节重排到管轴中心线的演示修正；`pose` 校验父关节必须先于子关节；`rollout_extra` 的 LBS 蒙皮测试改为按 `body.joints.len()` 动态构造旋转（拓扑骨架对直管只收缩为 2 端点关节） |
+| 验证 | `cargo test -p nedo-trit --offline`：**21 passed / 0 failed**（0.06s，原 19 项 + `pack` 单测 + `SkinnedBody` 消费 `trit-rig` 单测）；`cargo clippy -p nedo-trit --all-targets -- -D warnings` 通过；`cargo fmt -p nedo-trit` 已执行；`trit-runtime --test layers` 2 passed（`("nedo-trit", &["trit-rig"])`）；`scripts/check-render-boundary.ps1` 扫描 45 manifests OK |
+
+**仍未做**：`nedo-trit` 还是独立二进制/库形态，没有接入 `trit-scene` / 场景文本 / 回放格式，也不能被编辑器或 `trit-runtime` 直接调度；LBS 仍是线性混合（非双四元数）；原 `C:\Users\lbx13\tmp\nedo-trit` 副本保留未删，后续以 workspace 版本为准。
+
 ## 分支、标签与换行
 
 - 主线只有 `main`：一个里程碑一次提交，直接落主干（125 次提交、零长期分支）。要并行实验就开

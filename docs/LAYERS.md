@@ -56,6 +56,7 @@
 | 独立 | `trit-config` | CVar/配置值、注册表、控制台命令与变量持久化 | 无（不依赖运行时/World/渲染） |
 | 独立 | `trit-l10n` | Locale、消息表、回退/插值、目录加载与确定性文本 | 无（不依赖运行时/World/渲染） |
 | 独立 | `trit-rig` | 自动绑骨与蒙皮：体素域与测地教师权重、无模板骨架提取、Q16 蒙皮权重、端侧本地小网络蒸馏（纯 Rust 零依赖） | 无（不依赖运行时/World/求解器/渲染） |
+| 独立 | `nedo-trit` | 纯 Rust NeDO 神经布料/软体/tet/关节/蒙皮体 rollout 与 NTP 多 trit 权重打包（不再依赖旧仓 `trit-core`，内置 5-trit/byte 线格式） | `trit-rig`（仅做蒙皮体骨架与权重） |
 | 质量（harness） | `trit-qa` | golden 兼容基线（v1 冻结 + v2 当前）、格式版本迁移/检测（含 v1→v2）、确定性 fuzz/属性、10k 实体与高丢包 soak、基准预算、质量脚本/CI | 不进入运行时依赖图；只读调用各格式/资产/编辑 crate API 与 `trit-netcode`；不伪造历史版本格式 |
 | L3 | `trit-mod` | manifest 治理、确定性脚本 VM、预算内命令产出 | kernel | 可变世界、帧循环、渲染 |
 | L3 | `trit-link` | 服务器权威命令、快照与有界 wire 协议 | kernel · world | 帧循环、求解器、渲染 |

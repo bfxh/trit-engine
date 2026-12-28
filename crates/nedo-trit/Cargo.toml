@@ -1,0 +1,12 @@
+[package]
+name = "nedo-trit"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Pure-Rust NeDO neural cloth / soft-body rollout with local 5-trits-per-byte NTP weights and trit-rig skinning"
+
+[dependencies]
+trit-rig = { path = "../trit-rig" }
