@@ -55,6 +55,7 @@
 | L3 | `trit-netsvc` | 基于 link/secure/nat/predict 的 TLS 权威服务循环、租约重连、客户端预测服务、NAT UDP 通道；通用 `SceneRuntime` 权威服务/客户端（增量/全量快照、AOI、带宽预算、校验器、录制回放、组件命令预测、可靠 UDP 直连/NAT 数据面与回退、响应式重连基线、`trit-netserver` 无头服务端） | 不直接依赖求解器/帧循环/渲染/视图契约，不改 link/secure/nat/predict 格式，不加密 NAT 明文载荷；通用场景帧经中性 link Snapshot 信封承载 |
 | 独立 | `trit-config` | CVar/配置值、注册表、控制台命令与变量持久化 | 无（不依赖运行时/World/渲染） |
 | 独立 | `trit-l10n` | Locale、消息表、回退/插值、目录加载与确定性文本 | 无（不依赖运行时/World/渲染） |
+| 独立 | `trit-rig` | 自动绑骨与蒙皮：体素域与测地教师权重、无模板骨架提取、Q16 蒙皮权重、端侧本地小网络蒸馏（纯 Rust 零依赖） | 无（不依赖运行时/World/求解器/渲染） |
 | 质量（harness） | `trit-qa` | golden 兼容基线（v1 冻结 + v2 当前）、格式版本迁移/检测（含 v1→v2）、确定性 fuzz/属性、10k 实体与高丢包 soak、基准预算、质量脚本/CI | 不进入运行时依赖图；只读调用各格式/资产/编辑 crate API 与 `trit-netcode`；不伪造历史版本格式 |
 | L3 | `trit-mod` | manifest 治理、确定性脚本 VM、预算内命令产出 | kernel | 可变世界、帧循环、渲染 |
 | L3 | `trit-link` | 服务器权威命令、快照与有界 wire 协议 | kernel · world | 帧循环、求解器、渲染 |

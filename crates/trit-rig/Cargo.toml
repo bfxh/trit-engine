@@ -1,0 +1,11 @@
+[package]
+name = "trit-rig"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "Deterministic local auto-rigging and skinning: voxel geodesic skeleton extraction, geodesic weights and an on-device tiny neural refiner"
+
+[dependencies]

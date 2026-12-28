@@ -1921,6 +1921,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "trit-rig"
+version = "0.1.0"
+
+[[package]]
 name = "trit-runtime"
 version = "0.1.0"
 dependencies = [

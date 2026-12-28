@@ -202,6 +202,22 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/quality.ps1
 - **验证**：`trit-video` 3 项单测（空/未知输入、维度/帧数上限、时间采样与缩略图确定性）+ 6 项集成测试（真实 GIF/APNG/MJPEG AVI/Y4M 固定样本解码、静态 PNG 与截断/坏 JPEG 拒绝、手工构造 raw RGB24 AVI bottom-up/top-down 像素校验）；clippy `-D warnings` 通过；`trit-runtime --test layers` `ALLOWED` 补入 `("trit-video", &[])` 并通过；全工作区 `cargo test --workspace --offline -j 1` 通过（**292** 个测试套件共 **2381** 项通过，较 v1.1 +9 项）。
 - **50-app 接入**：`trit-window` 新增 `video_lib`（扫描 `<assets>/videos`、导入/解码/缩略图缓存、内置程序化 Y4M 演示片段兜底），时间线新增 `video` 轨道/剪辑（`TrackKind::Video`/`ClipKind::Video`，与 skeleton/audio 相同的 `source_in_s` 裁剪/波纹/滚动/滑移/滑动/分割/源偏移/严格 JSON 语义，胶片缩略图随源偏移滚动）、`+视频` 按钮、拖放视频文件导入、展馆 `视频馆`（预览舞台 + 可点击胶片条 + 播放/暂停/逐帧/循环 + 进度/编解码元数据 + 一键加入时间线）；`trit-gui` 新增 `timeline.add_video_clip`（24 个工具）；随仓附带 `assets/videos/{orbit.gif,pulse_grid.apng,sentinel_scan.avi,tech_demo.y4m}` 真实素材。仍不做：H.264/HEVC/AV1/VP9 等授权/复杂编码器、MP4/MKV/WebM 容器、音视频同步解码与硬件加速；AVI 仅 MJPEG/未压缩 RGB，不解析音轨。
 
+### 自动绑骨与本地神经蒙皮：`trit-rig`（第 132 轮，2026-12-28）
+
+新增第 42 个 workspace crate `crates/trit-rig`，纯 Rust 零依赖、`#![forbid(unsafe_code)]`、`#![deny(missing_docs)]`，对齐引擎整数毫米 / Q16 权重约定，不碰求解器、场景/回放格式与渲染。
+
+| 模块 | 实现 |
+| --- | --- |
+| `voxel.rs` | 按最长包围盒轴分辨率（`8..=48`，上限 1,500,000 体素）体素化；点到三角形距离标表面；边界 6 邻域洪泛区分内部；封闭体用 `surface ∪ interior`，薄壳/开放网格自动回退表面域；26 邻域整数代价 Dijkstra |
+| `skeleton.rs` | 无模板测地中线骨架：最厚种子 → 迭代选离树最远站点（最多 12）→ 树内最短路连接 → 度 2 链收缩为骨 → 最高度分支 BFS 定根；`max_joints` 通过反复裁剪最短叶骨严格满足；关节命名 `joint_0..` |
+| `skin.rs` | Geodesic Voxel Binding 教师权重（逆距离/逆距离平方混合）、Jacobi Laplacian 平滑（默认 2 轮）、最多 4 影响、Q16 总和 65535；`skin_mesh` 可对既有骨架单独绑权重 |
+| `neural.rs` | 端侧 `LocalSkinNet`：`(2*bones+3) -> hidden(默认 8) -> bones` tanh MLP，输入每骨两档测地指数特征 + 归一化 xyz；xorshift 确定性初始化、纯 Rust SGD + weight decay（默认 24 epochs / lr 0.08）蒸馏教师概率；`forward`/`predict`/`train`/`softmax` |
+| 公开 API | `auto_rig(&Mesh, &AutoRigOptions) -> Result<AutoRigResult, RigError>`、`AutoRigOptions`、`AutoRigResult`、`AutoRigReport`、`SkinOptions`、`SkinWeights`、`Skeleton`/`Joint`/`Bone`、`LocalSkinNet`、`Mesh`、`RigError` |
+
+**实测**：`examples/auto_rig_demo.rs` 的 930 顶点 / 1856 三角形 T 形封闭网格在 `voxel_resolution=24` 下得到体素 `[23,24,8]`（cell 65 mm、surface 980 / interior 96 / solid 1076）、10 关节 / 9 骨；神经细化 24 epochs 蒸馏 loss `0.03486 -> 0.00417`（-88%）；debug 单次 `auto_rig` 约 161.8 ms（含两次体素化，release 未测）。`tests/auto_rig.rs` 9 项集成测试通过（`cargo test -p trit-rig --offline`，0.18s）；`cargo clippy -p trit-rig --all-targets -- -D warnings` 0 warning；`cargo fmt -p trit-rig` 已执行；分层测试登记 `("trit-rig", &[])`。
+
+**边界与后续**：骨架为几何启发式，无左右/人体语义、对称性、模板或关节限制；站点预算上限 12 小于 `MAX_JOINTS=32`；`auto_rig` 为诊断体素化一次、`skin_mesh` 内部再体素化一次；没有场景/资产序列化，也尚未接入 `trit-anim` / 导入器 / 编辑器；无 GPU 批处理或跨资产预训练权重。调研与路线见当前工作目录 `01-自动绑骨与蒙皮调研与方案.md`。
+
 ## 分支、标签与换行
 
 - 主线只有 `main`：一个里程碑一次提交，直接落主干（125 次提交、零长期分支）。要并行实验就开

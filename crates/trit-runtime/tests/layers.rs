@@ -129,6 +129,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ),
     ("trit-config", &[]),
     ("trit-l10n", &[]),
+    ("trit-rig", &[]),
 ];
 
 /// Names that must not appear in a crate's sources, with the reason.

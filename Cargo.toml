@@ -43,6 +43,7 @@ members = [
     "crates/trit-audio-device",
     "crates/trit-video",
     "crates/trit-bridge",
+    "crates/trit-rig",
 ]
 
 [workspace.package]
