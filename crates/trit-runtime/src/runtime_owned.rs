@@ -70,13 +70,24 @@ impl Runtime {
             .camera_follow
             .and_then(|follow| self.scene_index(follow.scene).map(|index| (index, follow)));
         let mut scenes = std::mem::take(&mut self.scenes);
+        let mut cloth = std::mem::take(&mut self.cloth);
+        let mut cloth_error = None;
         let result = self.frame_with_dt(backend, &instances, clear_rgba, dt_ns, |camera, step| {
             before_tick(&mut scenes, step);
             scenes.tick(step.dt_ns);
+            if cloth_error.is_none() {
+                if let Err(error) = Self::step_cloth_layers(&mut cloth) {
+                    cloth_error = Some(error.to_string());
+                }
+            }
             apply_camera_follow(camera, &scenes, follow);
             after_tick(camera, &scenes, step);
         });
         self.scenes = scenes;
+        self.cloth = cloth;
+        if let Some(error) = cloth_error {
+            return Err(RuntimeError::Cloth(error));
+        }
         result
     }
 
@@ -117,11 +128,22 @@ impl Runtime {
             .camera_follow
             .and_then(|follow| self.scene_index(follow.scene).map(|index| (index, follow)));
         let mut scenes = std::mem::take(&mut self.scenes);
+        let mut cloth = std::mem::take(&mut self.cloth);
+        let mut cloth_error = None;
         let outcome = self.advance_with_dt(backend, dt_ns, |camera, step| {
             scenes.tick(step.dt_ns);
+            if cloth_error.is_none() {
+                if let Err(error) = Self::step_cloth_layers(&mut cloth) {
+                    cloth_error = Some(error.to_string());
+                }
+            }
             apply_camera_follow(camera, &scenes, follow);
         });
         self.scenes = scenes;
+        self.cloth = cloth;
+        if let Some(error) = cloth_error {
+            return Err(RuntimeError::Cloth(error));
+        }
         Ok(outcome)
     }
 

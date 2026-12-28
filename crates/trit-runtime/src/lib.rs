@@ -36,7 +36,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::fmt;
 
@@ -47,6 +47,7 @@ mod pacing;
 mod resources;
 mod runtime_access;
 mod runtime_camera;
+mod runtime_cloth;
 mod runtime_config;
 mod runtime_frame;
 mod runtime_helpers;
@@ -63,7 +64,9 @@ pub use resources::ResourceCache;
 pub use state::{GameState, StateMachine, TransitionError};
 use timers::Timers;
 pub use timers::{TimerError, TimerId};
+pub use trit_cloth::{self as cloth, ClothSpec, ClothSystem};
 pub use trit_input::{InputFrame as FrameInput, InputSource as FrameInputSource};
+pub use trit_scene::Scene;
 pub use trit_world::{Body, LevelPack, PackError, PackMeta, SceneError, Shape, World, WorldSet};
 
 use trit_input::{InputFrame, InputSource};
@@ -72,6 +75,7 @@ use trit_view_adapter::{
     PointerSample, SceneFrame, ShapeSpec, ViewAdapter, ViewBackend,
 };
 
+use self::runtime_cloth::RuntimeCloth;
 pub use self::runtime_helpers::coalesce_pointer;
 use self::runtime_helpers::*;
 use self::runtime_types::*;
@@ -129,6 +133,9 @@ pub struct Runtime {
     next_scene_id: u32,
     /// Camera position per scene, parallel to `scene_ids`.
     views: Vec<SceneView>,
+    /// Optional cloth layers keyed by runtime scene id. Each layer is stepped
+    /// once after its fixed step, in ascending scene-id order.
+    cloth: BTreeMap<SceneId, RuntimeCloth>,
     /// Index into `scenes` that the render path draws. Logic ticks every scene.
     active_scene: usize,
     /// Input pushed by the caller for the next frame (see [`Runtime::frame_with_input`]).

@@ -245,6 +245,19 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/quality.ps1
 
 **边界**：接入的是通用场景栈（`trit-scene` / `trit-scene-runtime` / `trit-replay`），`trit-runtime::Runtime` 的整数 `WorldSet` 尚未直接持有布料；游戏循环可在固定步 `simulate` 回调中推进独立的 `SceneRuntime`。场景文本中的 `cloth.positions` 是 mm 量化观测/存档输出，浮点权威状态与求解历史保存在 `ClothSystem` 检查点中；当前只支持 `res × res` 方形网格与 `j == 0` 钉住行，尚未接入三角网格资产导入、体碰撞/SDF 与 tet 可变形体。
 
+### 布料接入 `Runtime`、任意三角网格与 SDF 碰撞体（第 135 轮，2026-12-28）
+
+| 项 | 实现 |
+| --- | --- |
+| `Runtime` 直接拥有布料 | `Runtime` 新增 `cloth: BTreeMap<SceneId, RuntimeCloth>`；`attach_cloth` / `attach_cloth_with` / `remove_cloth` / `cloth_ids` / `cloth_scene(_mut)` / `cloth_system(_mut)`；owned 固定步在 `WorldSet::tick` 之后按 `SceneId` 升序步进所有布料层，失败返回 `RuntimeError::Cloth`；`remove_scene` / `with_scenes` 清理布料 |
+| 运行时检查点 v2 | `RuntimeCheckpoint` 头升级为 `TRIT_RUNTIME_CHECKPOINT 2`（仍接受 v1 无布料旧检查点），尾部 `#trit-runtime-cloth` 段按字节长度保存每个布料层的场景文本与 `ClothSystem::state_text()`；校验阶段先解析场景并验证求解器状态，恢复保留已有 `ClothSystem` 的网络、逐位续跑 |
+| 任意三角网格 | `trit-cloth` 新增 `cloth.mesh`（`vertices` + `faces`）、`cloth.pin_indices`、`spawn_cloth_mesh` / `pin_indices_component`；上限 512 顶点 / 1024 三角形，`spawn_cloth_mesh` 先经求解器校验再改场景；`ClothSystem` 状态格式升级 `trit-cloth-system 2`（保存 mesh 拓扑，仍读 v1 网格状态） |
+| 静态 SDF 碰撞体 | `nedo-trit::api` 新增 `ClothCollider`（`Sphere` / `Box` / `Capsule` / `Torus`）与 `ClothSim::set_colliders`；`trit-cloth` 新增 `cloth.colliders` 组件（mm），严格校验字段/正值并每步应用，空列表清除碰撞体 |
+
+**验证**：`cargo test -p nedo-trit -p trit-cloth -p trit-runtime --offline`：`nedo-trit` **25 passed**、`trit-cloth` **8 passed**（2 unit + 6 integration）、`trit-runtime` **109 passed**（含 `runtime_cloth` 2 项、`checkpoint` 14 项、`layers` 2 项）；三 crate `cargo clippy --all-targets --offline -- -D warnings` 与 `cargo fmt` 通过；`check-render-boundary.ps1` 扫描 46 manifests OK。
+
+**边界**：布料仍通过 `Runtime` 自有的独立 `trit_scene::Scene` 存储，不塞进 `WorldSet` 的整数物理 body 表；每个 runtime 固定步只调用一次 `step_scene`（`ClothSpec::dt_ns` 应与固定步一致，不自动子步）；碰撞体是静态 SDF，不跟随 `World` 刚体；尚未接 OBJ 网格碰撞体、tet 可变形体、多层 stitches/attachment 组件化或布料网格渲染实例；全仓 `cargo test --workspace` 与 Lean 本轮未跑。
+
 ## 分支、标签与换行
 
 - 主线只有 `main`：一个里程碑一次提交，直接落主干（125 次提交、零长期分支）。要并行实验就开

@@ -48,6 +48,8 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "trit-input",
             "trit-world",
             "trit-sim",
+            "trit-scene",
+            "trit-cloth",
         ],
     ),
     ("trit-swrast", &["trit-view-adapter", "trit-spatial"]),
@@ -133,7 +135,12 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("nedo-trit", &["trit-rig"]),
     (
         "trit-cloth",
-        &["trit-scene", "trit-scene-runtime", "trit-replay", "nedo-trit"],
+        &[
+            "trit-scene",
+            "trit-scene-runtime",
+            "trit-replay",
+            "nedo-trit",
+        ],
     ),
 ];
 

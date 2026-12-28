@@ -349,7 +349,7 @@ fn invalid_versions_duplicate_missing_overflow_and_nonfinite_fields_are_rejected
     source.schedule_timer(3, Some(2)).unwrap();
     let text = source.checkpoint().to_text();
     let bad = vec![
-        text.replacen("TRIT_RUNTIME_CHECKPOINT 1", "TRIT_RUNTIME_CHECKPOINT 99", 1),
+        text.replacen("TRIT_RUNTIME_CHECKPOINT 2", "TRIT_RUNTIME_CHECKPOINT 99", 1),
         text.replacen("next_tick 0", "next_tick 0\nnext_tick 0", 1),
         text.replacen("max_steps 8\n", "", 1),
         replace_field(&text, "next_tick", "18446744073709551616"),

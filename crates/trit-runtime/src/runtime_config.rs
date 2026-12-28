@@ -44,6 +44,7 @@ impl Runtime {
             scene_ids: Vec::new(),
             next_scene_id: 1,
             views: Vec::new(),
+            cloth: BTreeMap::new(),
             active_scene: 0,
             supplied: None,
             supplied_pointer: None,

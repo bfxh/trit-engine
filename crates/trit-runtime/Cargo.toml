@@ -14,6 +14,8 @@ trit-view-adapter = { path = "../trit-view-adapter" }
 trit-latency = { path = "../trit-latency" }
 trit-input = { path = "../trit-input" }
 trit-world = { path = "../trit-world" }
+trit-scene = { path = "../trit-scene" }
+trit-cloth = { path = "../trit-cloth" }
 
 [dev-dependencies]
 trit-spatial = { path = "../trit-spatial" }

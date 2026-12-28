@@ -14,10 +14,126 @@
 //!   scene components, tests and demos.
 
 pub use crate::infer::Network;
+use crate::rollout::bodies::SdfShape;
 use crate::rollout::{
-    ClothModel, Config, Control, StitchData, V3, empty_body, initial_state, new_solver,
-    state_from_snapshot_text, state_snapshot_text,
+    ClothModel, Config, Control, StitchData, V3, body_from_sdf_shapes, empty_body, initial_state,
+    new_solver, state_from_snapshot_text, state_snapshot_text,
 };
+
+/// Analytic signed-distance collider in world coordinates (metres).
+///
+/// Colliders are static and shared by every cloth vertex; contacts are handled
+/// by NeDO's incremental body-contact potential and friction. The torus is
+/// aligned with the Y axis (major radius in XZ, minor radius tube).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClothCollider {
+    /// Sphere at `center` with positive `radius`.
+    Sphere {
+        /// Centre in metres.
+        center: [f32; 3],
+        /// Radius in metres, `> 0`.
+        radius: f32,
+    },
+    /// Axis-aligned box at `center` with positive half extents.
+    Box {
+        /// Centre in metres.
+        center: [f32; 3],
+        /// Half extents in metres, each `> 0`.
+        half: [f32; 3],
+    },
+    /// Capsule from `a` to `b` with positive `radius`.
+    Capsule {
+        /// First segment endpoint in metres.
+        a: [f32; 3],
+        /// Second segment endpoint in metres.
+        b: [f32; 3],
+        /// Radius in metres, `> 0`.
+        radius: f32,
+    },
+    /// Y-axis torus at `center`.
+    Torus {
+        /// Centre in metres.
+        center: [f32; 3],
+        /// Distance from the ring centre to the tube centre, `> 0`.
+        major_radius: f32,
+        /// Tube radius, `> 0`.
+        minor_radius: f32,
+    },
+}
+
+impl ClothCollider {
+    fn validate(&self) -> Result<(), String> {
+        let point = |name: &str, p: &[f32; 3]| -> Result<(), String> {
+            if p.iter().all(|v| v.is_finite()) {
+                Ok(())
+            } else {
+                Err(format!("cloth collider {name} must be finite"))
+            }
+        };
+        let positive = |name: &str, value: f32| -> Result<(), String> {
+            if value.is_finite() && value > 0.0 {
+                Ok(())
+            } else {
+                Err(format!("cloth collider {name} must be finite and positive"))
+            }
+        };
+        match self {
+            Self::Sphere { center, radius } => {
+                point("center", center)?;
+                positive("radius", *radius)
+            }
+            Self::Box { center, half } => {
+                point("center", center)?;
+                if half.iter().all(|v| v.is_finite() && *v > 0.0) {
+                    Ok(())
+                } else {
+                    Err("cloth collider half extents must be finite and positive".to_owned())
+                }
+            }
+            Self::Capsule { a, b, radius } => {
+                point("a", a)?;
+                point("b", b)?;
+                positive("radius", *radius)
+            }
+            Self::Torus {
+                center,
+                major_radius,
+                minor_radius,
+            } => {
+                point("center", center)?;
+                positive("major_radius", *major_radius)?;
+                positive("minor_radius", *minor_radius)
+            }
+        }
+    }
+
+    fn to_sdf(&self) -> SdfShape {
+        match *self {
+            Self::Sphere { center, radius } => SdfShape::Sphere {
+                center: V3(center),
+                radius,
+            },
+            Self::Box { center, half } => SdfShape::Box {
+                center: V3(center),
+                half: V3(half),
+            },
+            Self::Capsule { a, b, radius } => SdfShape::Capsule {
+                a: V3(a),
+                b: V3(b),
+                radius,
+            },
+            Self::Torus {
+                center,
+                major_radius,
+                minor_radius,
+            } => SdfShape::Torus {
+                center: V3(center),
+                major: major_radius,
+                minor: minor_radius,
+            },
+        }
+    }
+}
 
 /// Configuration for one cloth simulation.
 #[derive(Clone, Debug, PartialEq)]
@@ -217,6 +333,23 @@ impl ClothSim {
         self.prescribe_pins = prescribe;
     }
 
+    /// Replaces the static collision bodies with analytic SDF colliders.
+    ///
+    /// Passing an empty slice clears all colliders. Colliders do not enter the
+    /// solver state snapshot: the caller owns them and must restore them again
+    /// after [`ClothSim::restore_snapshot_text`].
+    pub fn set_colliders(&mut self, colliders: &[ClothCollider]) -> Result<(), String> {
+        for collider in colliders {
+            collider.validate()?;
+        }
+        self.body = if colliders.is_empty() {
+            empty_body()
+        } else {
+            body_from_sdf_shapes(colliders.iter().map(ClothCollider::to_sdf).collect())
+        };
+        Ok(())
+    }
+
     /// Adds a velocity impulse (m/s) to one vertex.
     pub fn apply_velocity_impulse(
         &mut self,
@@ -404,5 +537,55 @@ mod tests {
         let snapshot = sim.snapshot_text().replace("nv 9", "nv 8");
         assert!(sim.restore_snapshot_text(&snapshot).is_err());
         assert_eq!(sim.frame(), 0);
+    }
+
+    #[test]
+    fn box_collider_supports_unpinned_cloth_and_clears() {
+        let options = ClothOptions {
+            iterations: 8,
+            ..ClothOptions::default()
+        };
+        let (rest, faces) = grid_cloth_mesh(3, 0.1, 0.15).expect("grid");
+        let mut sim =
+            ClothSim::new(&rest, &faces, &options, Network::gradient_descent(4.0)).expect("sim");
+        let floor = ClothCollider::Box {
+            center: [0.0, -0.05, 0.0],
+            half: [0.5, 0.05, 0.5],
+        };
+        sim.set_colliders(std::slice::from_ref(&floor))
+            .expect("collider");
+        for _ in 0..600 {
+            sim.step().expect("step");
+        }
+        let min_y = sim
+            .positions()
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            min_y > -0.05 && min_y < 0.05,
+            "cloth should rest near the box top, min_y={min_y}"
+        );
+        // Clearing colliders makes the cloth fall through the old floor again.
+        sim.set_colliders(&[]).expect("clear colliders");
+        for _ in 0..300 {
+            sim.step().expect("step");
+        }
+        let cleared_y = sim
+            .positions()
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            cleared_y < -0.05,
+            "cleared colliders must stop constraining cloth, min_y={cleared_y}"
+        );
+        assert!(
+            sim.set_colliders(&[ClothCollider::Sphere {
+                center: [0.0, 0.0, 0.0],
+                radius: 0.0,
+            }])
+            .is_err()
+        );
     }
 }

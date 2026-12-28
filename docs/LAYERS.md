@@ -38,7 +38,7 @@
 | L1 | `trit-input` | `InputFrame`、`InputSource`、队列与折叠 | 无（只用外部 `lssmj-view` 的按键/指针类型） | 帧循环、渲染器、快照 |
 | L2 | `trit-sim` | body 表、扫掠响应、动量交换、步末接触观察 | spatial | 帧循环、像素、检查器 |
 | L2 | `trit-world` | zone（场景）、body、可移动的带 id 静态体、触发器、接触边沿、空间查询、每 tick 重建的网格 | sim · spatial | 帧循环、渲染器、快照 |
-| L3 | `trit-runtime` | 帧循环、状态机、固定步、提交、输入接 tick、拥有世界 | kernel · latency · view-adapter · input · world（生产）/ sim · check（仅测试） | 像素怎么来、按键从哪个设备来 |
+| L3 | `trit-runtime` | 帧循环、状态机、固定步、提交、输入接 tick、拥有世界与可选布料层 | kernel · latency · view-adapter · input · world · scene · cloth（生产）/ sim · check（仅测试） | 像素怎么来、按键从哪个设备来 |
 | L3 | `trit-game` | 玩家规则：输入意图 → 速度，重力/跳跃/落地探测；跑在 `World::tick` 之前 | spatial · world | 帧循环、渲染器、检查器、帧格式 |
 | L3 | `trit-check` | 只看位置的场景体检（可接调用方的体表，也可接循环拥有的世界与关卡几何） | spatial · world | 帧循环、渲染器、怎么 tick |
 | L3 | `trit-store` | Journal / Snapshot / CAS / GC | kernel | 帧内的一切 |
@@ -57,6 +57,7 @@
 | 独立 | `trit-l10n` | Locale、消息表、回退/插值、目录加载与确定性文本 | 无（不依赖运行时/World/渲染） |
 | 独立 | `trit-rig` | 自动绑骨与蒙皮：体素域与测地教师权重、无模板骨架提取、Q16 蒙皮权重、端侧本地小网络蒸馏（纯 Rust 零依赖） | 无（不依赖运行时/World/求解器/渲染） |
 | 独立 | `nedo-trit` | 纯 Rust NeDO 神经布料/软体/tet/关节/蒙皮体 rollout 与 NTP 多 trit 权重打包（不再依赖旧仓 `trit-core`，内置 5-trit/byte 线格式） | `trit-rig`（仅做蒙皮体骨架与权重） |
+| L3（通用场景） | `trit-cloth` | NeDO 布料场景组件（`cloth` / `cloth.positions` / `cloth.pins` / `cloth.pin_indices` / `cloth.impulse` / `cloth.mesh` / `cloth.colliders`）、`ClothSystem` 固定步系统与检查点、`SceneReplay` 录制/播放 | `trit-scene` · `trit-scene-runtime` · `trit-replay` · `nedo-trit`；不认帧契约、渲染或 `trit-runtime` |
 | 质量（harness） | `trit-qa` | golden 兼容基线（v1 冻结 + v2 当前）、格式版本迁移/检测（含 v1→v2）、确定性 fuzz/属性、10k 实体与高丢包 soak、基准预算、质量脚本/CI | 不进入运行时依赖图；只读调用各格式/资产/编辑 crate API 与 `trit-netcode`；不伪造历史版本格式 |
 | L3 | `trit-mod` | manifest 治理、确定性脚本 VM、预算内命令产出 | kernel | 可变世界、帧循环、渲染 |
 | L3 | `trit-link` | 服务器权威命令、快照与有界 wire 协议 | kernel · world | 帧循环、求解器、渲染 |
@@ -713,3 +714,4 @@ Boot ──► Running ──► Paused
 
 **v1.3 补充（2026-12-27）**：`trit-world` 形状查询补齐 `overlaps_sphere(_filtered)` / `cast_sphere(_filtered)`（球对盒按最近点距离平方、对竖直胶囊按线段距离加半径和；扫掠对盒是圆角闵可夫斯基和、对胶囊加半径后分段二次求根，平手 body 优先），并新增 `World::set_body_orientation_q30`（仅球体，写入当前与上一朝向）。新增桥接 crate `trit-bridge`（依赖 `trit-physics` + `trit-world`，`layers.rs` `ALLOWED` 同步）：mm↔m、mm/s↔m/s、mrad/s↔rad/s 换算、Q30 四元数↔`Quat`、`body_shape`/`static_shape`/`desc_from_body`/`import_body`/`import_static`/`import_zone`/`export_body`/`export_body_to_world`/`export_zone`。盒/带段胶囊只导入导出位置与速度，只有球体往返朝向与自旋。两个底层 crate 互不依赖，分层不变。
 **v1.4 补充（2026-12-28）**：新增 `trit-cloth`（依赖 `trit-scene`、`trit-scene-runtime`、`trit-replay`、`nedo-trit`）把 NeDO 神经布料以 `cloth` / `cloth.positions` / `cloth.pins` / `cloth.impulse` 组件接入通用场景文本、固定步 `SceneRuntime`（含检查点）和 `SceneReplay`；`nedo-trit` 增加库接口、确定性解析负梯度权重与状态快照，`SkinnedBody` 改用双四元数蒙皮；`trit-rig` 增加 `subdivide_long_bones` / `auto_rig_with_min_joints`。`ALLOWED` 已同步；不触碰 `trit-world` 整数物理、场景 v20/replay v10 与渲染边界。
+**v1.5 补充（2026-12-28）**：`trit-runtime` 允许并实际依赖 `trit-scene` 与 `trit-cloth`，新增按 `SceneId` 归属的布料层（`attach_cloth*` / `remove_cloth` / `cloth_scene*` / `cloth_ids`）与 `RuntimeError::Cloth`，owned 固定步在 `WorldSet::tick` 后步进布料；`RuntimeCheckpoint` 升级 v2（尾部 `#trit-runtime-cloth` 段，仍读 v1）。`trit-cloth` 新增 `cloth.mesh` / `cloth.pin_indices` / `cloth.colliders` 与 `spawn_cloth_mesh`，系统状态升级 `trit-cloth-system 2`；`nedo-trit::api` 新增 `ClothCollider` / `ClothSim::set_colliders`。布料仍是独立 `trit_scene::Scene`，不进入 `trit-world` 的整数 body 表；`trit-world` 场景 v20 / `trit-replay` 回放 v10 与渲染边界不变。

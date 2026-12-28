@@ -117,6 +117,8 @@ pub enum RuntimeError {
     State(GameState),
     /// An owned-world frame was requested but the runtime has no [`World`].
     NoWorld,
+    /// A cloth layer failed while stepping or validating its scene.
+    Cloth(String),
 }
 
 impl fmt::Display for RuntimeError {
@@ -129,6 +131,7 @@ impl fmt::Display for RuntimeError {
                 f,
                 "no world: call Runtime::with_world or attach_scene first"
             ),
+            Self::Cloth(error) => write!(f, "cloth: {error}"),
         }
     }
 }
@@ -138,7 +141,7 @@ impl Error for RuntimeError {
         match self {
             Self::Adapter(error) => Some(error),
             Self::Trace(error) => Some(error),
-            Self::State(_) | Self::NoWorld => None,
+            Self::State(_) | Self::NoWorld | Self::Cloth(_) => None,
         }
     }
 }

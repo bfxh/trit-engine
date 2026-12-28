@@ -27,6 +27,7 @@ impl Runtime {
             self.notify(RuntimeEvent::SceneRemoved(id));
         }
         self.camera_follow = None;
+        self.cloth.clear();
         self.scenes = scenes;
         self.pack = None;
         self.active_scene = 0;
@@ -146,6 +147,7 @@ impl Runtime {
         let index = self.scene_index(id)?;
         let previous = self.active_scene();
         let world = self.scenes.remove(index)?;
+        self.cloth.remove(&id);
         self.scene_ids.remove(index);
         self.views.remove(index);
         if self.scenes.is_empty() {

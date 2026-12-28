@@ -1,6 +1,6 @@
 //! Session checkpoints reuse scene text; the destination keeps its graph and asset table.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
@@ -8,16 +8,35 @@ use std::path::{Path, PathBuf};
 use std::str::{FromStr, Lines, SplitWhitespace};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use trit_cloth::ClothSystem;
 use trit_kernel::{FrameId, Vec3Mm, WorldPos};
 use trit_latency::{FrameClock, PresentPolicy};
+use trit_scene::Scene;
 use trit_view_adapter::{CameraDrive, CameraDriveState};
 use trit_world::{SceneError, WorldSet};
 
+use crate::runtime_cloth::RuntimeCloth;
 use crate::timers::{TimerSnapshot, Timers};
 use crate::{CameraFollow, GameState, Runtime, SceneId, SceneView, TimerError};
 
-const HEADER: &str = "TRIT_RUNTIME_CHECKPOINT 1";
+const HEADER: &str = "TRIT_RUNTIME_CHECKPOINT 2";
+const HEADER_V1: &str = "TRIT_RUNTIME_CHECKPOINT 1";
+const CLOTH_MARKER: &str = "\n#trit-runtime-cloth\n";
 static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+
+/// One cloth layer captured in a runtime checkpoint.
+#[derive(Clone, Debug)]
+struct ClothCheckpoint {
+    scene_id: u32,
+    scene_text: String,
+    state_text: String,
+}
+
+struct ValidatedCloth {
+    scene_id: u32,
+    scene: Scene,
+    state_text: String,
+}
 
 /// Persistent session state; graph and asset bytes must already match at the destination.
 #[derive(Clone, Debug)]
@@ -45,6 +64,7 @@ pub struct RuntimeCheckpoint {
     active_scene: usize,
     camera_follow: Option<CameraFollow>,
     timers: TimerSnapshot,
+    cloth: Vec<ClothCheckpoint>,
 }
 
 /// A checkpoint could not be parsed, validated, committed, or restored.
@@ -58,6 +78,8 @@ pub enum CheckpointError {
     Scene(SceneError),
     /// Timer handles or deadlines are invalid.
     Timer(TimerError),
+    /// A cloth scene or solver snapshot is invalid.
+    Cloth(String),
     /// A camera references a frame absent from the destination graph.
     MissingFrame(FrameId),
     /// Restoring into a terminal runtime is forbidden.
@@ -71,6 +93,7 @@ impl fmt::Display for CheckpointError {
             Self::Invalid(message) => write!(f, "invalid checkpoint: {message}"),
             Self::Scene(error) => write!(f, "checkpoint worlds: {error}"),
             Self::Timer(error) => write!(f, "checkpoint timers: {error}"),
+            Self::Cloth(error) => write!(f, "checkpoint cloth: {error}"),
             Self::MissingFrame(id) => write!(f, "checkpoint camera frame is missing: {id}"),
             Self::Shutdown => f.write_str("cannot restore a shut-down runtime"),
         }
@@ -83,7 +106,7 @@ impl std::error::Error for CheckpointError {
             Self::Io(error) => Some(error),
             Self::Scene(error) => Some(error),
             Self::Timer(error) => Some(error),
-            Self::Invalid(_) | Self::MissingFrame(_) | Self::Shutdown => None,
+            Self::Invalid(_) | Self::Cloth(_) | Self::MissingFrame(_) | Self::Shutdown => None,
         }
     }
 }
@@ -216,20 +239,43 @@ impl RuntimeCheckpoint {
         }
         let _ = writeln!(out, "worlds");
         out.push_str(&self.worlds);
+        if !self.cloth.is_empty() {
+            out.push_str(CLOTH_MARKER);
+            for cloth in &self.cloth {
+                let _ = writeln!(
+                    out,
+                    "cloth {} {} {}",
+                    cloth.scene_id,
+                    cloth.scene_text.len(),
+                    cloth.state_text.len()
+                );
+                out.push_str(&cloth.scene_text);
+                out.push_str(&cloth.state_text);
+            }
+        }
         out
     }
 
     /// Parse strictly; destination frame references are checked when restoring.
     pub fn from_text(text: &str) -> Result<Self, CheckpointError> {
-        let (header, worlds) = text
+        let (header, rest) = text
             .split_once("\nworlds\n")
             .or_else(|| text.split_once("\r\nworlds\r\n"))
             .ok_or_else(|| invalid("missing worlds separator"))?;
+        let (worlds, cloth_block) = match rest.split_once(CLOTH_MARKER) {
+            Some((worlds, block)) => (worlds, Some(block)),
+            None => (rest, None),
+        };
         let mut reader = Reader {
             lines: header.lines(),
         };
-        if reader.lines.next() != Some(HEADER) {
-            return Err(invalid("unsupported version header"));
+        let version = match reader.lines.next() {
+            Some(HEADER) => 2,
+            Some(HEADER_V1) => 1,
+            _ => return Err(invalid("unsupported version header")),
+        };
+        if version == 1 && cloth_block.is_some() {
+            return Err(invalid("version 1 checkpoint cannot contain cloth layers"));
         }
         let next_frame = reader.scalar("next_frame")?;
         let next_tick = reader.scalar("next_tick")?;
@@ -326,6 +372,10 @@ impl RuntimeCheckpoint {
         if reader.lines.next().is_some() {
             return Err(invalid("unexpected field before worlds"));
         }
+        let cloth = match cloth_block {
+            Some(block) => parse_cloth_block(block)?,
+            None => Vec::new(),
+        };
         let checkpoint = Self {
             worlds: worlds.to_owned(),
             camera,
@@ -354,6 +404,7 @@ impl RuntimeCheckpoint {
                 next_id,
                 entries,
             },
+            cloth,
         };
         checkpoint.validate()?;
         Ok(checkpoint)
@@ -417,7 +468,9 @@ impl RuntimeCheckpoint {
         Self::from_text(&fs::read_to_string(path)?)
     }
 
-    fn validate(&self) -> Result<(WorldSet, CameraDrive, Timers), CheckpointError> {
+    fn validate(
+        &self,
+    ) -> Result<(WorldSet, CameraDrive, Timers, Vec<ValidatedCloth>), CheckpointError> {
         let drive =
             CameraDrive::from_state(self.drive).ok_or_else(|| invalid("invalid camera drive"))?;
         if !self.interpolation_alpha.is_finite() || !(0.0..=1.0).contains(&self.interpolation_alpha)
@@ -472,7 +525,26 @@ impl RuntimeCheckpoint {
         {
             return Err(invalid("camera follow scene is missing"));
         }
-        Ok((worlds, drive, timers))
+        let mut cloth_ids = BTreeSet::new();
+        let mut cloth = Vec::with_capacity(self.cloth.len());
+        for item in &self.cloth {
+            let scene_id = SceneId(item.scene_id);
+            if !ids.contains(&scene_id) {
+                return Err(invalid("cloth layer references a missing scene"));
+            }
+            if !cloth_ids.insert(scene_id) {
+                return Err(invalid("duplicate cloth layer for one scene"));
+            }
+            let scene = Scene::from_text(&item.scene_text)
+                .map_err(|error| CheckpointError::Cloth(error.to_string()))?;
+            ClothSystem::validate_state_text(&item.state_text).map_err(CheckpointError::Cloth)?;
+            cloth.push(ValidatedCloth {
+                scene_id: item.scene_id,
+                scene,
+                state_text: item.state_text.clone(),
+            });
+        }
+        Ok((worlds, drive, timers, cloth))
     }
 }
 
@@ -510,6 +582,15 @@ impl Runtime {
             active_scene: self.active_scene,
             camera_follow: self.camera_follow,
             timers: self.timers.snapshot(),
+            cloth: self
+                .cloth
+                .iter()
+                .map(|(id, layer)| ClothCheckpoint {
+                    scene_id: id.get(),
+                    scene_text: layer.scene.to_text(),
+                    state_text: layer.system.state_text(),
+                })
+                .collect(),
         }
     }
 
@@ -521,7 +602,7 @@ impl Runtime {
         if self.state.state().is_terminal() {
             return Err(CheckpointError::Shutdown);
         }
-        let (worlds, drive, timers) = checkpoint.validate()?;
+        let (worlds, drive, timers, cloth) = checkpoint.validate()?;
         for camera in [checkpoint.camera, checkpoint.prev_camera]
             .into_iter()
             .chain(
@@ -539,7 +620,33 @@ impl Runtime {
         state
             .replay_to(checkpoint.state)
             .map_err(|_| CheckpointError::Shutdown)?;
+        // Existing systems keep their loaded network while restoring state.
+        let mut existing_cloth = std::mem::take(&mut self.cloth);
+        let mut restored_cloth = BTreeMap::new();
+        let mut cloth_error = None;
+        for item in cloth {
+            let scene_id = SceneId(item.scene_id);
+            let mut system = existing_cloth
+                .remove(&scene_id)
+                .map(|layer| layer.system)
+                .unwrap_or_default();
+            if let Err(error) = system.load_state_text(&item.state_text) {
+                cloth_error = Some(CheckpointError::Cloth(error));
+                break;
+            }
+            restored_cloth.insert(scene_id, RuntimeCloth::new(item.scene, system));
+        }
+        if let Some(error) = cloth_error {
+            // Put back every layer that was not consumed (already restored ones
+            // are valid states for the same scene).
+            for (id, layer) in restored_cloth {
+                existing_cloth.insert(id, layer);
+            }
+            self.cloth = existing_cloth;
+            return Err(error);
+        }
         // All fallible work is complete before changing any destination field.
+        self.cloth = restored_cloth;
         self.scenes = worlds;
         self.camera = checkpoint.camera;
         self.prev_camera = checkpoint.prev_camera;
@@ -578,6 +685,53 @@ impl Runtime {
 
 fn invalid(message: impl Into<String>) -> CheckpointError {
     CheckpointError::Invalid(message.into())
+}
+
+fn parse_cloth_block(block: &str) -> Result<Vec<ClothCheckpoint>, CheckpointError> {
+    let bytes = block.as_bytes();
+    let mut cursor = 0usize;
+    let mut out = Vec::new();
+    while cursor < bytes.len() {
+        let line_end = block[cursor..]
+            .find('\n')
+            .map_or(bytes.len(), |offset| cursor + offset);
+        let line = &block[cursor..line_end];
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() != 4 || tokens[0] != "cloth" {
+            return Err(invalid("bad cloth layer header"));
+        }
+        let scene_id: u32 = parse(tokens[1], "cloth scene_id")?;
+        let scene_len: usize = parse(tokens[2], "cloth scene_len")?;
+        let state_len: usize = parse(tokens[3], "cloth state_len")?;
+        let mut offset = if line_end < bytes.len() {
+            line_end + 1
+        } else {
+            line_end
+        };
+        let scene_end = offset
+            .checked_add(scene_len)
+            .ok_or_else(|| invalid("cloth scene length overflow"))?;
+        let state_end = scene_end
+            .checked_add(state_len)
+            .ok_or_else(|| invalid("cloth state length overflow"))?;
+        if state_end > bytes.len() {
+            return Err(invalid("cloth layer payload is truncated"));
+        }
+        let scene_text = std::str::from_utf8(&bytes[offset..scene_end])
+            .map_err(|_| invalid("cloth scene text is not UTF-8"))?
+            .to_owned();
+        let state_text = std::str::from_utf8(&bytes[scene_end..state_end])
+            .map_err(|_| invalid("cloth state text is not UTF-8"))?
+            .to_owned();
+        out.push(ClothCheckpoint {
+            scene_id,
+            scene_text,
+            state_text,
+        });
+        offset = state_end;
+        cursor = offset;
+    }
+    Ok(out)
 }
 
 fn optional<T: fmt::Display>(value: Option<T>) -> String {

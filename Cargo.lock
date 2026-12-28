@@ -1946,9 +1946,11 @@ name = "trit-runtime"
 version = "0.1.0"
 dependencies = [
  "trit-check",
+ "trit-cloth",
  "trit-input",
  "trit-kernel",
  "trit-latency",
+ "trit-scene",
  "trit-sim",
  "trit-spatial",
  "trit-view-adapter",

@@ -2141,6 +2141,14 @@ pub(crate) fn empty_body() -> Body {
     }
 }
 
+/// Builds a collision body from analytic SDF shapes exposed through the public
+/// cloth API.
+pub(crate) fn body_from_sdf_shapes(shapes: Vec<SdfShape>) -> Body {
+    Body {
+        components: shapes.into_iter().map(BodyComponent::from_sdf).collect(),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Config {
     pub dt: f32,

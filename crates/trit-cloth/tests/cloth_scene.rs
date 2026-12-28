@@ -1,9 +1,12 @@
 //! Integration tests for the NeDO cloth scene/runtime/replay adapter.
 
+use std::collections::BTreeMap;
+
 use trit_cloth::{
-    add_cloth_system, impulse_component, pins_component, play_cloth_replay, read_cloth_positions,
-    record_cloth_replay, spawn_cloth, ClothError, ClothSpec, ClothSystem, CLOTH_IMPULSE_COMPONENT,
-    CLOTH_PINS_COMPONENT, CLOTH_POSITIONS_COMPONENT,
+    add_cloth_system, impulse_component, pin_indices_component, pins_component, play_cloth_replay,
+    read_cloth_positions, record_cloth_replay, spawn_cloth, spawn_cloth_mesh, ClothError,
+    ClothSpec, ClothSystem, CLOTH_COLLIDERS_COMPONENT, CLOTH_IMPULSE_COMPONENT,
+    CLOTH_PINS_COMPONENT, CLOTH_PIN_INDICES_COMPONENT, CLOTH_POSITIONS_COMPONENT,
 };
 use trit_replay::{digest_scene, SceneReplay, SceneReplayCommand};
 use trit_scene::{ComponentValue, Scene};
@@ -215,4 +218,174 @@ fn invalid_spec_and_impulse_are_rejected_before_mutation() {
     assert_ne!(before, with_bad);
     system.step_scene(&mut scene).expect("recover");
     let _ = CLOTH_POSITIONS_COMPONENT;
+}
+
+fn box_collider(center_mm: [i64; 3], half_mm: [i64; 3]) -> ComponentValue {
+    let mut map = BTreeMap::new();
+    map.insert("kind".to_owned(), ComponentValue::Text("box".to_owned()));
+    map.insert("center_mm".to_owned(), ComponentValue::Vec3i(center_mm));
+    map.insert("half_mm".to_owned(), ComponentValue::Vec3i(half_mm));
+    ComponentValue::Map(map)
+}
+
+fn mesh_square(rest: &[[i64; 3]]) -> (Vec<[i64; 3]>, Vec<[usize; 3]>) {
+    (rest.to_vec(), vec![[0, 1, 2], [0, 2, 3]])
+}
+
+#[test]
+fn mesh_cloth_with_colliders_checkpoints_and_continues_identically() {
+    let spec = ClothSpec {
+        iterations: 4,
+        dt_ns: 3_333_333,
+        pin_row: false,
+        ..ClothSpec::default()
+    };
+    let (rest, faces) = mesh_square(&[
+        [-50, 100, -50],
+        [50, 100, -50],
+        [50, 100, 50],
+        [-50, 100, 50],
+    ]);
+    let mut scene = Scene::new();
+    let entity = spawn_cloth_mesh(&mut scene, &spec, &rest, &faces).expect("spawn mesh cloth");
+    scene
+        .set_component(
+            entity,
+            CLOTH_PIN_INDICES_COMPONENT,
+            pin_indices_component(&[0, 1]),
+        )
+        .expect("pin indices");
+    scene
+        .set_component(
+            entity,
+            CLOTH_COLLIDERS_COMPONENT,
+            ComponentValue::List(vec![box_collider([0, -50, 0], [500, 50, 500])]),
+        )
+        .expect("colliders");
+    let mut runtime = SceneRuntime::new(scene, spec.dt_ns).expect("runtime");
+    add_cloth_system(&mut runtime, ClothSystem::default()).expect("add cloth system");
+    for _ in 0..30 {
+        runtime.step().expect("warm-up step");
+    }
+    let checkpoint = runtime.checkpoint().expect("checkpoint");
+    for _ in 0..10 {
+        runtime.step().expect("post-checkpoint step");
+    }
+    let after = read_cloth_positions(runtime.scene(), entity).expect("positions");
+    runtime
+        .restore_checkpoint(&checkpoint)
+        .expect("restore checkpoint");
+    for _ in 0..10 {
+        runtime.step().expect("replayed step");
+    }
+    let restored = read_cloth_positions(runtime.scene(), entity).expect("restored positions");
+    assert_eq!(
+        after, restored,
+        "mesh topology must survive state roundtrip"
+    );
+    // Pinned edge stays at rest height; colliders keep free vertices above ground.
+    assert_eq!(restored[0], rest[0]);
+    assert_eq!(restored[1], rest[1]);
+    for p in &restored[2..] {
+        assert!(p[1] > -80, "vertex fell through the box collider: {p:?}");
+    }
+    // Scene text round-trip with mesh topology and colliders stays deterministic.
+    let digest = scene_digest_after_steps(
+        &spec,
+        &rest,
+        &faces,
+        &ComponentValue::List(vec![box_collider([0, -50, 0], [500, 50, 500])]),
+    );
+    assert!(!digest.is_empty());
+}
+
+fn scene_digest_after_steps(
+    spec: &ClothSpec,
+    rest: &[[i64; 3]],
+    faces: &[[usize; 3]],
+    colliders: &ComponentValue,
+) -> String {
+    let mut scene = Scene::new();
+    let entity = spawn_cloth_mesh(&mut scene, spec, rest, faces).expect("spawn");
+    scene
+        .set_component(
+            entity,
+            CLOTH_PIN_INDICES_COMPONENT,
+            pin_indices_component(&[0, 1]),
+        )
+        .expect("pins");
+    scene
+        .set_component(entity, CLOTH_COLLIDERS_COMPONENT, colliders.clone())
+        .expect("colliders");
+    let mut scene_text = scene.to_text();
+    let mut roundtrip = Scene::from_text(&scene_text).expect("scene text roundtrip");
+    scene_text = roundtrip.to_text();
+    assert_eq!(scene_text, scene.to_text());
+    let entity_roundtrip = roundtrip
+        .entities_with_component("cloth")
+        .expect("cloth entities")
+        .into_iter()
+        .next()
+        .expect("one cloth");
+    let mut a = ClothSystem::default();
+    let mut b = ClothSystem::default();
+    for _ in 0..6 {
+        a.step_scene(&mut scene).expect("step a");
+        b.step_scene(&mut roundtrip).expect("step b");
+    }
+    assert_eq!(
+        read_cloth_positions(&scene, entity).expect("a"),
+        read_cloth_positions(&roundtrip, entity_roundtrip).expect("b")
+    );
+    assert_eq!(scene.to_text(), roundtrip.to_text());
+    format!("{:?}", digest_scene(&scene))
+}
+
+#[test]
+fn malformed_mesh_and_collider_are_rejected_without_mutation() {
+    let spec = ClothSpec {
+        pin_row: false,
+        ..test_spec()
+    };
+    let mut scene = Scene::new();
+    let entity = spawn_cloth(&mut scene, &spec).expect("spawn grid cloth for collider test");
+    let mut system = ClothSystem::default();
+    system.step_scene(&mut scene).expect("initial step");
+    let before = scene.to_text();
+    let mut bad = BTreeMap::new();
+    bad.insert("kind".to_owned(), ComponentValue::Text("sphere".to_owned()));
+    bad.insert("center_mm".to_owned(), ComponentValue::Vec3i([0, 0, 0]));
+    bad.insert("radius_mm".to_owned(), ComponentValue::Int(0));
+    scene
+        .set_component(
+            entity,
+            CLOTH_COLLIDERS_COMPONENT,
+            ComponentValue::List(vec![ComponentValue::Map(bad)]),
+        )
+        .expect("set bad collider");
+    let with_bad = scene.to_text();
+    assert!(matches!(
+        system.step_scene(&mut scene),
+        Err(ClothError::Invalid(_))
+    ));
+    assert_eq!(
+        scene.to_text(),
+        with_bad,
+        "failed validation must not mutate"
+    );
+    assert_ne!(before, with_bad);
+
+    let mut mesh_scene = Scene::new();
+    assert!(spawn_cloth_mesh(
+        &mut mesh_scene,
+        &spec,
+        &[[0, 0, 0], [10, 0, 0], [0, 10, 0]],
+        &[[0, 1, 5]],
+    )
+    .is_err());
+    assert!(mesh_scene
+        .entities_with_component("cloth")
+        .expect("entities")
+        .is_empty());
+    let _ = CLOTH_PINS_COMPONENT;
 }
