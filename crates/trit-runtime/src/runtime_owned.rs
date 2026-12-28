@@ -144,7 +144,7 @@ impl Runtime {
                 }
             }
             apply_camera_follow(camera, &scenes, follow);
-        });
+        })?;
         self.scenes = scenes;
         self.cloth = cloth;
         if let Some(error) = cloth_error {

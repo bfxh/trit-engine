@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 use trit_cloth::{
     add_cloth_system, impulse_component, pin_indices_component, pins_component, play_cloth_replay,
     read_cloth_positions, record_cloth_replay, spawn_cloth, spawn_cloth_mesh, ClothError,
-    ClothSpec, ClothSystem, CLOTH_COLLIDERS_COMPONENT, CLOTH_IMPULSE_COMPONENT,
-    CLOTH_PINS_COMPONENT, CLOTH_PIN_INDICES_COMPONENT, CLOTH_POSITIONS_COMPONENT,
+    ClothSpec, ClothSystem, CLOTH_ATTACHMENTS_COMPONENT, CLOTH_COLLIDERS_COMPONENT,
+    CLOTH_IMPULSE_COMPONENT, CLOTH_PINS_COMPONENT, CLOTH_PIN_INDICES_COMPONENT,
+    CLOTH_POSITIONS_COMPONENT, CLOTH_STITCHES_COMPONENT,
 };
 use trit_replay::{digest_scene, SceneReplay, SceneReplayCommand};
 use trit_scene::{ComponentValue, Scene};
@@ -199,6 +200,11 @@ fn scene_replay_reproduces_pin_and_impulse_commands() {
                 name: CLOTH_IMPULSE_COMPONENT.to_owned(),
                 value: impulse.clone(),
             }],
+            3 => vec![SceneReplayCommand::SetComponent {
+                entity,
+                name: CLOTH_STITCHES_COMPONENT.to_owned(),
+                value: stitch_component([0, 1, 2], 0.5, 10.0),
+            }],
             _ => Vec::new(),
         },
     )
@@ -220,8 +226,8 @@ fn scene_replay_reproduces_pin_and_impulse_commands() {
     assert_eq!(report.frames_played, 4);
     assert_eq!(report.final_digest, final_digest);
     assert_eq!(
-        report.effects.components_set, 2,
-        "two SetComponent commands should be applied"
+        report.effects.components_set, 3,
+        "three SetComponent commands should be applied"
     );
     assert_eq!(final_positions.len(), spec.vertex_count());
 }
@@ -528,4 +534,119 @@ fn malformed_mesh_and_collider_are_rejected_without_mutation() {
         .expect("entities")
         .is_empty());
     let _ = CLOTH_PINS_COMPONENT;
+}
+
+fn stitch_component(indices: [i64; 3], ratio: f64, stiffness: f64) -> ComponentValue {
+    let item = ComponentValue::Map(BTreeMap::from([
+        ("indices".to_owned(), ComponentValue::Vec3i(indices)),
+        ("ratio".to_owned(), ComponentValue::Float(ratio)),
+    ]));
+    ComponentValue::Map(BTreeMap::from([
+        ("stiffness".to_owned(), ComponentValue::Float(stiffness)),
+        ("items".to_owned(), ComponentValue::List(vec![item])),
+    ]))
+}
+
+fn attachment_component(vertex: i64, target_mm: [i64; 3], stiffness: f64) -> ComponentValue {
+    let item = ComponentValue::Map(BTreeMap::from([
+        ("vertex".to_owned(), ComponentValue::Int(vertex)),
+        ("target_mm".to_owned(), ComponentValue::Vec3i(target_mm)),
+    ]));
+    ComponentValue::Map(BTreeMap::from([
+        ("stiffness".to_owned(), ComponentValue::Float(stiffness)),
+        ("items".to_owned(), ComponentValue::List(vec![item])),
+    ]))
+}
+
+#[test]
+fn scene_stitches_and_attachments_drive_cloth_and_checkpoint() {
+    let spec = ClothSpec {
+        iterations: 8,
+        dt_ns: 4_000_000,
+        gravity_mm_s2: 0,
+        pin_row: false,
+        ..ClothSpec::default()
+    };
+    let rest = [
+        [-50, 100, -50],
+        [50, 100, -50],
+        [50, 100, 50],
+        [-50, 100, 50],
+        [200, 100, -50],
+        [300, 100, -50],
+        [300, 100, 50],
+        [200, 100, 50],
+    ];
+    let faces = [[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]];
+
+    let mut baseline_scene = Scene::new();
+    let baseline_id =
+        spawn_cloth_mesh(&mut baseline_scene, &spec, &rest, &faces).expect("baseline cloth");
+    let mut baseline = ClothSystem::default();
+    let mut constrained_scene = Scene::new();
+    let entity =
+        spawn_cloth_mesh(&mut constrained_scene, &spec, &rest, &faces).expect("constrained cloth");
+    constrained_scene
+        .set_component(
+            entity,
+            CLOTH_STITCHES_COMPONENT,
+            stitch_component([4, 0, 1], 0.5, 50.0),
+        )
+        .expect("set stitches");
+    constrained_scene
+        .set_component(
+            entity,
+            CLOTH_ATTACHMENTS_COMPONENT,
+            attachment_component(0, [0, 500, 0], 100.0),
+        )
+        .expect("set attachments");
+
+    // Scene text round-trips the new components and stays deterministic.
+    let text = constrained_scene.to_text();
+    let roundtrip = Scene::from_text(&text).expect("scene text roundtrip");
+    assert_eq!(roundtrip.to_text(), text);
+
+    let mut system = ClothSystem::default();
+    for _ in 0..30 {
+        baseline
+            .step_scene(&mut baseline_scene)
+            .expect("baseline step");
+        system.step_scene(&mut constrained_scene).expect("step");
+    }
+    let base_positions = read_cloth_positions(&baseline_scene, baseline_id).expect("baseline pos");
+    let positions = read_cloth_positions(&constrained_scene, entity).expect("constrained pos");
+    assert!(
+        positions[4][0] < base_positions[4][0] - 10,
+        "stitch should pull vertex 4 toward the other layer: base={}, stitched={}",
+        base_positions[4][0],
+        positions[4][0]
+    );
+    assert!(
+        positions[0][1] > base_positions[0][1] + 20,
+        "attachment should lift vertex 0: base={}, attached={}",
+        base_positions[0][1],
+        positions[0][1]
+    );
+
+    // Checkpoint restores both constraints through the scene snapshot.
+    let mut runtime = SceneRuntime::new(constrained_scene, spec.dt_ns).expect("runtime");
+    add_cloth_system(&mut runtime, ClothSystem::default()).expect("cloth system");
+    for _ in 0..5 {
+        runtime.step().expect("warmup");
+    }
+    let checkpoint = runtime.checkpoint().expect("checkpoint");
+    for _ in 0..5 {
+        runtime.step().expect("post-checkpoint");
+    }
+    let after = read_cloth_positions(runtime.scene(), entity).expect("after");
+    runtime
+        .restore_checkpoint(&checkpoint)
+        .expect("restore checkpoint");
+    for _ in 0..5 {
+        runtime.step().expect("restored");
+    }
+    assert_eq!(
+        read_cloth_positions(runtime.scene(), entity).expect("restored pos"),
+        after
+    );
 }

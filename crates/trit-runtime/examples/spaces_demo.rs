@@ -151,12 +151,14 @@ fn main() {
     let mut ticks_run = 0u64;
     for _ in 0..ticks {
         let started = Instant::now();
-        runtime.advance_with_dt(&mut backend, step_ns, |_pose, _step| {
-            sim.step(step_ns);
-            for (now, prev) in naive.iter_mut().zip(naive_prev.iter()) {
-                *now = prev.translated([1_800, 0, 0]);
-            }
-        });
+        runtime
+            .advance_with_dt(&mut backend, step_ns, |_pose, _step| {
+                sim.step(step_ns);
+                for (now, prev) in naive.iter_mut().zip(naive_prev.iter()) {
+                    *now = prev.translated([1_800, 0, 0]);
+                }
+            })
+            .expect("advance");
         step_ns_total += started.elapsed().as_nanos();
         ticks_run += 1;
 

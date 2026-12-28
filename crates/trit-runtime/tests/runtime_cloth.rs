@@ -317,3 +317,57 @@ fn runtime_cloth_substeps_carry_across_checkpoint() {
         runtime.checkpoint().to_text()
     );
 }
+
+#[test]
+fn non_owned_frame_paths_step_cloth_and_surface_errors() {
+    let mut runtime = new_runtime();
+    let scene = runtime.attach_scene(world());
+    assert!(runtime.attach_cloth(scene));
+    let entity = spawn_cloth(
+        runtime.cloth_scene_mut(scene).expect("cloth scene"),
+        &cloth_spec(),
+    )
+    .expect("spawn cloth");
+    let rest = read_cloth_positions(runtime.cloth_scene(scene).unwrap(), entity).unwrap();
+    let mut backend = HashBackend::default();
+
+    for _ in 0..3 {
+        runtime
+            .advance_with_dt(&mut backend, STEP, |_, _| {})
+            .expect("logic-only advance");
+    }
+    let after_logic = read_cloth_positions(runtime.cloth_scene(scene).unwrap(), entity).unwrap();
+    assert_ne!(after_logic, rest, "non-owned logic frame must step cloth");
+
+    let outcome = runtime
+        .run_frame_with_dt(&mut backend, &[], [0.0, 0.0, 0.0, 1.0], STEP, |_, _| {})
+        .expect("rendered frame");
+    assert_eq!(outcome.steps, 1);
+    let after_render = read_cloth_positions(runtime.cloth_scene(scene).unwrap(), entity).unwrap();
+    assert_ne!(
+        after_render, after_logic,
+        "non-owned rendered frame must step cloth"
+    );
+
+    let mut impulse = std::collections::BTreeMap::new();
+    impulse.insert("vertex".to_owned(), trit_scene::ComponentValue::Int(999));
+    impulse.insert(
+        "velocity_mm_s".to_owned(),
+        trit_scene::ComponentValue::Vec3i([0, 100, 0]),
+    );
+    runtime
+        .cloth_scene_mut(scene)
+        .unwrap()
+        .set_component(
+            entity,
+            trit_cloth::CLOTH_IMPULSE_COMPONENT,
+            trit_scene::ComponentValue::Map(impulse),
+        )
+        .unwrap();
+    let before = runtime.cloth_scene(scene).unwrap().to_text();
+    let error = runtime
+        .advance_with_dt(&mut backend, STEP, |_, _| {})
+        .expect_err("invalid cloth must surface from non-owned frame");
+    assert!(matches!(error, RuntimeError::Cloth(_)), "{error}");
+    assert_eq!(runtime.cloth_scene(scene).unwrap().to_text(), before);
+}

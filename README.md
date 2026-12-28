@@ -283,6 +283,18 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/quality.ps1
 
 **边界**：布料耦合仍是单向的（世界刚体/静态体影响布料，布料不回推），没有每层开关；布料仍不进入 `WorldSet` 整数 body 表，非 owned `frame_with_dt` 路径不步进布料；网格/OBJ 碰撞体仅提供文本入口（文件读取由调用方负责），开放网格沿用面法向符号；tet 可变形体、多层 stitches/attachment 场景组件化与布料渲染实例尚未接入；全仓 `cargo test --workspace` 与 Lean 本轮未跑。
 
+### 多层缝线/附着组件化与非 owned 帧布料步进（第 138 轮，2026-12-28）
+
+| 项 | 实现 |
+| --- | --- |
+| 求解器约束 API | `nedo-trit::api::ClothSim` 新增 `set_stitches(&[[usize; 3]], &[f32], f32)` 与 `set_attachments(&[usize], &[[f32; 3]], f32)`；严格校验索引范围/三点互异/比例 `0..=1`/目标有限/顶点不重复/非空正刚度，空切片清除并置刚度 0；约束是求解器配置，不写入 `snapshot_text` |
+| 场景组件 | `trit-cloth` 新增 `cloth.stitches`（`{ stiffness, items: [{ indices, ratio }] }`，上限 1024）与 `cloth.attachments`（`{ stiffness, items: [{ vertex, target_mm }] }`，上限 512）；严格 map 字段校验、mm→m，任何状态修改前完成解析；每步从场景重新应用，组件缺失即清空约束，场景文本往返 / 检查点恢复后约束仍生效，回放 `SetComponent` 可记录 |
+| 非 owned 帧推进布料 | `trit-runtime` 的 `advance_with` / `advance_with_dt` 改返回 `Result<LogicOutcome, RuntimeError>`；`advance_world` 在 variable 模式或 fixed 模式每个实际执行的固定步里，于 `simulate` 之后步进已挂载布料层（含从当前 `WorldSet` 快照派生的碰撞体），错误经 `RuntimeError::Cloth` 上报且失败步不修改布料场景；owned 路径因提前 `mem::take(self.cloth)` 不会二次步进 |
+
+**验证**：`cargo test -p nedo-trit -p trit-cloth -p trit-runtime --offline`：`nedo-trit` **28 passed**、`trit-cloth` **16 passed**（7 unit + 9 integration）、`trit-runtime` **113 passed**（40 unit + 73 integration，其中 `runtime_cloth` 7 项）；四 crate `cargo clippy --all-targets --offline -- -D warnings` 与 `cargo fmt -- --check` 通过；`cargo test --workspace --no-fail-fast --offline` 共 2715 通过、3 失败（失败均在本轮未改动的 crate：`trit-assets` 硬编码 `D:/tmp` 路径在 Linux 被当成相对路径、`trit-netsvc` 慢消费者超时测试、`trit-physics` 12 层叠柱稳定性测试），目标三 crate 与 `trit-swrast` 全通过；VM 用等价 Bash 扫描 46 manifests + `Cargo.lock` 无 OpenGL/wgpu 禁用依赖。
+
+**边界**：布料耦合仍是单向的（世界刚体/静态体影响布料，布料不回推世界刚体）；布料仍不进入 `WorldSet` 整数 body 表；`cloth.stitches` 只在单个实体布料网格内部约束（多层缝合需组合断开网格 + stitch），`cloth.attachments` 仅静态世界坐标目标，尚未暴露动态/表面绑定目标；非 owned 路径只步进布料，不 tick `WorldSet` 场景；tet 可变形体场景组件与布料渲染实例仍未接入。
+
 ## 分支、标签与换行
 
 - 主线只有 `main`：一个里程碑一次提交，直接落主干（125 次提交、零长期分支）。要并行实验就开

@@ -116,12 +116,14 @@ fn run(spaces: usize, movers: usize, ticks: u64) -> Run {
     let mut health = vec![Health::default(); spaces + 2];
     let mut last = None;
     for _ in 0..ticks {
-        runtime.advance_with_dt(&mut backend, step_ns, |_pose, _step| {
-            sim.step(step_ns);
-            for (now, prev) in naive.iter_mut().zip(naive_prev.iter()) {
-                *now = prev.translated([1_800, 0, 0]);
-            }
-        });
+        runtime
+            .advance_with_dt(&mut backend, step_ns, |_pose, _step| {
+                sim.step(step_ns);
+                for (now, prev) in naive.iter_mut().zip(naive_prev.iter()) {
+                    *now = prev.translated([1_800, 0, 0]);
+                }
+            })
+            .expect("advance");
 
         for space in sim.spaces() {
             let mut bodies: Vec<Body> = space

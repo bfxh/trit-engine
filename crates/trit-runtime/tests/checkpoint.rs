@@ -71,7 +71,9 @@ fn empty_session_round_trip_keeps_frame_tick_camera_and_settings() {
         });
     let mut backend = HashBackend::default().with_pointer(PointerSample::new(999_999, 30.0, -10.0));
     for _ in 0..4 {
-        source.advance_with_dt(&mut backend, STEP, |camera, _| camera.local_mm.x += 123);
+        source
+            .advance_with_dt(&mut backend, STEP, |camera, _| camera.local_mm.x += 123)
+            .expect("advance");
     }
     let text = source.checkpoint().to_text();
     let checkpoint = RuntimeCheckpoint::from_text(&text).unwrap();
@@ -89,7 +91,9 @@ fn empty_session_round_trip_keeps_frame_tick_camera_and_settings() {
     assert_eq!(restored.policy(), source.policy());
     let old_pose = restored.drive().pose();
     let mut new_device = HashBackend::default().with_pointer(PointerSample::new(1, 1.0, 0.0));
-    let next = restored.advance_with_dt(&mut new_device, STEP, |_, _| {});
+    let next = restored
+        .advance_with_dt(&mut new_device, STEP, |_, _| {})
+        .expect("advance");
     assert_eq!(next.frame_id, 4);
     assert_eq!(next.tick, Tick(4));
     assert_ne!(

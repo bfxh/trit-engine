@@ -2,12 +2,14 @@
 //!
 //! A cloth layer is a `trit_scene::Scene` plus its [`ClothSystem`] attached to
 //! one runtime [`SceneId`]. The runtime steps every attached cloth layer after
-//! each owned fixed step (the same place `WorldSet::tick` runs), advancing it by
-//! that step's `dt_ns` (the cloth solver substeps to its own `ClothSpec::dt_ns`)
-//! and appending analytic SDF colliders derived from the matching world's
-//! bodies and statics. Its state is kept in [`Runtime::checkpoint`], and the
-//! scene is exposed for spawning entities, reading positions and queuing
-//! impulses between frames.
+//! each owned fixed step (the same place `WorldSet::tick` runs), and once per
+//! executed fixed step on non-owned [`Runtime::advance_with`] /
+//! [`Runtime::advance_with_dt`] / `frame_with*` paths, advancing it by that
+//! step's `dt_ns` (the cloth solver substeps to its own `ClothSpec::dt_ns`) and
+//! appending analytic SDF colliders derived from the matching world's bodies
+//! and statics. Its state is kept in [`Runtime::checkpoint`], and the scene is
+//! exposed for spawning entities, reading positions and queuing impulses
+//! between frames.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -232,8 +234,9 @@ impl Runtime {
     /// after the entity's own `cloth.colliders`; layer order is ascending
     /// [`SceneId`].
     ///
-    /// Called automatically inside owned fixed steps; exposed to the crate so
-    /// frame paths share one implementation.
+    /// Called automatically inside owned fixed steps and after the simulate
+    /// callback of every executed non-owned fixed step; exposed to the crate so
+    /// both frame paths share one implementation.
     pub(crate) fn step_cloth_layers(
         cloth: &mut BTreeMap<SceneId, RuntimeCloth>,
         scenes: &WorldSet,

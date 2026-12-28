@@ -67,6 +67,19 @@ pub const CLOTH_MESH_COMPONENT: &str = "cloth.mesh";
 /// `orientation_q30`), `capsule`, `torus` (Y axis), and `mesh` (`vertices_mm`
 /// + `faces` triangle indices).
 pub const CLOTH_COLLIDERS_COMPONENT: &str = "cloth.colliders";
+/// Optional stitch constraints between vertices of one cloth mesh.
+///
+/// A map `{ stiffness: Float, items: List<Map> }`; each item is
+/// `{ indices: Vec3i([i, j, k]), ratio: Float }` and constrains
+/// `(x_i - x_j) - (x_k - x_j) * ratio` toward zero. Indices are zero-based
+/// vertex indices into this entity's cloth mesh and must be pairwise distinct.
+pub const CLOTH_STITCHES_COMPONENT: &str = "cloth.stitches";
+/// Optional attachment springs tying cloth vertices to static world-space targets.
+///
+/// A map `{ stiffness: Float, items: List<Map> }`; each item is
+/// `{ vertex: Int, target_mm: Vec3i }`. Targets are millimetre positions in
+/// the cloth scene frame and are converted to metres by the adapter.
+pub const CLOTH_ATTACHMENTS_COMPONENT: &str = "cloth.attachments";
 /// Default registered system name in a [`trit_scene_runtime::Schedule`].
 pub const CLOTH_SYSTEM_NAME: &str = "cloth.step";
 
@@ -80,6 +93,10 @@ pub const MAX_CLOTH_FACES: usize = 1024;
 /// Most solver substeps one [`ClothSystem::step_scene_elapsed`] call may run per
 /// cloth entity. A larger elapsed time is rejected before any state changes.
 pub const MAX_CLOTH_SUBSTEPS: u64 = 64;
+/// Most stitch constraints one `cloth.stitches` component may describe.
+pub const MAX_CLOTH_STITCHES: usize = 1024;
+/// Most attachment springs one `cloth.attachments` component may describe.
+pub const MAX_CLOTH_ATTACHMENTS: usize = 512;
 
 /// Errors returned by cloth scene adapters.
 #[derive(Debug)]
@@ -586,6 +603,18 @@ struct SimEntry {
     pending_ns: u64,
 }
 
+struct ParsedStitches {
+    indices: Vec<[usize; 3]>,
+    ratios: Vec<f32>,
+    stiffness: f32,
+}
+
+struct ParsedAttachments {
+    indices: Vec<usize>,
+    targets: Vec<[f32; 3]>,
+    stiffness: f32,
+}
+
 struct PreparedCloth {
     spec: ClothSpec,
     mesh: Option<MeshTopology>,
@@ -593,6 +622,8 @@ struct PreparedCloth {
     pin_targets: Option<Vec<[f32; 3]>>,
     impulse: Option<(usize, [f32; 3])>,
     colliders: Vec<ClothCollider>,
+    stitches: Option<ParsedStitches>,
+    attachments: Option<ParsedAttachments>,
 }
 
 enum Advance {
@@ -722,6 +753,14 @@ impl ClothSystem {
                 Some(value) => parse_colliders(value)?,
                 None => Vec::new(),
             };
+            let stitches = match scene.get_component(id, CLOTH_STITCHES_COMPONENT)? {
+                Some(value) => Some(parse_stitches(value, vertex_count)?),
+                None => None,
+            };
+            let attachments = match scene.get_component(id, CLOTH_ATTACHMENTS_COMPONENT)? {
+                Some(value) => Some(parse_attachments(value, vertex_count)?),
+                None => None,
+            };
             prepared.insert(
                 id,
                 PreparedCloth {
@@ -731,6 +770,8 @@ impl ClothSystem {
                     pin_targets,
                     impulse,
                     colliders,
+                    stitches,
+                    attachments,
                 },
             );
         }
@@ -822,6 +863,30 @@ impl ClothSystem {
                 .sim
                 .set_pins(&cloth.pins, &targets)
                 .map_err(ClothError::Solver)?;
+            match &cloth.stitches {
+                Some(stitches) => entry
+                    .sim
+                    .set_stitches(&stitches.indices, &stitches.ratios, stitches.stiffness)
+                    .map_err(ClothError::Solver)?,
+                None => entry
+                    .sim
+                    .set_stitches(&[], &[], 0.0)
+                    .map_err(ClothError::Solver)?,
+            }
+            match &cloth.attachments {
+                Some(attachments) => entry
+                    .sim
+                    .set_attachments(
+                        &attachments.indices,
+                        &attachments.targets,
+                        attachments.stiffness,
+                    )
+                    .map_err(ClothError::Solver)?,
+                None => entry
+                    .sim
+                    .set_attachments(&[], &[], 0.0)
+                    .map_err(ClothError::Solver)?,
+            }
             let mut combined = cloth.colliders.clone();
             combined.extend_from_slice(extra_colliders);
             entry
@@ -1370,6 +1435,185 @@ fn mm_value_to_m(value: i64) -> f32 {
     value as f32 / 1000.0
 }
 
+fn map_float(
+    map: &BTreeMap<String, ComponentValue>,
+    key: &str,
+    what: &str,
+) -> Result<f64, ClothError> {
+    match map.get(key) {
+        Some(ComponentValue::Float(value)) if value.is_finite() => Ok(*value),
+        Some(ComponentValue::Float(_)) => {
+            Err(ClothError::Invalid(format!("{what}.{key} must be finite")))
+        }
+        Some(ComponentValue::Int(value)) => Ok(*value as f64),
+        Some(_) => Err(ClothError::Invalid(format!(
+            "{what}.{key} must be a number"
+        ))),
+        None => Err(ClothError::Invalid(format!("{what}.{key} is missing"))),
+    }
+}
+
+fn parse_stitches(
+    value: &ComponentValue,
+    vertex_count: usize,
+) -> Result<ParsedStitches, ClothError> {
+    let ComponentValue::Map(map) = value else {
+        return Err(ClothError::Invalid(
+            "cloth.stitches must be a map".to_owned(),
+        ));
+    };
+    check_map_keys(map, &["stiffness", "items"], "cloth.stitches")?;
+    let stiffness64 = map_float(map, "stiffness", "cloth.stitches")?;
+    let stiffness = stiffness64 as f32;
+    if !stiffness.is_finite() || stiffness <= 0.0 {
+        return Err(ClothError::Invalid(
+            "cloth.stitches.stiffness must be finite and positive".to_owned(),
+        ));
+    }
+    let items = match map.get("items") {
+        Some(ComponentValue::List(items)) => items,
+        Some(_) => {
+            return Err(ClothError::Invalid(
+                "cloth.stitches.items must be a list".to_owned(),
+            ));
+        }
+        None => {
+            return Err(ClothError::Invalid(
+                "cloth.stitches.items is missing".to_owned(),
+            ));
+        }
+    };
+    if items.len() > MAX_CLOTH_STITCHES {
+        return Err(ClothError::Invalid(format!(
+            "cloth.stitches supports at most {MAX_CLOTH_STITCHES} items"
+        )));
+    }
+    let mut indices = Vec::with_capacity(items.len());
+    let mut ratios = Vec::with_capacity(items.len());
+    for (slot, item) in items.iter().enumerate() {
+        let what = format!("cloth.stitches[{slot}]");
+        let ComponentValue::Map(item) = item else {
+            return Err(ClothError::Invalid(format!("{what} must be a map")));
+        };
+        check_map_keys(item, &["indices", "ratio"], &what)?;
+        let raw = map_vec3(item, "indices", &what)?;
+        let mut index = [0usize; 3];
+        for (axis, value) in raw.iter().enumerate() {
+            if *value < 0 {
+                return Err(ClothError::Invalid(format!(
+                    "{what}.indices[{axis}] has a negative index"
+                )));
+            }
+            let value = usize::try_from(*value).map_err(|_| {
+                ClothError::Invalid(format!("{what}.indices[{axis}] is out of range"))
+            })?;
+            if value >= vertex_count {
+                return Err(ClothError::Invalid(format!(
+                    "{what}.indices[{axis}] references vertex {value} out of range ({vertex_count})"
+                )));
+            }
+            index[axis] = value;
+        }
+        if index[0] == index[1] || index[0] == index[2] || index[1] == index[2] {
+            return Err(ClothError::Invalid(format!(
+                "{what}.indices must be pairwise distinct"
+            )));
+        }
+        let ratio64 = map_float(item, "ratio", &what)?;
+        let ratio = ratio64 as f32;
+        if !ratio.is_finite() || !(0.0..=1.0).contains(&ratio) {
+            return Err(ClothError::Invalid(format!(
+                "{what}.ratio must be finite and in 0..=1"
+            )));
+        }
+        indices.push(index);
+        ratios.push(ratio);
+    }
+    Ok(ParsedStitches {
+        indices,
+        ratios,
+        stiffness,
+    })
+}
+
+fn parse_attachments(
+    value: &ComponentValue,
+    vertex_count: usize,
+) -> Result<ParsedAttachments, ClothError> {
+    let ComponentValue::Map(map) = value else {
+        return Err(ClothError::Invalid(
+            "cloth.attachments must be a map".to_owned(),
+        ));
+    };
+    check_map_keys(map, &["stiffness", "items"], "cloth.attachments")?;
+    let stiffness64 = map_float(map, "stiffness", "cloth.attachments")?;
+    let stiffness = stiffness64 as f32;
+    if !stiffness.is_finite() || stiffness <= 0.0 {
+        return Err(ClothError::Invalid(
+            "cloth.attachments.stiffness must be finite and positive".to_owned(),
+        ));
+    }
+    let items = match map.get("items") {
+        Some(ComponentValue::List(items)) => items,
+        Some(_) => {
+            return Err(ClothError::Invalid(
+                "cloth.attachments.items must be a list".to_owned(),
+            ));
+        }
+        None => {
+            return Err(ClothError::Invalid(
+                "cloth.attachments.items is missing".to_owned(),
+            ));
+        }
+    };
+    if items.len() > MAX_CLOTH_ATTACHMENTS {
+        return Err(ClothError::Invalid(format!(
+            "cloth.attachments supports at most {MAX_CLOTH_ATTACHMENTS} items"
+        )));
+    }
+    let mut indices = Vec::with_capacity(items.len());
+    let mut targets = Vec::with_capacity(items.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for (slot, item) in items.iter().enumerate() {
+        let what = format!("cloth.attachments[{slot}]");
+        let ComponentValue::Map(item) = item else {
+            return Err(ClothError::Invalid(format!("{what} must be a map")));
+        };
+        check_map_keys(item, &["vertex", "target_mm"], &what)?;
+        let raw_vertex = map_int(item, "vertex", &what)?;
+        if raw_vertex < 0 {
+            return Err(ClothError::Invalid(format!(
+                "{what}.vertex has a negative index"
+            )));
+        }
+        let vertex = usize::try_from(raw_vertex)
+            .map_err(|_| ClothError::Invalid(format!("{what}.vertex is out of range")))?;
+        if vertex >= vertex_count {
+            return Err(ClothError::Invalid(format!(
+                "{what}.vertex {vertex} out of range ({vertex_count})"
+            )));
+        }
+        if !seen.insert(vertex) {
+            return Err(ClothError::Invalid(format!(
+                "{what}.vertex {vertex} is attached more than once"
+            )));
+        }
+        let target = map_vec3(item, "target_mm", &what)?;
+        if target.iter().any(|value| value.abs() > 1_000_000) {
+            return Err(ClothError::Invalid(format!(
+                "{what}.target_mm is outside ±1000000 mm"
+            )));
+        }
+        indices.push(vertex);
+        targets.push(target.map(mm_value_to_m));
+    }
+    Ok(ParsedAttachments {
+        indices,
+        targets,
+        stiffness,
+    })
+}
+
 fn parse_colliders(value: &ComponentValue) -> Result<Vec<ClothCollider>, ClothError> {
     let ComponentValue::List(items) = value else {
         return Err(ClothError::Invalid(
@@ -1755,6 +1999,102 @@ mod tests {
             ("extra", ComponentValue::Int(1)),
         ])]);
         assert!(parse_colliders(&extra_key).is_err());
+    }
+
+    #[test]
+    fn stitches_and_attachments_components_parse_and_reject_bad_fields() {
+        let stitches = ComponentValue::Map(BTreeMap::from([
+            ("stiffness".to_owned(), ComponentValue::Float(50.0)),
+            (
+                "items".to_owned(),
+                ComponentValue::List(vec![map(&[
+                    ("indices", ComponentValue::Vec3i([4, 0, 1])),
+                    ("ratio", ComponentValue::Float(0.5)),
+                ])]),
+            ),
+        ]));
+        let parsed = parse_stitches(&stitches, 8).expect("valid stitches");
+        assert_eq!(parsed.indices, vec![[4, 0, 1]]);
+        assert_eq!(parsed.ratios, vec![0.5]);
+        assert_eq!(parsed.stiffness, 50.0);
+
+        let bad_ratio = ComponentValue::Map(BTreeMap::from([
+            ("stiffness".to_owned(), ComponentValue::Float(50.0)),
+            (
+                "items".to_owned(),
+                ComponentValue::List(vec![map(&[
+                    ("indices", ComponentValue::Vec3i([4, 0, 1])),
+                    ("ratio", ComponentValue::Float(1.5)),
+                ])]),
+            ),
+        ]));
+        assert!(parse_stitches(&bad_ratio, 8).is_err());
+        let duplicate = ComponentValue::Map(BTreeMap::from([
+            ("stiffness".to_owned(), ComponentValue::Float(50.0)),
+            (
+                "items".to_owned(),
+                ComponentValue::List(vec![map(&[
+                    ("indices", ComponentValue::Vec3i([4, 4, 1])),
+                    ("ratio", ComponentValue::Float(0.5)),
+                ])]),
+            ),
+        ]));
+        assert!(parse_stitches(&duplicate, 8).is_err());
+        let out_of_range = ComponentValue::Map(BTreeMap::from([
+            ("stiffness".to_owned(), ComponentValue::Float(50.0)),
+            (
+                "items".to_owned(),
+                ComponentValue::List(vec![map(&[
+                    ("indices", ComponentValue::Vec3i([4, 0, 8])),
+                    ("ratio", ComponentValue::Float(0.5)),
+                ])]),
+            ),
+        ]));
+        assert!(parse_stitches(&out_of_range, 8).is_err());
+
+        let attachments = ComponentValue::Map(BTreeMap::from([
+            ("stiffness".to_owned(), ComponentValue::Float(50.0)),
+            (
+                "items".to_owned(),
+                ComponentValue::List(vec![map(&[
+                    ("vertex", ComponentValue::Int(0)),
+                    ("target_mm", ComponentValue::Vec3i([0, 500, 0])),
+                ])]),
+            ),
+        ]));
+        let parsed = parse_attachments(&attachments, 8).expect("valid attachments");
+        assert_eq!(parsed.indices, vec![0]);
+        assert_eq!(parsed.targets, vec![[0.0, 0.5, 0.0]]);
+        assert_eq!(parsed.stiffness, 50.0);
+
+        let duplicate = ComponentValue::Map(BTreeMap::from([
+            ("stiffness".to_owned(), ComponentValue::Float(50.0)),
+            (
+                "items".to_owned(),
+                ComponentValue::List(vec![
+                    map(&[
+                        ("vertex", ComponentValue::Int(0)),
+                        ("target_mm", ComponentValue::Vec3i([0, 500, 0])),
+                    ]),
+                    map(&[
+                        ("vertex", ComponentValue::Int(0)),
+                        ("target_mm", ComponentValue::Vec3i([0, 600, 0])),
+                    ]),
+                ]),
+            ),
+        ]));
+        assert!(parse_attachments(&duplicate, 8).is_err());
+        let bad_vertex = ComponentValue::Map(BTreeMap::from([
+            ("stiffness".to_owned(), ComponentValue::Float(50.0)),
+            (
+                "items".to_owned(),
+                ComponentValue::List(vec![map(&[
+                    ("vertex", ComponentValue::Int(8)),
+                    ("target_mm", ComponentValue::Vec3i([0, 500, 0])),
+                ])]),
+            ),
+        ]));
+        assert!(parse_attachments(&bad_vertex, 8).is_err());
     }
 
     #[test]

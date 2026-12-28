@@ -189,7 +189,9 @@ fn a_logic_only_frame_still_latches_the_pointer() {
     let mut runtime = Runtime::new(frames, camera, 0.2, 89.0).with_rendering(false);
     let mut backend = HashBackend::default().with_pointer(PointerSample::new(1, 50.0, 0.0));
 
-    let outcome = runtime.advance_with_dt(&mut backend, 10_000_000, |_, _| {});
+    let outcome = runtime
+        .advance_with_dt(&mut backend, 10_000_000, |_, _| {})
+        .expect("advance");
     assert!(
         (outcome.pose.yaw_deg - 10.0).abs() < 1e-4,
         "{:?}",

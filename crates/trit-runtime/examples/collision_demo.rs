@@ -175,17 +175,19 @@ fn run(scene: &Scene, frames: u64, delta: [i64; 3], slide: bool) -> Arm {
 
     for _ in 0..frames {
         let mut spent = 0u128;
-        runtime.advance_with_dt(&mut backend, step_ns, |_pose, _step| {
-            let started = Instant::now();
-            for (slot, from) in now.iter_mut().zip(prev.iter()) {
-                *slot = if slide {
-                    slider.slide(&scene.grid, *from, delta, 4).to
-                } else {
-                    from.translated(delta)
-                };
-            }
-            spent += started.elapsed().as_nanos();
-        });
+        runtime
+            .advance_with_dt(&mut backend, step_ns, |_pose, _step| {
+                let started = Instant::now();
+                for (slot, from) in now.iter_mut().zip(prev.iter()) {
+                    *slot = if slide {
+                        slider.slide(&scene.grid, *from, delta, 4).to
+                    } else {
+                        from.translated(delta)
+                    };
+                }
+                spent += started.elapsed().as_nanos();
+            })
+            .expect("advance");
         response_ns += spent;
 
         let mut bodies = wall_bodies.clone();

@@ -131,15 +131,17 @@ fn run(scene: &Scene, frames: u64, delta: [i64; 3], slide: bool) -> Run {
     let mut health = Health::default();
 
     for _ in 0..frames {
-        let outcome = runtime.advance_with_dt(&mut backend, step_ns, |_pose, _step| {
-            for (slot, from) in now.iter_mut().zip(prev.iter()) {
-                *slot = if slide {
-                    slider.slide(&scene.grid, *from, delta, 4).to
-                } else {
-                    from.translated(delta)
-                };
-            }
-        });
+        let outcome = runtime
+            .advance_with_dt(&mut backend, step_ns, |_pose, _step| {
+                for (slot, from) in now.iter_mut().zip(prev.iter()) {
+                    *slot = if slide {
+                        slider.slide(&scene.grid, *from, delta, 4).to
+                    } else {
+                        from.translated(delta)
+                    };
+                }
+            })
+            .expect("advance");
         assert_eq!(outcome.steps, 1, "one fixed step per 120 Hz frame");
 
         let mut bodies = scene.wall_bodies.clone();

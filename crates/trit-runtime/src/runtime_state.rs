@@ -58,7 +58,7 @@ impl Runtime {
         backend: &mut B,
         dt_ns: u64,
         simulate: &mut S,
-    ) -> TickState {
+    ) -> Result<TickState, RuntimeError> {
         // Discrete input is drained once per frame and handed to the first step:        // it is part of the tick, so its cost belongs to `sim`, and a key press
         // must not be replayed by every step of a multi-step frame.
         // Input can only be *applied* by a step, and above the step rate many
@@ -86,6 +86,7 @@ impl Runtime {
             }
         }
         let mut steps = 0u32;
+        let mut cloth_error: Option<String> = None;
         // Position before the last step this frame runs: the previous end of the
         // render interpolation. Frames that run no step keep the old one.
         let mut prev_camera = self.prev_camera;
@@ -103,6 +104,7 @@ impl Runtime {
                         held: &self.held,
                     },
                 );
+                self.step_non_owned_cloth(dt_ns, &mut cloth_error);
                 self.finish_tick(Tick(tick));
                 steps = 1;
             }
@@ -126,6 +128,7 @@ impl Runtime {
                             held: &self.held,
                         },
                     );
+                    self.step_non_owned_cloth(step_ns, &mut cloth_error);
                     self.finish_tick(Tick(tick));
                     steps += 1;
                 }
@@ -142,12 +145,32 @@ impl Runtime {
             self.pending_events.clear();
         }
 
+        if let Some(error) = cloth_error {
+            return Err(RuntimeError::Cloth(error));
+        }
         let alpha = self.alpha();
-        TickState {
+        Ok(TickState {
             steps,
             alpha,
             render_camera: self.render_camera(alpha),
             snapshot_tick: Tick(self.next_tick.saturating_sub(1)),
+        })
+    }
+
+    /// Steps attached cloth layers in non-owned frame paths.
+    ///
+    /// Owned frames take `self.cloth` out before calling `advance_world` and
+    /// advance layers with `WorldSet::tick` themselves, so this is a no-op for
+    /// them. Non-owned frames leave the layers in place and advance them once
+    /// per executed fixed step here.
+    fn step_non_owned_cloth(&mut self, dt_ns: u64, cloth_error: &mut Option<String>) {
+        if cloth_error.is_some() || self.cloth.is_empty() {
+            return;
+        }
+        if let Err(error) =
+            Self::step_cloth_layers(&mut self.cloth, &self.scenes, &self.scene_ids, dt_ns)
+        {
+            *cloth_error = Some(error.to_string());
         }
     }
 

@@ -500,6 +500,104 @@ impl ClothSim {
         Ok(())
     }
 
+    /// Replaces the NeDO stitch constraints (`gap = (x_i - x_j) - (x_k - x_j) * ratio`).
+    ///
+    /// Every stitch index must refer to a vertex of this cloth and the three
+    /// indices of one stitch must be pairwise distinct. Passing empty slices
+    /// clears all stitches. Stitch constraints are solver configuration, not
+    /// part of [`ClothSim::snapshot_text`]; callers restore them explicitly.
+    pub fn set_stitches(
+        &mut self,
+        stitches: &[[usize; 3]],
+        ratios: &[f32],
+        stiffness: f32,
+    ) -> Result<(), String> {
+        if stitches.len() != ratios.len() {
+            return Err(format!(
+                "cloth stitches ({}) and ratios ({}) must have the same length",
+                stitches.len(),
+                ratios.len()
+            ));
+        }
+        let n = self.model.vertex_count();
+        for (slot, &[i, j, k]) in stitches.iter().enumerate() {
+            if i >= n || j >= n || k >= n {
+                return Err(format!(
+                    "cloth stitch {slot} indices [{i}, {j}, {k}] out of range ({n})"
+                ));
+            }
+            if i == j || i == k || j == k {
+                return Err(format!(
+                    "cloth stitch {slot} indices [{i}, {j}, {k}] must be pairwise distinct"
+                ));
+            }
+            let ratio = ratios[slot];
+            if !ratio.is_finite() || !(0.0..=1.0).contains(&ratio) {
+                return Err(format!(
+                    "cloth stitch {slot} ratio must be finite and in 0..=1"
+                ));
+            }
+        }
+        let stiffness = if stitches.is_empty() {
+            0.0
+        } else {
+            if !stiffness.is_finite() || stiffness <= 0.0 {
+                return Err("cloth stitch stiffness must be finite and positive".to_owned());
+            }
+            stiffness
+        };
+        self.stitches.indices = stitches.to_vec();
+        self.stitches.ratios = ratios.to_vec();
+        self.stitches.stiffness = stiffness;
+        Ok(())
+    }
+
+    /// Replaces the attachment springs (`target` in metres for each vertex).
+    ///
+    /// Passing empty slices clears all attachments. Attachments are solver
+    /// configuration, not part of [`ClothSim::snapshot_text`].
+    pub fn set_attachments(
+        &mut self,
+        indices: &[usize],
+        targets: &[[f32; 3]],
+        stiffness: f32,
+    ) -> Result<(), String> {
+        if indices.len() != targets.len() {
+            return Err(format!(
+                "cloth attachment vertices ({}) and targets ({}) must have the same length",
+                indices.len(),
+                targets.len()
+            ));
+        }
+        let n = self.model.vertex_count();
+        let mut seen = std::collections::BTreeSet::new();
+        for (slot, (&index, target)) in indices.iter().zip(targets).enumerate() {
+            if index >= n {
+                return Err(format!(
+                    "cloth attachment {slot} vertex {index} out of range ({n})"
+                ));
+            }
+            if !seen.insert(index) {
+                return Err(format!("cloth attachment {slot} repeats vertex {index}"));
+            }
+            if !target.iter().all(|value| value.is_finite()) {
+                return Err(format!("cloth attachment {slot} target must be finite"));
+            }
+        }
+        let stiffness = if indices.is_empty() {
+            0.0
+        } else {
+            if !stiffness.is_finite() || stiffness <= 0.0 {
+                return Err("cloth attachment stiffness must be finite and positive".to_owned());
+            }
+            stiffness
+        };
+        self.stitches.attachment_ids = indices.to_vec();
+        self.stitches.attachment_targets = targets.iter().map(|p| V3(*p)).collect();
+        self.stitches.attachment_stiffness = stiffness;
+        Ok(())
+    }
+
     /// Adds a velocity impulse (m/s) to one vertex.
     pub fn apply_velocity_impulse(
         &mut self,
@@ -851,5 +949,74 @@ mod tests {
             cleared_y < -0.1,
             "cleared mesh collider must stop constraining cloth, min_y={cleared_y}"
         );
+    }
+
+    #[test]
+    fn stitches_and_attachments_are_validated_and_drive_cloth() {
+        let rest = [
+            [-0.05, 0.1, -0.05],
+            [0.05, 0.1, -0.05],
+            [0.05, 0.1, 0.05],
+            [-0.05, 0.1, 0.05],
+            [0.2, 0.1, -0.05],
+            [0.3, 0.1, -0.05],
+            [0.3, 0.1, 0.05],
+            [0.2, 0.1, 0.05],
+        ];
+        let faces = [[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]];
+        let options = ClothOptions {
+            iterations: 8,
+            gravity: 0.0,
+            ..ClothOptions::default()
+        };
+
+        let mut baseline =
+            ClothSim::new(&rest, &faces, &options, Network::gradient_descent(4.0)).expect("sim");
+        let mut stitched =
+            ClothSim::new(&rest, &faces, &options, Network::gradient_descent(4.0)).expect("sim");
+        assert!(stitched.set_stitches(&[[4, 0, 1]], &[0.5], 50.0).is_ok());
+        assert!(stitched.set_stitches(&[[4, 0, 1]], &[], 50.0).is_err());
+        assert!(stitched.set_stitches(&[[4, 0, 99]], &[0.5], 50.0).is_err());
+        assert!(stitched.set_stitches(&[[4, 4, 1]], &[0.5], 50.0).is_err());
+        assert!(stitched.set_stitches(&[[4, 0, 1]], &[1.5], 50.0).is_err());
+        assert!(stitched.set_stitches(&[[4, 0, 1]], &[0.5], 0.0).is_err());
+        for _ in 0..60 {
+            baseline.step().expect("baseline step");
+            stitched.step().expect("stitched step");
+        }
+        let baseline_x = baseline.positions()[4][0];
+        let stitched_x = stitched.positions()[4][0];
+        assert!(
+            stitched_x < baseline_x - 0.01,
+            "stitch should pull vertex 4 toward the bottom edge: baseline={baseline_x}, stitched={stitched_x}"
+        );
+
+        let mut attached =
+            ClothSim::new(&rest, &faces, &options, Network::gradient_descent(4.0)).expect("sim");
+        assert!(
+            attached
+                .set_attachments(&[0], &[[0.0, 0.5, 0.0]], 100.0)
+                .is_ok()
+        );
+        assert!(
+            attached
+                .set_attachments(&[0, 0], &[[0.0; 3], [0.0; 3]], 10.0)
+                .is_err()
+        );
+        assert!(attached.set_attachments(&[99], &[[0.0; 3]], 10.0).is_err());
+        assert!(
+            attached
+                .set_attachments(&[0], &[[f32::NAN, 0.0, 0.0]], 10.0)
+                .is_err()
+        );
+        for _ in 0..60 {
+            attached.step().expect("attached step");
+        }
+        let attached_y = attached.positions()[0][1];
+        assert!(
+            attached_y > 0.15,
+            "attachment should lift vertex 0 toward y=0.5, got {attached_y}"
+        );
+        assert!(attached.set_attachments(&[], &[], 0.0).is_ok());
     }
 }

@@ -70,7 +70,7 @@ impl Runtime {
         self.clock.frame(frame_id);
 
         self.clock.mark(Marker::SimStart);
-        let tick = self.advance_world(backend, dt_ns, &mut simulate);
+        let tick = self.advance_world(backend, dt_ns, &mut simulate)?;
         let snapshot = self.adapter.build_snapshot(
             tick.snapshot_tick,
             tick.render_camera,
@@ -134,12 +134,14 @@ impl Runtime {
     ///
     /// This is what [`Runtime::frame_with`] runs when rendering is off. Written
     /// out separately for a server or a test loop that has no renderer at all:
-    /// `instances` and `clear_rgba` are not even arguments here.
+    /// `instances` and `clear_rgba` are not even arguments here. Attached cloth
+    /// layers step once per executed fixed step and solver failures surface as
+    /// [`RuntimeError::Cloth`].
     pub fn advance_with<B: ViewBackend, S: FnMut(&mut WorldPos, Step<'_>)>(
         &mut self,
         backend: &mut B,
         simulate: S,
-    ) -> LogicOutcome {
+    ) -> Result<LogicOutcome, RuntimeError> {
         let dt_ns = self.take_frame_dt();
         self.advance_with_dt(backend, dt_ns, simulate)
     }
@@ -151,10 +153,10 @@ impl Runtime {
         backend: &mut B,
         dt_ns: u64,
         mut simulate: S,
-    ) -> LogicOutcome {
+    ) -> Result<LogicOutcome, RuntimeError> {
         let frame_id = self.next_frame;
         self.next_frame += 1;
-        let tick = self.advance_world(backend, dt_ns, &mut simulate);
+        let tick = self.advance_world(backend, dt_ns, &mut simulate)?;
         // Still late-latch: with rendering off the camera must keep following the
         // mouse, or the first frame after re-enabling would jump by every pixel
         // the player moved in between.
@@ -162,14 +164,14 @@ impl Runtime {
         self.last_pose = poll.pose;
         self.skipped_frames = self.skipped_frames.saturating_add(1);
 
-        LogicOutcome {
+        Ok(LogicOutcome {
             frame_id,
             tick: tick.snapshot_tick,
             steps: tick.steps,
             alpha: tick.alpha,
             pose: poll.pose,
             render_camera: tick.render_camera,
-        }
+        })
     }
 
     /// The frame entry a game loop should call: renders when rendering is on and
@@ -194,7 +196,7 @@ impl Runtime {
                 backend, instances, clear_rgba, simulate,
             )?))
         } else {
-            self.advance_with(backend, simulate);
+            self.advance_with(backend, simulate)?;
             Ok(None)
         }
     }
@@ -218,7 +220,7 @@ impl Runtime {
                 backend, instances, clear_rgba, dt_ns, simulate,
             )?))
         } else {
-            self.advance_with_dt(backend, dt_ns, simulate);
+            self.advance_with_dt(backend, dt_ns, simulate)?;
             Ok(None)
         }
     }

@@ -36,7 +36,9 @@ fn rendering_off_never_hands_a_frame_to_the_render_thread() {
 
     let mut thread = RenderThread::spawn(trit_swrast::Swrast::new(64, 36));
     for _ in 0..20 {
-        let outcome = runtime.advance_with_dt(&mut thread, step_ns, |_pose, _step| {});
+        let outcome = runtime
+            .advance_with_dt(&mut thread, step_ns, |_pose, _step| {})
+            .expect("advance");
         assert_eq!(outcome.steps, 1);
     }
 
@@ -61,7 +63,9 @@ fn rendering_on_hands_frames_over_again() {
     // One logic-only frame first, then two real ones: the switch itself must not
     // depend on the backend having been idle.
     runtime.set_render_enabled(false);
-    runtime.advance_with_dt(&mut thread, step_ns, |_pose, _step| {});
+    runtime
+        .advance_with_dt(&mut thread, step_ns, |_pose, _step| {})
+        .expect("advance");
     runtime.set_render_enabled(true);
 
     for _ in 0..2 {
