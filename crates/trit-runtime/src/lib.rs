@@ -75,8 +75,11 @@ use trit_view_adapter::{
     PointerSample, SceneFrame, ShapeSpec, ViewAdapter, ViewBackend,
 };
 
-pub use self::runtime_cloth::cloth_world_colliders;
 use self::runtime_cloth::RuntimeCloth;
+pub use self::runtime_cloth::{
+    cloth_proxy_body_id, cloth_world_colliders, is_cloth_proxy_body, CLOTH_PROXY_LAYER,
+    CLOTH_PROXY_MARKER_ASSET,
+};
 pub use self::runtime_helpers::coalesce_pointer;
 use self::runtime_helpers::*;
 use self::runtime_types::*;
@@ -160,6 +163,15 @@ pub struct Runtime {
 /// is far outside the engine's current id ranges.
 pub const fn static_instance_id(zone: u64, id: u64) -> u64 {
     (1u64 << 63) | ((zone & 0xffff_ffff) << 32) | (id & 0xffff_ffff)
+}
+
+/// Entity id for one cloth render patch.
+///
+/// Bit 63 stays clear of static instances (which always set it) and bit 62
+/// marks a cloth patch; bits 32..61 carry the low bits of the cloth entity id
+/// and bits 0..31 carry the surface triangle index.
+pub const fn cloth_instance_id(entity: u64, face: u64) -> u64 {
+    (1u64 << 62) | ((entity & 0x3fff_ffff) << 32) | (face & 0xffff_ffff)
 }
 
 #[cfg(test)]

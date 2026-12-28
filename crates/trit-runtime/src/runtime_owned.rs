@@ -78,7 +78,7 @@ impl Runtime {
             scenes.tick(step.dt_ns);
             if cloth_error.is_none() {
                 if let Err(error) =
-                    Self::step_cloth_layers(&mut cloth, &scenes, &scene_ids, step.dt_ns)
+                    Self::step_cloth_layers(&mut cloth, &mut scenes, &scene_ids, step.dt_ns)
                 {
                     cloth_error = Some(error.to_string());
                 }
@@ -138,7 +138,7 @@ impl Runtime {
             scenes.tick(step.dt_ns);
             if cloth_error.is_none() {
                 if let Err(error) =
-                    Self::step_cloth_layers(&mut cloth, &scenes, &scene_ids, step.dt_ns)
+                    Self::step_cloth_layers(&mut cloth, &mut scenes, &scene_ids, step.dt_ns)
                 {
                     cloth_error = Some(error.to_string());
                 }
@@ -172,6 +172,9 @@ impl Runtime {
         let static_count: usize = world.zones().iter().map(|zone| zone.statics().len()).sum();
         let mut instances = Vec::with_capacity(world.body_count() + static_count);
         for body in world.bodies() {
+            if crate::runtime_cloth::is_cloth_proxy_body(body) {
+                continue;
+            }
             let at = Vec3Mm::new(body.center_mm[0], body.center_mm[1], body.center_mm[2]);
             let was = Vec3Mm::new(
                 body.prev_center_mm[0],
@@ -253,6 +256,13 @@ impl Runtime {
                     shape: Some(shape),
                     flags,
                 });
+            }
+        }
+        if let Some(&scene_id) = self.scene_ids.get(self.active_scene) {
+            if let Some(layer) = self.cloth.get(&scene_id) {
+                instances.extend(crate::runtime_cloth::cloth_render_instances(
+                    layer, asset, frame,
+                ));
             }
         }
         instances

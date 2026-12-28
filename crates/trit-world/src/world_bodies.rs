@@ -200,8 +200,92 @@ impl World {
         )
     }
 
+    /// Add a derived body (for example a cloth proxy) under an explicit id.
+    ///
+    /// The body enters the same integer body table and solver space as a normal
+    /// body, so queries and renderers can see it, but `id == 0` and duplicate ids
+    /// are refused. Derived bodies do not consume `next_body` and are skipped by
+    /// scene serialization; the owner is responsible for updating and removing
+    /// them. Use a dedicated non-interacting layer/mask so the rigid solver
+    /// never pushes against them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_derived_box(
+        &mut self,
+        zone: u64,
+        id: u64,
+        body: Aabb,
+        layer: u16,
+        mask: u16,
+        asset: u64,
+    ) -> bool {
+        if id == 0 || self.bodies().any(|existing| existing.id == id) {
+            return false;
+        }
+        self.zone_mut(zone);
+        {
+            let zone = self.zone_mut(zone);
+            let center = body.center();
+            zone.bodies.push(Body {
+                id,
+                half_mm: [body.half(0), body.half(1), body.half(2)],
+                center_mm: center,
+                prev_center_mm: center,
+                velocity_mm_s: [0; 3],
+                orientation_q30: IDENTITY_ORIENTATION_Q30,
+                prev_orientation_q30: IDENTITY_ORIENTATION_Q30,
+                angular_velocity_mrad_s: [0; 3],
+                support_velocity_mm_s: [0; 3],
+                mass: 0,
+                layer,
+                mask,
+                stuck_ticks: 0,
+                shape: Shape::Box,
+                asset,
+                friction_permille: DEFAULT_BODY_FRICTION_PERMILLE,
+            });
+            zone.grid.insert(body);
+        }
+        self.sim.space_mut(zone).add_body_mass(id, body, [0; 3], 0);
+        self.sim.space_mut(zone).set_body_filter(id, layer, mask);
+        self.derived_bodies.insert(id);
+        true
+    }
+
+    /// Whether `id` is a derived body in the integer body table.
+    pub fn is_derived_body(&self, id: u64) -> bool {
+        self.derived_bodies.contains(&id)
+    }
+
+    /// Update a derived body's box in place. Returns false for an unknown id.
+    pub fn update_derived_box(&mut self, zone: u64, id: u64, body: Aabb) -> bool {
+        if !self.derived_bodies.contains(&id) {
+            return false;
+        }
+        let Some(existing_zone) = self.zones.iter().find(|z| z.id == zone) else {
+            return false;
+        };
+        if !existing_zone.bodies.iter().any(|b| b.id == id) {
+            return false;
+        }
+        let center = body.center();
+        let half = [body.half(0), body.half(1), body.half(2)];
+        let _ = self.set_body_half_keep_feet(zone, id, half);
+        let _ = self.teleport_body(zone, id, center);
+        true
+    }
+
+    /// Remove a derived body. Refuses normal bodies so callers cannot use this
+    /// as a general-purpose despawn.
+    pub fn despawn_derived(&mut self, zone: u64, id: u64) -> bool {
+        if !self.derived_bodies.remove(&id) {
+            return false;
+        }
+        self.despawn(zone, id)
+    }
+
     /// Remove a body from a zone.
     pub fn despawn(&mut self, zone: u64, id: u64) -> bool {
+        self.derived_bodies.remove(&id);
         let removed = {
             let Some(zone) = self.zones.iter_mut().find(|z| z.id == zone) else {
                 return false;

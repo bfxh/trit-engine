@@ -419,11 +419,23 @@ impl ClothModel {
         }
     }
 
+    pub(crate) fn vertex_masses(&self) -> &[f32] {
+        &self.mass
+    }
+
+    pub(crate) fn face_indices(&self) -> &[[usize; 3]] {
+        &self.faces
+    }
+
+    pub(crate) fn is_tet(&self) -> bool {
+        self.tet.is_some()
+    }
+
     /// Build a volumetric NeDO model from a tetrahedral mesh (mirrors
     /// `TetModelBuilder.build`): boundary surface faces/edges, tet masses,
     /// stable neo-Hookean data, and the MeshGraph built from all tet edges.
     #[allow(clippy::too_many_arguments)]
-    fn build_tet(
+    pub(crate) fn build_tet(
         rest: Vec<V3>,
         tets: Vec<[usize; 4]>,
         cfg: &Config,
@@ -2261,6 +2273,9 @@ impl State {
     pub(crate) fn frame(&self) -> usize {
         self.frame
     }
+    pub(crate) fn velocities(&self) -> &[V3] {
+        &self.velocity
+    }
 
     pub(crate) fn apply_velocity_impulse(
         &mut self,
@@ -2272,6 +2287,20 @@ impl State {
             .get_mut(vertex)
             .ok_or_else(|| format!("cloth vertex {vertex} out of range"))?;
         *slot += delta;
+        Ok(())
+    }
+
+    pub(crate) fn shift_position(&mut self, vertex: usize, delta: V3) -> Result<(), String> {
+        let slot = self
+            .positions
+            .get_mut(vertex)
+            .ok_or_else(|| format!("cloth vertex {vertex} out of range"))?;
+        *slot += delta;
+        if !slot.0.iter().all(|value| value.is_finite()) {
+            return Err(format!(
+                "cloth vertex {vertex} became non-finite after projection"
+            ));
+        }
         Ok(())
     }
 }

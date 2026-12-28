@@ -146,8 +146,9 @@ impl Runtime {
     pub fn remove_scene(&mut self, id: SceneId) -> Option<World> {
         let index = self.scene_index(id)?;
         let previous = self.active_scene();
-        let world = self.scenes.remove(index)?;
+        let mut world = self.scenes.remove(index)?;
         self.cloth.remove(&id);
+        crate::runtime_cloth::clear_cloth_proxies(&mut world);
         self.scene_ids.remove(index);
         self.views.remove(index);
         if self.scenes.is_empty() {

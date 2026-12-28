@@ -25,6 +25,7 @@ pub(super) fn basis(yaw_deg: f32, pitch_deg: f32) -> ([f32; 3], [f32; 3], [f32; 
 pub(super) fn project_box(
     center: [f32; 3],
     half: [f32; 3],
+    rotation: Option<[f32; 4]>,
     right: [f32; 3],
     up: [f32; 3],
     fwd: [f32; 3],
@@ -35,10 +36,16 @@ pub(super) fn project_box(
 ) -> Option<[[f32; 3]; 8]> {
     let mut out = [[0.0f32; 3]; 8];
     for (i, slot) in out.iter_mut().enumerate() {
+        let local = [
+            if i & 1 == 0 { -half[0] } else { half[0] },
+            if i & 2 == 0 { -half[1] } else { half[1] },
+            if i & 4 == 0 { -half[2] } else { half[2] },
+        ];
+        let rotated = rotation.map_or(local, |q| rotate_quat(q, local));
         let p = [
-            center[0] + if i & 1 == 0 { -half[0] } else { half[0] },
-            center[1] + if i & 2 == 0 { -half[1] } else { half[1] },
-            center[2] + if i & 4 == 0 { -half[2] } else { half[2] },
+            center[0] + rotated[0],
+            center[1] + rotated[1],
+            center[2] + rotated[2],
         ];
         let z = dot3(p, fwd);
         if z < NEAR_M {

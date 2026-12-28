@@ -115,6 +115,7 @@ impl World {
             sleep_enabled: false,
             sleeping: std::collections::BTreeSet::new(),
             sleep_idle: std::collections::BTreeMap::new(),
+            derived_bodies: std::collections::BTreeSet::new(),
         }
     }
 

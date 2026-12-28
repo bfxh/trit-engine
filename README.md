@@ -295,6 +295,21 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/quality.ps1
 
 **边界**：布料耦合仍是单向的（世界刚体/静态体影响布料，布料不回推世界刚体）；布料仍不进入 `WorldSet` 整数 body 表；`cloth.stitches` 只在单个实体布料网格内部约束（多层缝合需组合断开网格 + stitch），`cloth.attachments` 仅静态世界坐标目标，尚未暴露动态/表面绑定目标；非 owned 路径只步进布料，不 tick `WorldSet` 场景；tet 可变形体场景组件与布料渲染实例仍未接入。
 
+### 第 139 轮：tet 组件、布料渲染实例、双向耦合、代理 body、跨实体缝线与表面绑定（2026-12-28）
+
+| 项 | 实现 |
+| --- | --- |
+| tet 可变形体 | `nedo-trit::api::ClothSim::new_tet` 复用 tet 网格构建（密度 1000 kg/m³、`mu`/`lam` 由 NeDO 参数换算），新增 `velocities` / `vertex_masses` / `faces`（tet 返回边界三角形）/ `is_tet` 与 `validate_tet_topology`（有限坐标、索引范围/重复、正体积、顶点被至少一个 tet 使用）；`trit-cloth` 新增 `cloth.tet` 组件（`vertices` + `tets`，上限 1024 个 tet）与 `spawn_cloth_tet`，与 `cloth.mesh` 同时出现即拒绝；系统状态升 `trit-cloth-system 4`（写 `sim ... tet ...`、`v` / `t` 行，仍读 v1–v3） |
+| 布料渲染实例 | `trit-runtime::cloth_render_instances(layer, asset, frame)` 按每个三角面生成一个定向薄盒 `InstanceSpec`（id 带 bit62 布料标记、最长边为 x、法向 1 mm 厚度、Q30 朝向）；`Runtime::owned_instances` 在静态体后追加当前场景布料实例；`trit-swrast::project_box` 读取实例旋转并把局部角点旋到世界后再投影，旋转盒与布料补丁按真实朝向光栅化 |
+| 双向耦合 | `Runtime::step_cloth_layers` 每层在布料步前从当前 `World` 取刚体（`mass > 0`）构造精确 OBB / 胶囊接触并计算布料顶点对刚体的法向 + Coulomb 摩擦反作用冲量（有效质量含顶点质量与 body 逆质量，按接触偏移施加力矩），布料步成功后经 `apply_body_impulse_at_point` / `apply_body_angular_impulse` 施加回世界刚体；owned 与非 owned 固定步路径共用该入口，检查点恢复后续跑逐位一致 |
+| 布料进入整数 body 表 | `trit-world` 新增不序列化的派生 body 表项 API（`spawn_derived_box` / `update_derived_box` / `despawn_derived` / `is_derived_body`）；`trit-runtime` 每步为每个布料实体同步一个 `id = (1<<63) | entity`、mass 0、layer `0x8000`、mask 0、asset `1<<63` 的整数 AABB 代理到对应 `World` 的首个 zone；`clear_cloth_proxies` 在移除布料层/场景时清理；场景文本、关卡包与检查点世界段跳过派生 body，渲染实例、世界碰撞体推导和双向耦合都显式忽略代理 |
+| 跨实体缝线 | `trit-cloth` 新增 `cloth.stitch_links`（`{ stiffness: (0,1], items: [{ vertex, target_entity, target_pair: [j,k], ratio }] }`，上限 512）；每步末尾按逆质量加权把 owner 顶点投影到目标实体边的 `x_j + (x_k - x_j) * ratio`，两侧位置都按质量分配修正，并写回 `cloth.positions`；目标实体/顶点校验在任何状态修改前完成 |
+| 表面绑定 attachment | `trit-cloth` 新增 `cloth.surface_attachments`（`{ stiffness, items: [{ vertex, zone, body, offset_mm }] }`，上限 512），不能与静态 `cloth.attachments` 同实体混用；`nedo-trit::api::ClothSim::project_vertex_positions` 提供步后位置投影；`trit-runtime` 每步按目标 `World` 刚体的当前中心和 Q30 朝向把局部偏移旋到世界坐标，经 `ClothSystem::step_scene_elapsed_with_colliders_and_attachments` 传入 `ClothAttachmentOverride`；表面绑定随检查点确定性重放 |
+
+**验证**：`nedo-trit` 29 passed；`trit-cloth` 19 passed（7 unit + 12 integration）；`trit-world`、`trit-swrast` 全通过；`trit-runtime` 116 passed（41 unit + 75 integration，`runtime_cloth` 9 项）；五 crate `cargo clippy --all-targets --offline -- -D warnings` 与 `cargo fmt --all -- --check` 通过；新增测试覆盖 tet 校验/下落/快照、tet 场景组件与检查点、旋转盒投影与布料补丁实例、双向冲量推刚体及检查点逐位重放、移动刚体表面绑定与重放、跨实体缝线双向拉动与场景文本往返、派生 body 进表但不进场景文本、代理不进渲染列表。
+
+**边界**：布料仍由 `ClothSystem` 浮点求解，`World` 中的代理只是每步刷新的整数 AABB 派生表项（mass 0、不参与刚体求解与碰撞，不序列化）；双向耦合是每步一次的法向/摩擦冲量预测而非连续接触流形，冲量经整数化后极小值可能被 `World` 截断且没有每层开关；布料渲染按三角面薄盒输出，不是带 UV/索引的完整网格实例；跨实体缝线是步后位置级投影、不改速度、无断裂；表面绑定是刚体局部点跟随而非可变形三角形重心绑定；旋转盒/静态耦合仍不进入 `trit-world` 场景 v20 与回放 v10；全 workspace 结果以当轮测试记录为准。
+
 ## 分支、标签与换行
 
 - 主线只有 `main`：一个里程碑一次提交，直接落主干（125 次提交、零长期分支）。要并行实验就开

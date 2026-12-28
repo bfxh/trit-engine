@@ -164,6 +164,10 @@ pub struct World {
     pub(super) sleeping: std::collections::BTreeSet<(u64, u64)>,
     /// Consecutive low-speed ticks per body, keyed by `(zone, body_id)`. Runtime state only.
     pub(super) sleep_idle: std::collections::BTreeMap<(u64, u64), u32>,
+    /// Derived bodies (cloth proxies) living in the integer body table.
+    /// Runtime state only: never serialized or saved, so scene files cannot
+    /// leak ghosts; the owner recreates them from its own state.
+    pub(super) derived_bodies: std::collections::BTreeSet<u64>,
 }
 
 /// One scene: statics, bodies, broad phase.

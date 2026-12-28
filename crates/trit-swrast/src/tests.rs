@@ -501,3 +501,54 @@ fn write_ppm_has_a_header_and_rgb_payload() {
     assert!(out.starts_with(header));
     assert_eq!(out.len(), header.len() + 32 * 24 * 3);
 }
+
+#[test]
+fn an_oriented_box_uses_its_rotation_in_projection() {
+    let (mut adapter, landing) = setup();
+    let camera = WorldPos::new(landing, Vec3Mm::ZERO);
+    let mut upright_backend = Swrast::new(W, H);
+    let mut upright = spec(landing, 1, 100, [0, 0, 6_000], None);
+    upright.shape = Some(ShapeSpec::Box {
+        half_mm: [300, 2_000, 300],
+    });
+    upright.flags = shape_hint::with_box(0, [300, 2_000, 300]);
+    submit(
+        &mut adapter,
+        &mut upright_backend,
+        camera,
+        0.0,
+        &[upright],
+        0.0,
+    );
+
+    // 90 degrees about Z: the tall Y axis becomes a wide X axis.
+    let angle = std::f32::consts::FRAC_PI_2 * 0.5;
+    let q30 = [
+        0,
+        0,
+        (angle.sin() * 1_073_741_824.0).round() as i32,
+        (angle.cos() * 1_073_741_824.0).round() as i32,
+    ];
+    let mut laid = spec(landing, 1, 100, [0, 0, 6_000], None);
+    laid.shape = upright.shape;
+    laid.flags = upright.flags;
+    laid.rotation_q30 = Some(q30);
+    laid.prev_rotation_q30 = Some(q30);
+    let mut laid_backend = Swrast::new(W, H);
+    submit(&mut adapter, &mut laid_backend, camera, 0.0, &[laid], 0.0);
+
+    let changed = upright_backend
+        .pixels()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(laid_backend.pixels().as_chunks::<4>().0)
+        .filter(|(before, after)| before != after)
+        .count();
+    assert!(
+        changed > 60,
+        "the oriented box silhouette must change with rotation: {changed} pixels, {} vs {} covered",
+        laid_backend.stats().covered_px,
+        upright_backend.stats().covered_px
+    );
+}

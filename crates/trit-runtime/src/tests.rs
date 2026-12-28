@@ -128,6 +128,65 @@ fn owned_instances_carry_a_sphere_rotation_and_its_previous_sample() {
     assert_ne!(orientation, previous, "the tick must produce a new sample");
 }
 
+#[test]
+fn owned_instances_include_oriented_cloth_patches() {
+    let frames = graph();
+    let camera = camera_pos(&frames);
+    let mut world = World::new(1_000);
+    world.add_static(1, Aabb::new([-500, -500, -500], [500, -100, 500]));
+    let mut runtime = Runtime::new(frames, camera, 0.022, 89.0).with_world(world);
+    let scene_id = runtime.active_scene().expect("active scene");
+    assert!(runtime.attach_cloth(scene_id));
+    let spec = ClothSpec {
+        res: 3,
+        side_mm: 200,
+        height_mm: 500,
+        iterations: 2,
+        dt_ns: 3_333_333,
+        gravity_mm_s2: 9_810,
+        pin_row: true,
+    };
+    trit_cloth::spawn_cloth(
+        runtime.cloth_scene_mut(scene_id).expect("cloth scene"),
+        &spec,
+    )
+    .expect("spawn cloth");
+    let mut backend = HashBackend::default();
+    runtime
+        .advance_owned_dt(&mut backend, 10_000_000)
+        .expect("first fixed step builds cloth sims");
+
+    let specs = runtime.owned_instances(42);
+    let patches: Vec<_> = specs
+        .iter()
+        .filter(|instance| instance.id & (1u64 << 62) != 0)
+        .collect();
+    assert_eq!(patches.len(), 8, "a res=3 grid has 8 surface triangles");
+    for patch in &patches {
+        assert_eq!(patch.asset, 42);
+        assert!(patch.id & (1u64 << 63) == 0, "patch ids are not statics");
+        assert!(matches!(
+            patch.shape,
+            Some(ShapeSpec::Box { half_mm })
+                if half_mm[0] > 0 && half_mm[1] == 1 && half_mm[2] > 0
+        ));
+        assert!(
+            patch.rotation_q30.is_some(),
+            "cloth patch carries an orientation"
+        );
+    }
+    assert_eq!(
+        runtime.cloth_render_instances(scene_id, 42).len(),
+        patches.len()
+    );
+    assert!(
+        !specs
+            .iter()
+            .any(|instance| { instance.id & (1u64 << 63) == 0 && instance.id & (1u64 << 62) == 0 }),
+        "derived cloth proxies stay out of the rendered body list"
+    );
+}
+
 fn key_event(frame_id: u64, text: &str) -> trit_view_adapter::InputEvent {
     trit_view_adapter::InputEvent {
         frame_id,

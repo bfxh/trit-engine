@@ -38,6 +38,9 @@ pub(super) fn write_world_lines(world: &World, out: &mut String) {
         .collect();
     bodies.sort_unstable_by_key(|(zone, body)| (*zone, body.id));
     for (zone, body) in bodies {
+        if world.is_derived_body(body.id) {
+            continue;
+        }
         let shape = match body.shape {
             Shape::Box => "box".to_string(),
             Shape::Capsule(capsule) if capsule.half_height_mm == 0 => {

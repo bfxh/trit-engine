@@ -5,6 +5,8 @@
 //! - `cloth`: [`ClothSpec`] map (grid resolution, side/height in mm, iteration
 //!   count, fixed step in ns, gravity in mm/s², whether the `j == 0` row is
 //!   pinned).
+//! - optional `cloth.mesh` / `cloth.tet`: arbitrary triangle mesh or a
+//!   tetrahedral volumetric mesh (mutually exclusive), both in millimetres.
 //! - `cloth.positions`: `List` of `Vec3i` millimetre positions written after
 //!   every step. This is the textual/digest snapshot other systems observe; the
 //!   authoritative floating-point solver state lives in [`ClothSystem`] and its
@@ -61,6 +63,13 @@ pub const CLOTH_IMPULSE_COMPONENT: &str = "cloth.impulse";
 /// and the solver uses `vertices` as rest millimetre positions and `faces` as
 /// triangle indices.
 pub const CLOTH_MESH_COMPONENT: &str = "cloth.mesh";
+/// Optional tetrahedral volume component `Map { vertices: List<Vec3i>, tets: List<List<Int>> }`.
+///
+/// When present, the entity is a tetrahedral deformable body instead of a
+/// triangle grid/cloth; each `tets` entry is a positively oriented quadruple
+/// of vertex indices. Mutually exclusive with [`CLOTH_MESH_COMPONENT`]. The
+/// `res` / `side_mm` / `height_mm` / `pin_row` fields of `cloth` are ignored.
+pub const CLOTH_TET_COMPONENT: &str = "cloth.tet";
 /// Optional `List<Map>` of static colliders in millimetres.
 ///
 /// Supported `kind` values: `sphere`, `box`, `obb` (oriented box with Q30
@@ -80,6 +89,23 @@ pub const CLOTH_STITCHES_COMPONENT: &str = "cloth.stitches";
 /// `{ vertex: Int, target_mm: Vec3i }`. Targets are millimetre positions in
 /// the cloth scene frame and are converted to metres by the adapter.
 pub const CLOTH_ATTACHMENTS_COMPONENT: &str = "cloth.attachments";
+/// Optional attachment springs bound to a moving world body's local frame.
+///
+/// A map `{ stiffness: Float, items: List<Map> }`; each item is
+/// `{ vertex: Int, zone: Int, body: Int, offset_mm: Vec3i }`. The runtime
+/// resolves `offset_mm` through the body's current centre and Q30 orientation
+/// each step and passes the resulting world-space targets to the solver.
+/// Cannot be combined with static `cloth.attachments` on the same entity.
+pub const CLOTH_SURFACE_ATTACHMENTS_COMPONENT: &str = "cloth.surface_attachments";
+/// Optional position-level stitch links between two cloth entities.
+///
+/// A map `{ stiffness: Float, items: List<Map> }`; each item is
+/// `{ vertex: Int, target_entity: Int, target_pair: Vec3i([j, k]), ratio: Float }`.
+/// After every scene step the owner's vertex is projected toward
+/// `x_j + (x_k - x_j) * ratio` on the target entity, with the correction
+/// distributed by inverse vertex mass across both entities. `stiffness` is in
+/// `(0, 1]`, where 1 is a full position projection.
+pub const CLOTH_STITCH_LINKS_COMPONENT: &str = "cloth.stitch_links";
 /// Default registered system name in a [`trit_scene_runtime::Schedule`].
 pub const CLOTH_SYSTEM_NAME: &str = "cloth.step";
 
@@ -90,6 +116,8 @@ pub const MAX_CLOTH_RES: u32 = 16;
 pub const MAX_CLOTH_VERTICES: usize = 512;
 /// Largest supported arbitrary mesh triangle count (bounded by scene list limits).
 pub const MAX_CLOTH_FACES: usize = 1024;
+/// Largest supported tetrahedral volume element count.
+pub const MAX_CLOTH_TETS: usize = 1024;
 /// Most solver substeps one [`ClothSystem::step_scene_elapsed`] call may run per
 /// cloth entity. A larger elapsed time is rejected before any state changes.
 pub const MAX_CLOTH_SUBSTEPS: u64 = 64;
@@ -97,6 +125,52 @@ pub const MAX_CLOTH_SUBSTEPS: u64 = 64;
 pub const MAX_CLOTH_STITCHES: usize = 1024;
 /// Most attachment springs one `cloth.attachments` component may describe.
 pub const MAX_CLOTH_ATTACHMENTS: usize = 512;
+/// Most cross-entity stitch links one `cloth.stitch_links` component may describe.
+pub const MAX_CLOTH_STITCH_LINKS: usize = 512;
+
+/// One parsed cross-entity stitch link.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClothStitchLink {
+    /// Owner cloth vertex index.
+    pub vertex: usize,
+    /// Target cloth entity in the same scene.
+    pub target_entity: EntityId,
+    /// Two distinct target vertices forming the edge parameterized by `ratio`.
+    pub target_pair: [usize; 2],
+    /// Blend along the target edge (`0` = first vertex, `1` = second).
+    pub ratio: f32,
+    /// Position projection factor in `(0, 1]`.
+    pub stiffness: f32,
+}
+
+/// One parsed item of a `cloth.surface_attachments` component.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SurfaceAttachment {
+    /// Cloth vertex index.
+    pub vertex: usize,
+    /// Target world zone.
+    pub zone: u64,
+    /// Target world body id.
+    pub body: u64,
+    /// Binding point in the body's local frame, millimetres.
+    pub offset_mm: [f32; 3],
+    /// Spring stiffness shared by the component.
+    pub stiffness: f32,
+}
+
+/// Runtime-resolved world-space attachment targets for one cloth entity.
+///
+/// Passed to [`ClothSystem::step_scene_elapsed_with_colliders_and_attachments`];
+/// not persisted in solver snapshots.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClothAttachmentOverride {
+    /// Cloth vertex indices.
+    pub indices: Vec<usize>,
+    /// World-space targets in metres, parallel to `indices`.
+    pub targets: Vec<[f32; 3]>,
+    /// Positive spring stiffness.
+    pub stiffness: f32,
+}
 
 /// Errors returned by cloth scene adapters.
 #[derive(Debug)]
@@ -513,6 +587,169 @@ impl MeshTopology {
     }
 }
 
+/// Validated tetrahedral volume topology in integer millimetres.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TetTopology {
+    vertices_mm: Vec<[i64; 3]>,
+    tets: Vec<[usize; 4]>,
+}
+
+impl TetTopology {
+    fn new(vertices_mm: Vec<[i64; 3]>, tets: Vec<[usize; 4]>) -> Result<Self, ClothError> {
+        if vertices_mm.is_empty() || vertices_mm.len() > MAX_CLOTH_VERTICES {
+            return Err(ClothError::Invalid(format!(
+                "tet mesh vertex count must be in 1..={MAX_CLOTH_VERTICES}"
+            )));
+        }
+        if tets.is_empty() || tets.len() > MAX_CLOTH_TETS {
+            return Err(ClothError::Invalid(format!(
+                "tet mesh count must be in 1..={MAX_CLOTH_TETS}"
+            )));
+        }
+        for (index, [x, y, z]) in vertices_mm.iter().enumerate() {
+            if x.abs() > 1_000_000 || y.abs() > 1_000_000 || z.abs() > 1_000_000 {
+                return Err(ClothError::Invalid(format!(
+                    "tet vertex {index} is outside ±1000000 mm"
+                )));
+            }
+        }
+        for (index, tet) in tets.iter().enumerate() {
+            for &vertex in tet {
+                if vertex >= vertices_mm.len() {
+                    return Err(ClothError::Invalid(format!(
+                        "tet {index} references missing vertex {vertex}"
+                    )));
+                }
+            }
+            let [i, j, k, l] = *tet;
+            if i == j || i == k || i == l || j == k || j == l || k == l {
+                return Err(ClothError::Invalid(format!("tet {index} repeats a vertex")));
+            }
+        }
+        Ok(Self { vertices_mm, tets })
+    }
+
+    fn vertex_count(&self) -> usize {
+        self.vertices_mm.len()
+    }
+
+    fn rest_positions_m(&self) -> Vec<[f32; 3]> {
+        self.vertices_mm.iter().map(|&p| mm_to_m(p)).collect()
+    }
+
+    fn from_component(value: &ComponentValue) -> Result<Self, ClothError> {
+        let ComponentValue::Map(map) = value else {
+            return Err(ClothError::Invalid("cloth.tet must be a map".to_owned()));
+        };
+        check_map_keys(map, &["vertices", "tets"], CLOTH_TET_COMPONENT)?;
+        let vertices = match map.get("vertices") {
+            Some(ComponentValue::List(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for (index, item) in items.iter().enumerate() {
+                    let ComponentValue::Vec3i(p) = item else {
+                        return Err(ClothError::Invalid(format!(
+                            "cloth.tet.vertices[{index}] must be vec3i"
+                        )));
+                    };
+                    out.push(*p);
+                }
+                out
+            }
+            Some(_) => {
+                return Err(ClothError::Invalid(
+                    "cloth.tet.vertices must be a list".to_owned(),
+                ));
+            }
+            None => {
+                return Err(ClothError::Invalid(
+                    "cloth.tet.vertices is missing".to_owned(),
+                ));
+            }
+        };
+        let tets = match map.get("tets") {
+            Some(ComponentValue::List(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for (index, item) in items.iter().enumerate() {
+                    let ComponentValue::List(indices) = item else {
+                        return Err(ClothError::Invalid(format!(
+                            "cloth.tet.tets[{index}] must be a list of four indices"
+                        )));
+                    };
+                    if indices.len() != 4 {
+                        return Err(ClothError::Invalid(format!(
+                            "cloth.tet.tets[{index}] must have exactly four indices"
+                        )));
+                    }
+                    let mut tet = [0usize; 4];
+                    for (slot, value) in indices.iter().enumerate() {
+                        let ComponentValue::Int(raw) = value else {
+                            return Err(ClothError::Invalid(format!(
+                                "cloth.tet.tets[{index}][{slot}] must be an int"
+                            )));
+                        };
+                        tet[slot] = usize::try_from(*raw).map_err(|_| {
+                            ClothError::Invalid(format!(
+                                "cloth.tet.tets[{index}] has a negative index"
+                            ))
+                        })?;
+                    }
+                    out.push(tet);
+                }
+                out
+            }
+            Some(_) => {
+                return Err(ClothError::Invalid(
+                    "cloth.tet.tets must be a list".to_owned(),
+                ));
+            }
+            None => {
+                return Err(ClothError::Invalid("cloth.tet.tets is missing".to_owned()));
+            }
+        };
+        Self::new(vertices, tets)
+    }
+
+    fn to_component(&self) -> ComponentValue {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "vertices".to_owned(),
+            ComponentValue::List(
+                self.vertices_mm
+                    .iter()
+                    .map(|p| ComponentValue::Vec3i(*p))
+                    .collect(),
+            ),
+        );
+        map.insert(
+            "tets".to_owned(),
+            ComponentValue::List(
+                self.tets
+                    .iter()
+                    .map(|tet| {
+                        ComponentValue::List(
+                            tet.iter()
+                                .map(|&index| ComponentValue::Int(index as i64))
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+            ),
+        );
+        ComponentValue::Map(map)
+    }
+
+    fn build_sim(&self, spec: &ClothSpec, network: &Network) -> Result<ClothSim, ClothError> {
+        spec.validate()?;
+        ClothSim::new_tet(
+            &self.rest_positions_m(),
+            &self.tets,
+            &spec.solver_options(),
+            network.clone(),
+        )
+        .map_err(ClothError::Solver)
+    }
+}
+
 fn mm_to_m(p: [i64; 3]) -> [f32; 3] {
     [
         p[0] as f32 / 1000.0,
@@ -584,6 +821,42 @@ pub fn spawn_cloth_mesh(
     Ok(entity)
 }
 
+/// Spawns a named `"cloth"` entity from a tetrahedral deformable mesh.
+///
+/// `vertices_mm` are rest positions in millimetres and `tets` are positively
+/// oriented index quadruples. The mesh is validated by the solver before the
+/// scene is touched. `spec` supplies `iterations` / `dt_ns` / `gravity_mm_s2`;
+/// grid fields are ignored. Pins are opt-in through
+/// [`pin_indices_component`].
+pub fn spawn_cloth_tet(
+    scene: &mut Scene,
+    spec: &ClothSpec,
+    vertices_mm: &[[i64; 3]],
+    tets: &[[usize; 4]],
+) -> Result<EntityId, ClothError> {
+    let topology = TetTopology::new(vertices_mm.to_vec(), tets.to_vec())?;
+    topology.build_sim(spec, &Network::gradient_descent(1.0))?;
+    let cloth_component = spec.to_component()?;
+    let tet_component = topology.to_component();
+    let positions = ComponentValue::List(
+        vertices_mm
+            .iter()
+            .map(|p| ComponentValue::Vec3i(*p))
+            .collect(),
+    );
+    let entity = scene.spawn_named("cloth")?;
+    for (name, value) in [
+        (CLOTH_COMPONENT, cloth_component),
+        (CLOTH_TET_COMPONENT, tet_component),
+        (CLOTH_POSITIONS_COMPONENT, positions),
+    ] {
+        if let Err(error) = scene.set_component(entity, name, value) {
+            return Err(error.into());
+        }
+    }
+    Ok(entity)
+}
+
 /// Builds a `cloth.pin_indices` component from explicit vertex indices.
 pub fn pin_indices_component(indices: &[usize]) -> ComponentValue {
     ComponentValue::List(
@@ -597,6 +870,7 @@ pub fn pin_indices_component(indices: &[usize]) -> ComponentValue {
 struct SimEntry {
     spec: ClothSpec,
     mesh: Option<MeshTopology>,
+    tet: Option<TetTopology>,
     sim: ClothSim,
     /// Nanoseconds accumulated by [`ClothSystem::step_scene_elapsed`] that did
     /// not yet add up to one solver step for this entity.
@@ -618,12 +892,16 @@ struct ParsedAttachments {
 struct PreparedCloth {
     spec: ClothSpec,
     mesh: Option<MeshTopology>,
+    tet: Option<TetTopology>,
+    vertex_count: usize,
     pins: Vec<usize>,
     pin_targets: Option<Vec<[f32; 3]>>,
     impulse: Option<(usize, [f32; 3])>,
     colliders: Vec<ClothCollider>,
     stitches: Option<ParsedStitches>,
     attachments: Option<ParsedAttachments>,
+    surface_attachments: Option<Vec<SurfaceAttachment>>,
+    stitch_links: Option<Vec<ClothStitchLink>>,
 }
 
 enum Advance {
@@ -631,6 +909,29 @@ enum Advance {
     Once,
     /// Advance by this much simulation time, keeping the remainder.
     Elapsed(u64),
+}
+
+/// Read-only solver state of one cloth/tet entity, for rendering and runtime coupling.
+#[derive(Clone, Debug)]
+pub struct ClothEntityState {
+    /// Scene entity that owns this simulation.
+    pub entity: EntityId,
+    /// Current vertex positions in metres.
+    pub positions_m: Vec<[f32; 3]>,
+    /// Current vertex velocities in metres per second.
+    pub velocities_m_s: Vec<[f32; 3]>,
+    /// Per-vertex masses in kilograms.
+    pub masses_kg: Vec<f32>,
+    /// Triangle surface faces (authored triangles or tet boundary faces).
+    pub faces: Vec<[usize; 3]>,
+    /// Rest vertex positions in metres.
+    pub rest_positions_m: Vec<[f32; 3]>,
+    /// Downward gravity magnitude in mm/s².
+    pub gravity_mm_s2: i64,
+    /// Fixed solver step in nanoseconds.
+    pub dt_ns: u64,
+    /// Elapsed time not yet adding up to a solver step.
+    pub pending_ns: u64,
 }
 
 /// Deterministic fixed-step cloth runtime for all `cloth` entities in a scene.
@@ -661,6 +962,25 @@ impl ClothSystem {
         self.sims.len()
     }
 
+    /// Read-only states of every live cloth/tet simulation, in entity order.
+    #[must_use]
+    pub fn entity_states(&self) -> Vec<ClothEntityState> {
+        self.sims
+            .iter()
+            .map(|(&entity, entry)| ClothEntityState {
+                entity,
+                positions_m: entry.sim.positions(),
+                velocities_m_s: entry.sim.velocities(),
+                masses_kg: entry.sim.vertex_masses(),
+                faces: entry.sim.faces(),
+                rest_positions_m: entry.sim.rest_positions(),
+                gravity_mm_s2: entry.spec.gravity_mm_s2,
+                dt_ns: entry.spec.dt_ns,
+                pending_ns: entry.pending_ns,
+            })
+            .collect()
+    }
+
     /// Advances every cloth entity in `scene` by exactly one solver step and
     /// rewrites `cloth.positions`.
     ///
@@ -673,7 +993,7 @@ impl ClothSystem {
     /// validated before any solver or scene state changes. Returns the number
     /// of stepped cloth entities.
     pub fn step_scene(&mut self, scene: &mut Scene) -> Result<usize, ClothError> {
-        self.step_scene_inner(scene, Advance::Once, &[])
+        self.step_scene_inner(scene, Advance::Once, &[], &BTreeMap::new())
     }
 
     /// Advances every cloth entity by `elapsed_ns` of simulation time.
@@ -691,7 +1011,7 @@ impl ClothSystem {
         scene: &mut Scene,
         elapsed_ns: u64,
     ) -> Result<usize, ClothError> {
-        self.step_scene_inner(scene, Advance::Elapsed(elapsed_ns), &[])
+        self.step_scene_inner(scene, Advance::Elapsed(elapsed_ns), &[], &BTreeMap::new())
     }
 
     /// Like [`ClothSystem::step_scene_elapsed`], appending caller-supplied SDF
@@ -707,7 +1027,34 @@ impl ClothSystem {
         elapsed_ns: u64,
         extra_colliders: &[ClothCollider],
     ) -> Result<usize, ClothError> {
-        self.step_scene_inner(scene, Advance::Elapsed(elapsed_ns), extra_colliders)
+        self.step_scene_inner(
+            scene,
+            Advance::Elapsed(elapsed_ns),
+            extra_colliders,
+            &BTreeMap::new(),
+        )
+    }
+
+    /// Like [`ClothSystem::step_scene_elapsed_with_colliders`], also accepting
+    /// per-entity dynamic attachment targets for entities carrying
+    /// `cloth.surface_attachments`.
+    ///
+    /// Entities without that component ignore any override entry. An entity
+    /// with a non-empty `cloth.surface_attachments` component requires an
+    /// override entry; otherwise the call fails before stepping.
+    pub fn step_scene_elapsed_with_colliders_and_attachments(
+        &mut self,
+        scene: &mut Scene,
+        elapsed_ns: u64,
+        extra_colliders: &[ClothCollider],
+        attachment_overrides: &BTreeMap<EntityId, ClothAttachmentOverride>,
+    ) -> Result<usize, ClothError> {
+        self.step_scene_inner(
+            scene,
+            Advance::Elapsed(elapsed_ns),
+            extra_colliders,
+            attachment_overrides,
+        )
     }
 
     fn step_scene_inner(
@@ -715,6 +1062,7 @@ impl ClothSystem {
         scene: &mut Scene,
         advance: Advance,
         extra_colliders: &[ClothCollider],
+        attachment_overrides: &BTreeMap<EntityId, ClothAttachmentOverride>,
     ) -> Result<usize, ClothError> {
         for collider in extra_colliders {
             collider
@@ -736,9 +1084,19 @@ impl ClothSystem {
                 Some(value) => Some(MeshTopology::from_component(value)?),
                 None => None,
             };
-            let vertex_count = match &mesh {
-                Some(topology) => topology.vertex_count(),
-                None => spec.vertex_count(),
+            let tet = match scene.get_component(id, CLOTH_TET_COMPONENT)? {
+                Some(value) => Some(TetTopology::from_component(value)?),
+                None => None,
+            };
+            if mesh.is_some() && tet.is_some() {
+                return Err(ClothError::Invalid(format!(
+                    "entity {id} cannot carry both {CLOTH_MESH_COMPONENT} and {CLOTH_TET_COMPONENT}"
+                )));
+            }
+            let vertex_count = match (&mesh, &tet) {
+                (Some(topology), _) => topology.vertex_count(),
+                (_, Some(topology)) => topology.vertex_count(),
+                (None, None) => spec.vertex_count(),
             };
             let pins = resolve_pin_indices(scene, id, &spec, mesh.as_ref(), vertex_count)?;
             let pin_targets = match scene.get_component(id, CLOTH_PINS_COMPONENT)? {
@@ -761,27 +1119,74 @@ impl ClothSystem {
                 Some(value) => Some(parse_attachments(value, vertex_count)?),
                 None => None,
             };
+            let surface_attachments =
+                match scene.get_component(id, CLOTH_SURFACE_ATTACHMENTS_COMPONENT)? {
+                    Some(value) => Some(parse_surface_attachments(value, vertex_count)?),
+                    None => None,
+                };
+            if attachments.is_some() && surface_attachments.is_some() {
+                return Err(ClothError::Invalid(format!(
+                    "entity {id} cannot carry both {CLOTH_ATTACHMENTS_COMPONENT} and {CLOTH_SURFACE_ATTACHMENTS_COMPONENT}"
+                )));
+            }
+            let stitch_links = match scene.get_component(id, CLOTH_STITCH_LINKS_COMPONENT)? {
+                Some(value) => Some(parse_stitch_links(value, vertex_count)?),
+                None => None,
+            };
             prepared.insert(
                 id,
                 PreparedCloth {
                     spec,
                     mesh,
+                    tet,
+                    vertex_count,
                     pins,
                     pin_targets,
                     impulse,
                     colliders,
                     stitches,
                     attachments,
+                    surface_attachments,
+                    stitch_links,
                 },
             );
+        }
+        for (&id, cloth) in &prepared {
+            let Some(links) = &cloth.stitch_links else {
+                continue;
+            };
+            for (slot, link) in links.iter().enumerate() {
+                if link.target_entity == id {
+                    return Err(ClothError::Invalid(format!(
+                        "{CLOTH_STITCH_LINKS_COMPONENT}[{slot}] on entity {id} must target another entity"
+                    )));
+                }
+                let Some(target) = prepared.get(&link.target_entity) else {
+                    return Err(ClothError::Invalid(format!(
+                        "{CLOTH_STITCH_LINKS_COMPONENT}[{slot}] on entity {id} targets missing entity {}",
+                        link.target_entity
+                    )));
+                };
+                if link
+                    .target_pair
+                    .iter()
+                    .any(|&index| index >= target.vertex_count)
+                {
+                    return Err(ClothError::Invalid(format!(
+                        "{CLOTH_STITCH_LINKS_COMPONENT}[{slot}] on entity {id} target vertices out of range ({})",
+                        target.vertex_count
+                    )));
+                }
+            }
         }
         // Plan every entity's step count before mutating live state: an
         // over-budget elapsed time or a rebuild failure must be atomic.
         let mut plans: BTreeMap<EntityId, (usize, u64, bool)> = BTreeMap::new();
         for (&id, cloth) in &prepared {
             let existing = self.sims.get(&id);
-            let needs_build =
-                existing.is_none_or(|entry| entry.spec != cloth.spec || entry.mesh != cloth.mesh);
+            let needs_build = existing.is_none_or(|entry| {
+                entry.spec != cloth.spec || entry.mesh != cloth.mesh || entry.tet != cloth.tet
+            });
             let prior_pending = if needs_build {
                 0
             } else {
@@ -809,21 +1214,30 @@ impl ClothSystem {
         for (&id, cloth) in &prepared {
             let needs_build = plans.get(&id).is_some_and(|plan| plan.2);
             if needs_build {
-                let sim = match &cloth.mesh {
-                    Some(mesh) => mesh.build_sim(&cloth.spec, &self.network)?,
-                    None => cloth.spec.build_grid_sim(&self.network)?,
+                let sim = match (&cloth.tet, &cloth.mesh) {
+                    (Some(tet), _) => tet.build_sim(&cloth.spec, &self.network)?,
+                    (None, Some(mesh)) => mesh.build_sim(&cloth.spec, &self.network)?,
+                    (None, None) => cloth.spec.build_grid_sim(&self.network)?,
                 };
                 let pending_ns = plans.get(&id).map_or(0, |plan| plan.1);
-                pending_sims.push((id, cloth.spec.clone(), cloth.mesh.clone(), sim, pending_ns));
+                pending_sims.push((
+                    id,
+                    cloth.spec.clone(),
+                    cloth.mesh.clone(),
+                    cloth.tet.clone(),
+                    sim,
+                    pending_ns,
+                ));
             }
         }
         self.sims.retain(|id, _| prepared.contains_key(id));
-        for (id, spec, mesh, sim, pending_ns) in pending_sims {
+        for (id, spec, mesh, tet, sim, pending_ns) in pending_sims {
             self.sims.insert(
                 id,
                 SimEntry {
                     spec,
                     mesh,
+                    tet,
                     sim,
                     pending_ns,
                 },
@@ -847,9 +1261,10 @@ impl ClothSystem {
             if steps == 0 {
                 continue;
             }
-            let rest_mm = match &cloth.mesh {
-                Some(mesh) => mesh.vertices_mm.clone(),
-                None => cloth.spec.rest_positions_mm()?,
+            let rest_mm = match (&cloth.tet, &cloth.mesh) {
+                (Some(tet), _) => tet.vertices_mm.clone(),
+                (None, Some(mesh)) => mesh.vertices_mm.clone(),
+                (None, None) => cloth.spec.rest_positions_mm()?,
             };
             let targets: Vec<[f32; 3]> = match &cloth.pin_targets {
                 Some(targets) => targets.clone(),
@@ -873,19 +1288,47 @@ impl ClothSystem {
                     .set_stitches(&[], &[], 0.0)
                     .map_err(ClothError::Solver)?,
             }
-            match &cloth.attachments {
-                Some(attachments) => entry
-                    .sim
-                    .set_attachments(
-                        &attachments.indices,
-                        &attachments.targets,
-                        attachments.stiffness,
-                    )
-                    .map_err(ClothError::Solver)?,
-                None => entry
+            match (&cloth.surface_attachments, attachment_overrides.get(&id)) {
+                (Some(items), Some(overrides)) => {
+                    if items.is_empty() {
+                        entry
+                            .sim
+                            .set_attachments(&[], &[], 0.0)
+                            .map_err(ClothError::Solver)?;
+                    } else {
+                        entry
+                            .sim
+                            .set_attachments(
+                                &overrides.indices,
+                                &overrides.targets,
+                                overrides.stiffness,
+                            )
+                            .map_err(ClothError::Solver)?;
+                    }
+                }
+                (Some(items), None) if items.is_empty() => entry
                     .sim
                     .set_attachments(&[], &[], 0.0)
                     .map_err(ClothError::Solver)?,
+                (Some(_), None) => {
+                    return Err(ClothError::Invalid(format!(
+                        "entity {id} has {CLOTH_SURFACE_ATTACHMENTS_COMPONENT} but no resolved attachment override"
+                    )));
+                }
+                (None, _) => match &cloth.attachments {
+                    Some(attachments) => entry
+                        .sim
+                        .set_attachments(
+                            &attachments.indices,
+                            &attachments.targets,
+                            attachments.stiffness,
+                        )
+                        .map_err(ClothError::Solver)?,
+                    None => entry
+                        .sim
+                        .set_attachments(&[], &[], 0.0)
+                        .map_err(ClothError::Solver)?,
+                },
             }
             let mut combined = cloth.colliders.clone();
             combined.extend_from_slice(extra_colliders);
@@ -910,6 +1353,7 @@ impl ClothSystem {
         for id in consumed_impulses {
             scene.remove_component(id, CLOTH_IMPULSE_COMPONENT)?;
         }
+        apply_stitch_links(scene, &prepared, &mut self.sims)?;
         Ok(stepped_entities)
     }
 
@@ -938,15 +1382,36 @@ impl ClothSystem {
     }
 
     fn encode_state(&self) -> String {
-        let mut out = String::from("trit-cloth-system 3\n");
+        let mut out = String::from("trit-cloth-system 4\n");
         for (id, entry) in &self.sims {
             if entry.pending_ns != 0 {
                 out.push_str(&format!("pending {} {}\n", id, entry.pending_ns));
             }
         }
         for (id, entry) in &self.sims {
-            match &entry.mesh {
-                Some(mesh) => {
+            match (&entry.tet, &entry.mesh) {
+                (Some(tet), _) => {
+                    out.push_str(&format!(
+                        "sim {} tet {} {} {} {} {} {} {} {} {}\n",
+                        id,
+                        entry.spec.res,
+                        entry.spec.side_mm,
+                        entry.spec.height_mm,
+                        entry.spec.iterations,
+                        entry.spec.dt_ns,
+                        entry.spec.gravity_mm_s2,
+                        u8::from(entry.spec.pin_row),
+                        tet.vertices_mm.len(),
+                        tet.tets.len()
+                    ));
+                    for p in &tet.vertices_mm {
+                        out.push_str(&format!("v {} {} {}\n", p[0], p[1], p[2]));
+                    }
+                    for tet in &tet.tets {
+                        out.push_str(&format!("t {} {} {} {}\n", tet[0], tet[1], tet[2], tet[3]));
+                    }
+                }
+                (None, Some(mesh)) => {
                     out.push_str(&format!(
                         "sim {} mesh {} {} {} {} {} {} {} {} {}\n",
                         id,
@@ -967,7 +1432,7 @@ impl ClothSystem {
                         out.push_str(&format!("f {} {} {}\n", face[0], face[1], face[2]));
                     }
                 }
-                None => {
+                (None, None) => {
                     out.push_str(&format!(
                         "sim {} grid {} {} {} {} {} {} {}\n",
                         id,
@@ -993,6 +1458,7 @@ impl ClothSystem {
             Some("trit-cloth-system 1") => 1,
             Some("trit-cloth-system 2") => 2,
             Some("trit-cloth-system 3") => 3,
+            Some("trit-cloth-system 4") => 4,
             _ => return Err("bad cloth system state header".to_owned()),
         };
         let all: Vec<&str> = lines.collect();
@@ -1070,18 +1536,18 @@ impl ClothSystem {
                 spec.validate().map_err(|error| error.to_string())?;
                 Ok(spec)
             };
-            let (spec, mesh) = if version == 1 {
+            let (spec, mesh, tet) = if version == 1 {
                 if tokens.len() != 9 {
                     return Err(format!("bad cloth system sim header: {line}"));
                 }
-                (parse_spec(2, &tokens)?, None)
+                (parse_spec(2, &tokens)?, None, None)
             } else {
                 match tokens.get(2).copied() {
                     Some("grid") => {
                         if tokens.len() != 10 {
                             return Err(format!("bad cloth system sim header: {line}"));
                         }
-                        (parse_spec(3, &tokens)?, None)
+                        (parse_spec(3, &tokens)?, None, None)
                     }
                     Some("mesh") => {
                         if tokens.len() != 12 {
@@ -1137,13 +1603,72 @@ impl ClothSystem {
                         }
                         let topology = MeshTopology::new(vertices, faces)
                             .map_err(|error| error.to_string())?;
-                        (spec, Some(topology))
+                        (spec, Some(topology), None)
+                    }
+                    Some("tet") => {
+                        if version < 4 {
+                            return Err("cloth tet topology requires state version 4".to_owned());
+                        }
+                        if tokens.len() != 12 {
+                            return Err(format!("bad cloth system tet header: {line}"));
+                        }
+                        let spec = parse_spec(3, &tokens)?;
+                        let nv = usize::try_from(parse_i64(10, &tokens)?)
+                            .map_err(|_| "cloth tet vertex count out of range".to_owned())?;
+                        let nt = usize::try_from(parse_i64(11, &tokens)?)
+                            .map_err(|_| "cloth tet count out of range".to_owned())?;
+                        if nv == 0 || nv > MAX_CLOTH_VERTICES || nt == 0 || nt > MAX_CLOTH_TETS {
+                            return Err("cloth tet counts out of range".to_owned());
+                        }
+                        index += 1;
+                        let mut vertices = Vec::with_capacity(nv);
+                        for _ in 0..nv {
+                            let vline = all.get(index).ok_or_else(|| {
+                                "cloth tet state truncated in vertices".to_owned()
+                            })?;
+                            let parts: Vec<&str> = vline.split_whitespace().collect();
+                            if parts.first() != Some(&"v") || parts.len() != 4 {
+                                return Err(format!("bad cloth tet vertex line: {vline}"));
+                            }
+                            vertices.push([
+                                parts[1]
+                                    .parse()
+                                    .map_err(|_| "bad cloth tet vertex".to_owned())?,
+                                parts[2]
+                                    .parse()
+                                    .map_err(|_| "bad cloth tet vertex".to_owned())?,
+                                parts[3]
+                                    .parse()
+                                    .map_err(|_| "bad cloth tet vertex".to_owned())?,
+                            ]);
+                            index += 1;
+                        }
+                        let mut tets = Vec::with_capacity(nt);
+                        for _ in 0..nt {
+                            let tline = all
+                                .get(index)
+                                .ok_or_else(|| "cloth tet state truncated in tets".to_owned())?;
+                            let parts: Vec<&str> = tline.split_whitespace().collect();
+                            if parts.first() != Some(&"t") || parts.len() != 5 {
+                                return Err(format!("bad cloth tet element line: {tline}"));
+                            }
+                            let parse = |slot: usize| -> Result<usize, String> {
+                                parts[slot]
+                                    .parse()
+                                    .map_err(|_| "bad cloth tet element".to_owned())
+                            };
+                            tets.push([parse(1)?, parse(2)?, parse(3)?, parse(4)?]);
+                            index += 1;
+                        }
+                        let topology =
+                            TetTopology::new(vertices, tets).map_err(|error| error.to_string())?;
+                        (spec, None, Some(topology))
                     }
                     _ => return Err(format!("bad cloth system sim header: {line}")),
                 }
             };
-            // Grid headers are followed directly by the snapshot; mesh headers
-            // already advanced `index` past their v/f lines.
+            // Grid headers are followed directly by the snapshot; mesh/tet
+            // headers already advanced `index` past their topology lines.
             let snapshot_start = if version == 1 {
                 index + 1
             } else {
@@ -1166,11 +1691,14 @@ impl ClothSystem {
                 snapshot.push('\n');
             }
             index += 1;
-            let mut sim = match &mesh {
-                Some(topology) => topology
+            let mut sim = match (&tet, &mesh) {
+                (Some(topology), _) => topology
                     .build_sim(&spec, &self.network)
                     .map_err(|error| error.to_string())?,
-                None => spec
+                (None, Some(topology)) => topology
+                    .build_sim(&spec, &self.network)
+                    .map_err(|error| error.to_string())?,
+                (None, None) => spec
                     .build_grid_sim(&self.network)
                     .map_err(|error| error.to_string())?,
             };
@@ -1188,6 +1716,7 @@ impl ClothSystem {
                     SimEntry {
                         spec,
                         mesh,
+                        tet,
                         sim,
                         pending_ns,
                     },
@@ -1453,6 +1982,117 @@ fn map_float(
     }
 }
 
+fn inverse_mass(mass: f32) -> f32 {
+    if mass.is_finite() && mass > 0.0 {
+        1.0 / mass
+    } else {
+        0.0
+    }
+}
+
+fn apply_stitch_links(
+    scene: &mut Scene,
+    prepared: &BTreeMap<EntityId, PreparedCloth>,
+    sims: &mut BTreeMap<EntityId, SimEntry>,
+) -> Result<(), ClothError> {
+    let has_links = prepared.values().any(|cloth| {
+        cloth
+            .stitch_links
+            .as_ref()
+            .is_some_and(|links| !links.is_empty())
+    });
+    if !has_links {
+        return Ok(());
+    }
+    let mut positions: BTreeMap<EntityId, Vec<[f32; 3]>> = BTreeMap::new();
+    let mut masses: BTreeMap<EntityId, Vec<f32>> = BTreeMap::new();
+    for &id in prepared.keys() {
+        let Some(entry) = sims.get(&id) else {
+            continue;
+        };
+        positions.insert(id, entry.sim.positions());
+        masses.insert(id, entry.sim.vertex_masses());
+    }
+    let mut moves: BTreeMap<EntityId, Vec<(usize, [f32; 3])>> = BTreeMap::new();
+    for (&id, cloth) in prepared {
+        let Some(links) = &cloth.stitch_links else {
+            continue;
+        };
+        let Some(owner_pos) = positions.get(&id) else {
+            continue;
+        };
+        let owner_mass = masses.get(&id);
+        for (slot, link) in links.iter().enumerate() {
+            let Some(target_pos) = positions.get(&link.target_entity) else {
+                return Err(ClothError::Invalid(format!(
+                    "stitch link {slot} on entity {id}: target sim missing"
+                )));
+            };
+            let Some(target_mass) = masses.get(&link.target_entity) else {
+                return Err(ClothError::Invalid(format!(
+                    "stitch link {slot} on entity {id}: target masses missing"
+                )));
+            };
+            let ratio = link.ratio;
+            let r = ratio;
+            let (j, k) = (link.target_pair[0], link.target_pair[1]);
+            let p_i = owner_pos[link.vertex];
+            let p_j = target_pos[j];
+            let p_k = target_pos[k];
+            let target = [
+                p_j[0] + (p_k[0] - p_j[0]) * r,
+                p_j[1] + (p_k[1] - p_j[1]) * r,
+                p_j[2] + (p_k[2] - p_j[2]) * r,
+            ];
+            let gap = [p_i[0] - target[0], p_i[1] - target[1], p_i[2] - target[2]];
+            let inv_i = owner_mass.map_or(0.0, |m| inverse_mass(m[link.vertex]));
+            let inv_j = inverse_mass(target_mass[j]);
+            let inv_k = inverse_mass(target_mass[k]);
+            let denom = inv_i + (1.0 - r) * (1.0 - r) * inv_j + r * r * inv_k;
+            if !denom.is_finite() || denom <= 0.0 {
+                continue;
+            }
+            let factor = link.stiffness / denom;
+            let lambda = [gap[0] * factor, gap[1] * factor, gap[2] * factor];
+            let owner_delta = [-lambda[0] * inv_i, -lambda[1] * inv_i, -lambda[2] * inv_i];
+            let j_delta = [
+                lambda[0] * (1.0 - r) * inv_j,
+                lambda[1] * (1.0 - r) * inv_j,
+                lambda[2] * (1.0 - r) * inv_j,
+            ];
+            let k_delta = [
+                lambda[0] * r * inv_k,
+                lambda[1] * r * inv_k,
+                lambda[2] * r * inv_k,
+            ];
+            moves
+                .entry(id)
+                .or_default()
+                .push((link.vertex, owner_delta));
+            moves
+                .entry(link.target_entity)
+                .or_default()
+                .push((j, j_delta));
+            moves
+                .entry(link.target_entity)
+                .or_default()
+                .push((k, k_delta));
+        }
+    }
+    for (entity, list) in moves {
+        let Some(entry) = sims.get_mut(&entity) else {
+            continue;
+        };
+        entry
+            .sim
+            .project_vertex_positions(&list)
+            .map_err(ClothError::Solver)?;
+        let component = positions_component(&entry.sim.positions());
+        scene.set_component(entity, CLOTH_POSITIONS_COMPONENT, component)?;
+    }
+    Ok(())
+}
+
 fn parse_stitches(
     value: &ComponentValue,
     vertex_count: usize,
@@ -1534,6 +2174,204 @@ fn parse_stitches(
         ratios,
         stiffness,
     })
+}
+
+/// Parses a `cloth.stitch_links` component value.
+pub fn parse_stitch_links(
+    value: &ComponentValue,
+    vertex_count: usize,
+) -> Result<Vec<ClothStitchLink>, ClothError> {
+    let ComponentValue::Map(map) = value else {
+        return Err(ClothError::Invalid(
+            "cloth.stitch_links must be a map".to_owned(),
+        ));
+    };
+    check_map_keys(map, &["stiffness", "items"], "cloth.stitch_links")?;
+    let stiffness64 = map_float(map, "stiffness", "cloth.stitch_links")?;
+    let stiffness = stiffness64 as f32;
+    if !stiffness.is_finite() || stiffness <= 0.0 || stiffness > 1.0 {
+        return Err(ClothError::Invalid(
+            "cloth.stitch_links.stiffness must be finite and in (0, 1]".to_owned(),
+        ));
+    }
+    let items = match map.get("items") {
+        Some(ComponentValue::List(items)) => items,
+        Some(_) => {
+            return Err(ClothError::Invalid(
+                "cloth.stitch_links.items must be a list".to_owned(),
+            ));
+        }
+        None => {
+            return Err(ClothError::Invalid(
+                "cloth.stitch_links.items is missing".to_owned(),
+            ));
+        }
+    };
+    if items.len() > MAX_CLOTH_STITCH_LINKS {
+        return Err(ClothError::Invalid(format!(
+            "cloth.stitch_links supports at most {MAX_CLOTH_STITCH_LINKS} items"
+        )));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (slot, item) in items.iter().enumerate() {
+        let what = format!("cloth.stitch_links[{slot}]");
+        let ComponentValue::Map(item) = item else {
+            return Err(ClothError::Invalid(format!("{what} must be a map")));
+        };
+        check_map_keys(
+            item,
+            &["vertex", "target_entity", "target_pair", "ratio"],
+            &what,
+        )?;
+        let raw_vertex = map_int(item, "vertex", &what)?;
+        if raw_vertex < 0 {
+            return Err(ClothError::Invalid(format!(
+                "{what}.vertex has a negative index"
+            )));
+        }
+        let vertex = usize::try_from(raw_vertex)
+            .map_err(|_| ClothError::Invalid(format!("{what}.vertex is out of range")))?;
+        if vertex >= vertex_count {
+            return Err(ClothError::Invalid(format!(
+                "{what}.vertex {vertex} out of range ({vertex_count})"
+            )));
+        }
+        let raw_entity = map_int(item, "target_entity", &what)?;
+        if raw_entity <= 0 {
+            return Err(ClothError::Invalid(format!(
+                "{what}.target_entity must be a positive entity id"
+            )));
+        }
+        let target_entity = EntityId(raw_entity as u64);
+        let pair = map_vec3(item, "target_pair", &what)?;
+        if pair[0] < 0 || pair[1] < 0 || pair[0] == pair[1] {
+            return Err(ClothError::Invalid(format!(
+                "{what}.target_pair must hold two distinct non-negative indices"
+            )));
+        }
+        let ratio = map_float(item, "ratio", &what)?;
+        if !ratio.is_finite() || !(0.0..=1.0).contains(&ratio) {
+            return Err(ClothError::Invalid(format!(
+                "{what}.ratio must be finite and in 0..=1"
+            )));
+        }
+        out.push(ClothStitchLink {
+            vertex,
+            target_entity,
+            target_pair: [pair[0] as usize, pair[1] as usize],
+            ratio: ratio as f32,
+            stiffness,
+        });
+    }
+    Ok(out)
+}
+
+/// Parses a `cloth.surface_attachments` component value.
+///
+/// Exposed so runtime adapters can resolve body-local offsets into world-space
+/// targets without duplicating component validation.
+pub fn parse_surface_attachments(
+    value: &ComponentValue,
+    vertex_count: usize,
+) -> Result<Vec<SurfaceAttachment>, ClothError> {
+    parse_surface_attachments_inner(value, Some(vertex_count))
+}
+
+/// Parses a `cloth.surface_attachments` value without checking vertex indices.
+///
+/// Runtime adapters use this before a solver simulation exists, then the cloth
+/// step validates the indices once the mesh is built.
+pub fn parse_surface_attachments_unchecked(
+    value: &ComponentValue,
+) -> Result<Vec<SurfaceAttachment>, ClothError> {
+    parse_surface_attachments_inner(value, None)
+}
+
+fn parse_surface_attachments_inner(
+    value: &ComponentValue,
+    vertex_count: Option<usize>,
+) -> Result<Vec<SurfaceAttachment>, ClothError> {
+    let ComponentValue::Map(map) = value else {
+        return Err(ClothError::Invalid(
+            "cloth.surface_attachments must be a map".to_owned(),
+        ));
+    };
+    check_map_keys(map, &["stiffness", "items"], "cloth.surface_attachments")?;
+    let stiffness64 = map_float(map, "stiffness", "cloth.surface_attachments")?;
+    let stiffness = stiffness64 as f32;
+    if !stiffness.is_finite() || stiffness <= 0.0 {
+        return Err(ClothError::Invalid(
+            "cloth.surface_attachments.stiffness must be finite and positive".to_owned(),
+        ));
+    }
+    let items = match map.get("items") {
+        Some(ComponentValue::List(items)) => items,
+        Some(_) => {
+            return Err(ClothError::Invalid(
+                "cloth.surface_attachments.items must be a list".to_owned(),
+            ));
+        }
+        None => {
+            return Err(ClothError::Invalid(
+                "cloth.surface_attachments.items is missing".to_owned(),
+            ));
+        }
+    };
+    if items.len() > MAX_CLOTH_ATTACHMENTS {
+        return Err(ClothError::Invalid(format!(
+            "cloth.surface_attachments supports at most {MAX_CLOTH_ATTACHMENTS} items"
+        )));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for (slot, item) in items.iter().enumerate() {
+        let what = format!("cloth.surface_attachments[{slot}]");
+        let ComponentValue::Map(item) = item else {
+            return Err(ClothError::Invalid(format!("{what} must be a map")));
+        };
+        check_map_keys(item, &["vertex", "zone", "body", "offset_mm"], &what)?;
+        let raw_vertex = map_int(item, "vertex", &what)?;
+        if raw_vertex < 0 {
+            return Err(ClothError::Invalid(format!(
+                "{what}.vertex has a negative index"
+            )));
+        }
+        let vertex = usize::try_from(raw_vertex)
+            .map_err(|_| ClothError::Invalid(format!("{what}.vertex is out of range")))?;
+        if let Some(vertex_count) = vertex_count {
+            if vertex >= vertex_count {
+                return Err(ClothError::Invalid(format!(
+                    "{what}.vertex {vertex} out of range ({vertex_count})"
+                )));
+            }
+        }
+        if !seen.insert(vertex) {
+            return Err(ClothError::Invalid(format!(
+                "{what}.vertex {vertex} is attached more than once"
+            )));
+        }
+        let zone = map_int(item, "zone", &what)?;
+        let body = map_int(item, "body", &what)?;
+        if zone <= 0 || body <= 0 {
+            return Err(ClothError::Invalid(format!(
+                "{what}.zone and .body must be positive ids"
+            )));
+        }
+        let offset = map_vec3(item, "offset_mm", &what)?;
+        if offset.iter().any(|value| value.abs() > 1_000_000) {
+            return Err(ClothError::Invalid(format!(
+                "{what}.offset_mm is outside ±1000000 mm"
+            )));
+        }
+        out.push(SurfaceAttachment {
+            vertex,
+            zone: zone as u64,
+            body: body as u64,
+            offset_mm: offset.map(|value| value as f32),
+            stiffness,
+        });
+    }
+    Ok(out)
 }
 
 fn parse_attachments(
@@ -2209,7 +3047,7 @@ mod tests {
         );
         let after_two = read_cloth_positions(&scene, id).expect("positions");
         let mid_state = system.state_text();
-        assert!(mid_state.starts_with("trit-cloth-system 3\n"));
+        assert!(mid_state.starts_with("trit-cloth-system 4\n"));
         assert!(
             mid_state.contains(&format!("pending {id} 5000000")),
             "{mid_state}"
@@ -2315,7 +3153,7 @@ mod tests {
             .expect("step");
         let v2 = system
             .state_text()
-            .replacen("trit-cloth-system 3", "trit-cloth-system 2", 1);
+            .replacen("trit-cloth-system 4", "trit-cloth-system 2", 1);
         ClothSystem::validate_state_text(&v2).expect("v2 state still accepted");
         let mut loaded = ClothSystem::default();
         loaded.load_state_text(&v2).expect("load v2");

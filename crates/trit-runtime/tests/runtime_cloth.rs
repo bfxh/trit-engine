@@ -371,3 +371,196 @@ fn non_owned_frame_paths_step_cloth_and_surface_errors() {
     assert!(matches!(error, RuntimeError::Cloth(_)), "{error}");
     assert_eq!(runtime.cloth_scene(scene).unwrap().to_text(), before);
 }
+
+#[test]
+fn cloth_contact_pushes_world_body_and_replays_deterministically() {
+    let mut runtime = new_runtime();
+    let mut world = World::new(1_000);
+    let body = world.spawn(1, Aabb::new([-400, -200, -400], [400, 200, 400]), [0; 3], 1);
+    let scene = runtime.attach_scene(world);
+    assert!(runtime.attach_cloth(scene));
+    let spec = ClothSpec {
+        res: 3,
+        side_mm: 600,
+        height_mm: 210,
+        iterations: 4,
+        dt_ns: STEP,
+        pin_row: false,
+        ..ClothSpec::default()
+    };
+    spawn_cloth(runtime.cloth_scene_mut(scene).unwrap(), &spec).expect("spawn cloth");
+    let mut backend = HashBackend::default();
+    for _ in 0..12 {
+        runtime.advance_owned_dt(&mut backend, STEP).expect("step");
+    }
+    let state = runtime
+        .world()
+        .unwrap()
+        .zone(1)
+        .unwrap()
+        .body(body)
+        .expect("body");
+    assert!(
+        state.velocity_mm_s[1] < 0,
+        "falling cloth must push the body downward, velocity={:?}",
+        state.velocity_mm_s
+    );
+    let velocity_before = state.velocity_mm_s;
+    let center_before = state.center_mm;
+    let proxy = runtime
+        .world()
+        .unwrap()
+        .bodies()
+        .find(|body| trit_runtime::is_cloth_proxy_body(body))
+        .expect("cloth proxy in integer body table");
+    let proxy_id = proxy.id;
+    assert_eq!(proxy.layer, trit_runtime::CLOTH_PROXY_LAYER);
+    assert_eq!(proxy.mask, 0);
+    assert_eq!(proxy.mass, 0);
+    assert_eq!(runtime.world().unwrap().body_count(), 2);
+    let scene_text = runtime.world().unwrap().to_scene_text();
+    assert!(!scene_text.contains(&format!("body 1 {proxy_id} ")));
+
+    let text = runtime.checkpoint().to_text();
+    let mut restored = new_runtime();
+    restored
+        .restore_checkpoint(RuntimeCheckpoint::from_text(&text).expect("parse checkpoint"))
+        .expect("restore");
+    let mut backend = HashBackend::default();
+    for _ in 0..6 {
+        runtime.advance_owned_dt(&mut backend, STEP).expect("step");
+        restored
+            .advance_owned_dt(&mut backend, STEP)
+            .expect("restored step");
+    }
+    let live = runtime
+        .world()
+        .unwrap()
+        .zone(1)
+        .unwrap()
+        .body(body)
+        .unwrap();
+    let replay = restored
+        .world()
+        .unwrap()
+        .zone(1)
+        .unwrap()
+        .body(body)
+        .unwrap();
+    assert_eq!(
+        live.velocity_mm_s, replay.velocity_mm_s,
+        "checkpoint must restore two-way cloth coupling exactly"
+    );
+    assert_eq!(live.center_mm, replay.center_mm);
+    assert_ne!(
+        live.velocity_mm_s, velocity_before,
+        "later cloth contacts continue to exchange momentum"
+    );
+    assert_ne!(live.center_mm, center_before);
+    assert!(restored
+        .world()
+        .unwrap()
+        .bodies()
+        .any(|body| body.id == proxy_id && trit_runtime::is_cloth_proxy_body(body)));
+    assert!(runtime
+        .world()
+        .unwrap()
+        .bodies()
+        .any(|body| body.id == proxy_id && trit_runtime::is_cloth_proxy_body(body)));
+}
+
+#[test]
+fn surface_attachment_follows_moving_world_body() {
+    let mut runtime = new_runtime();
+    let mut world = World::new(1_000);
+    let body = world.spawn(
+        1,
+        Aabb::new([-50, 450, -50], [50, 550, 50]),
+        [1_000, 0, 0],
+        1,
+    );
+    let scene = runtime.attach_scene(world);
+    assert!(runtime.attach_cloth(scene));
+    let spec = ClothSpec {
+        res: 3,
+        side_mm: 300,
+        height_mm: 200,
+        iterations: 8,
+        dt_ns: 3_333_333,
+        pin_row: false,
+        ..ClothSpec::default()
+    };
+    let entity = spawn_cloth(runtime.cloth_scene_mut(scene).unwrap(), &spec).expect("cloth");
+    let rest = read_cloth_positions(runtime.cloth_scene(scene).unwrap(), entity).unwrap();
+    let mut item = std::collections::BTreeMap::new();
+    item.insert("vertex".to_owned(), trit_scene::ComponentValue::Int(0));
+    item.insert("zone".to_owned(), trit_scene::ComponentValue::Int(1));
+    item.insert(
+        "body".to_owned(),
+        trit_scene::ComponentValue::Int(body as i64),
+    );
+    item.insert(
+        "offset_mm".to_owned(),
+        trit_scene::ComponentValue::Vec3i([0, 0, 0]),
+    );
+    let mut component = std::collections::BTreeMap::new();
+    component.insert(
+        "stiffness".to_owned(),
+        trit_scene::ComponentValue::Float(100_000.0),
+    );
+    component.insert(
+        "items".to_owned(),
+        trit_scene::ComponentValue::List(vec![trit_scene::ComponentValue::Map(item)]),
+    );
+    runtime
+        .cloth_scene_mut(scene)
+        .unwrap()
+        .set_component(
+            entity,
+            trit_cloth::CLOTH_SURFACE_ATTACHMENTS_COMPONENT,
+            trit_scene::ComponentValue::Map(component),
+        )
+        .expect("set surface attachments");
+
+    let mut backend = HashBackend::default();
+    for _ in 0..10 {
+        runtime.advance_owned_dt(&mut backend, STEP).expect("step");
+    }
+    let after = read_cloth_positions(runtime.cloth_scene(scene).unwrap(), entity).unwrap();
+    let body_state = runtime
+        .world()
+        .unwrap()
+        .zone(1)
+        .unwrap()
+        .body(body)
+        .unwrap();
+    assert!(
+        body_state.center_mm[0] > 80,
+        "body should move +x, center={:?}",
+        body_state.center_mm
+    );
+    assert!(
+        after[0][0] > rest[0][0] + 30,
+        "attached vertex must follow the moving body: rest={:?} after={:?} body={:?}",
+        rest[0],
+        after[0],
+        body_state.center_mm
+    );
+
+    let text = runtime.checkpoint().to_text();
+    let mut restored = new_runtime();
+    restored
+        .restore_checkpoint(RuntimeCheckpoint::from_text(&text).expect("checkpoint"))
+        .expect("restore");
+    for _ in 0..4 {
+        runtime.advance_owned_dt(&mut backend, STEP).expect("live");
+        restored
+            .advance_owned_dt(&mut backend, STEP)
+            .expect("restored");
+    }
+    assert_eq!(
+        read_cloth_positions(runtime.cloth_scene(scene).unwrap(), entity).unwrap(),
+        read_cloth_positions(restored.cloth_scene(scene).unwrap(), entity).unwrap(),
+        "surface attachment replay must stay exact across checkpoints"
+    );
+}

@@ -214,6 +214,7 @@ impl Swrast {
                 let Some(corners) = project_box(
                     position,
                     half,
+                    rotation,
                     right,
                     up,
                     fwd,
@@ -237,6 +238,7 @@ impl Swrast {
             let Some(corners) = project_box(
                 position,
                 [half_m; 3],
+                rotation,
                 right,
                 up,
                 fwd,

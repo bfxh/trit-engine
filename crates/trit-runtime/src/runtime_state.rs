@@ -168,7 +168,7 @@ impl Runtime {
             return;
         }
         if let Err(error) =
-            Self::step_cloth_layers(&mut self.cloth, &self.scenes, &self.scene_ids, dt_ns)
+            Self::step_cloth_layers(&mut self.cloth, &mut self.scenes, &self.scene_ids, dt_ns)
         {
             *cloth_error = Some(error.to_string());
         }

@@ -8,8 +8,9 @@
 //!   analytic negative-gradient optimizer via [`Network::gradient_descent`].
 //! - [`ClothOptions`] configures substeps, iterations, gravity and solver
 //!   parameters with defaults mirroring NeDO's `config.yaml`.
-//! - [`ClothSim`] owns a triangle cloth mesh, pinned vertices, solver history
-//!   and positions; [`ClothSim::step`] advances it one fixed step.
+//! - [`ClothSim`] owns a triangle or tetrahedral cloth/deformable mesh, pinned
+//!   vertices, solver history and positions; [`ClothSim::step`] advances it one
+//!   fixed step.
 //! - [`grid_cloth_mesh`] builds the standard pinned-row square grid used by
 //!   scene components, tests and demos.
 
@@ -427,6 +428,43 @@ impl ClothSim {
         })
     }
 
+    /// Builds a volumetric tetrahedral simulation (NeDO tet model) from rest
+    /// vertices (metres) and positively oriented tetrahedra `[i, j, k, l]`.
+    ///
+    /// Returns an error instead of panicking on malformed or degenerate input.
+    /// The model uses the same default stable neo-Hookean material parameters
+    /// and `1000 kg/m³` density as NeDO's generated tet scenes. Pins, stitches,
+    /// attachments and colliders are set through the same methods as a triangle
+    /// [`ClothSim`].
+    pub fn new_tet(
+        rest: &[[f32; 3]],
+        tets: &[[usize; 4]],
+        options: &ClothOptions,
+        network: Network,
+    ) -> Result<Self, String> {
+        options.validate()?;
+        validate_tet_topology(rest, tets)?;
+        let cfg = options.to_config();
+        let rest_v3: Vec<V3> = rest.iter().map(|p| V3(*p)).collect();
+        let tets: Vec<[usize; 4]> = tets.to_vec();
+        let mu = 100_000.0 / (2.0 * 1.4);
+        let lam = 100_000.0 * 0.4 / (1.4 * 0.2) + mu;
+        let model =
+            ClothModel::build_tet(rest_v3.clone(), tets, &cfg, 1_000.0, None, None, mu, lam);
+        let state = initial_state(rest_v3);
+        Ok(Self {
+            model,
+            body: empty_body(),
+            net: network,
+            cfg,
+            stitches: StitchData::default(),
+            pin_indices: Vec::new(),
+            pin_targets: Vec::new(),
+            prescribe_pins: true,
+            state,
+        })
+    }
+
     /// Number of cloth vertices.
     #[must_use]
     pub fn vertex_count(&self) -> usize {
@@ -437,6 +475,30 @@ impl ClothSim {
     #[must_use]
     pub fn positions(&self) -> Vec<[f32; 3]> {
         self.state.positions().iter().map(|p| p.0).collect()
+    }
+    /// Current vertex velocities in metres per second.
+    #[must_use]
+    pub fn velocities(&self) -> Vec<[f32; 3]> {
+        self.state.velocities().iter().map(|v| v.0).collect()
+    }
+
+    /// Current per-vertex masses in kilograms.
+    #[must_use]
+    pub fn vertex_masses(&self) -> Vec<f32> {
+        self.model.vertex_masses().to_vec()
+    }
+
+    /// Triangle surface faces: the authored triangle topology, or the boundary
+    /// triangles of a tetrahedral model. Stable for the lifetime of the model.
+    #[must_use]
+    pub fn faces(&self) -> Vec<[usize; 3]> {
+        self.model.face_indices().to_vec()
+    }
+
+    /// Whether this simulation uses a tetrahedral volumetric model.
+    #[must_use]
+    pub fn is_tet(&self) -> bool {
+        self.model.is_tet()
     }
 
     /// Completed simulation steps.
@@ -598,6 +660,29 @@ impl ClothSim {
         Ok(())
     }
 
+    /// Shifts vertex positions by metre deltas after a solver step.
+    ///
+    /// Used by position-level cross-entity constraints. Velocities are left
+    /// untouched, and the shift is validated for range and finiteness before
+    /// any position is written.
+    pub fn project_vertex_positions(&mut self, moves: &[(usize, [f32; 3])]) -> Result<(), String> {
+        let n = self.model.vertex_count();
+        for &(vertex, delta) in moves {
+            if vertex >= n {
+                return Err(format!("cloth vertex {vertex} out of range ({n})"));
+            }
+            if !delta.iter().all(|value| value.is_finite()) {
+                return Err(format!("cloth vertex {vertex} projection must be finite"));
+            }
+        }
+        for &(vertex, delta) in moves {
+            self.state
+                .shift_position(vertex, V3(delta))
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     /// Adds a velocity impulse (m/s) to one vertex.
     pub fn apply_velocity_impulse(
         &mut self,
@@ -663,6 +748,55 @@ impl ClothSim {
         self.state = state;
         Ok(())
     }
+}
+
+fn validate_tet_topology(rest: &[[f32; 3]], tets: &[[usize; 4]]) -> Result<(), String> {
+    let n = rest.len();
+    if n == 0 {
+        return Err("tet mesh has no vertices".to_owned());
+    }
+    if tets.is_empty() {
+        return Err("tet mesh has no tetrahedra".to_owned());
+    }
+    for (vi, p) in rest.iter().enumerate() {
+        if !p.iter().all(|v| v.is_finite()) {
+            return Err(format!("tet vertex {vi} is not finite"));
+        }
+    }
+    let mut used = vec![false; n];
+    for (ti, &[i, j, k, l]) in tets.iter().enumerate() {
+        if i >= n || j >= n || k >= n || l >= n {
+            return Err(format!("tet {ti} references a missing vertex"));
+        }
+        if i == j || i == k || i == l || j == k || j == l || k == l {
+            return Err(format!("tet {ti} repeats a vertex"));
+        }
+        let a = rest[i];
+        let b = rest[j];
+        let c = rest[k];
+        let d = rest[l];
+        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let e3 = [d[0] - a[0], d[1] - a[1], d[2] - a[2]];
+        let det = f64::from(e1[0])
+            * (f64::from(e2[1]) * f64::from(e3[2]) - f64::from(e2[2]) * f64::from(e3[1]))
+            - f64::from(e1[1])
+                * (f64::from(e2[0]) * f64::from(e3[2]) - f64::from(e2[2]) * f64::from(e3[0]))
+            + f64::from(e1[2])
+                * (f64::from(e2[0]) * f64::from(e3[1]) - f64::from(e2[1]) * f64::from(e3[0]));
+        if det / 6.0 <= 1e-12 {
+            return Err(format!("tet {ti} has non-positive rest volume"));
+        }
+        for v in [i, j, k, l] {
+            used[v] = true;
+        }
+    }
+    if let Some(missing) = used.iter().position(|&used| !used) {
+        return Err(format!(
+            "tet vertex {missing} does not belong to any tetrahedron"
+        ));
+    }
+    Ok(())
 }
 
 fn validate_topology(rest: &[[f32; 3]], faces: &[[usize; 3]]) -> Result<(), String> {
@@ -1018,5 +1152,77 @@ mod tests {
             "attachment should lift vertex 0 toward y=0.5, got {attached_y}"
         );
         assert!(attached.set_attachments(&[], &[], 0.0).is_ok());
+    }
+
+    #[test]
+    fn tet_sim_validates_falls_and_snapshot_roundtrips() {
+        let rest = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let tets = [[0, 1, 2, 3]];
+        let options = ClothOptions {
+            iterations: 4,
+            gravity: 9.81,
+            ..ClothOptions::default()
+        };
+        let mut sim = ClothSim::new_tet(&rest, &tets, &options, Network::gradient_descent(4.0))
+            .expect("tet sim");
+        assert!(sim.is_tet());
+        assert_eq!(sim.vertex_count(), 4);
+        assert_eq!(sim.faces().len(), 4, "a single tet has four boundary faces");
+        let masses = sim.vertex_masses();
+        assert_eq!(masses.len(), 4);
+        assert!((masses.iter().sum::<f32>() - 1000.0 / 6.0).abs() < 1e-3);
+        assert!(sim.velocities().iter().all(|v| v == &[0.0, 0.0, 0.0]));
+
+        let before = sim.positions();
+        for _ in 0..4 {
+            sim.step().expect("tet step");
+        }
+        let after = sim.positions();
+        let drop = before
+            .iter()
+            .zip(&after)
+            .map(|(b, a)| b[1] - a[1])
+            .fold(0.0f32, f32::max);
+        assert!(drop > 0.0, "tet should fall under gravity, drop={drop}");
+        assert!(sim.velocities().iter().any(|v| v[1] < 0.0));
+
+        let snapshot = sim.snapshot_text();
+        let mut restored =
+            ClothSim::new_tet(&rest, &tets, &options, Network::gradient_descent(4.0))
+                .expect("tet sim restored");
+        restored
+            .restore_snapshot_text(&snapshot)
+            .expect("restore tet");
+        assert_eq!(restored.positions(), sim.positions());
+        sim.step().expect("tet step");
+        restored.step().expect("tet step restored");
+        assert_eq!(restored.positions(), sim.positions());
+
+        assert!(
+            ClothSim::new_tet(
+                &rest,
+                &[[0, 1, 2, 2]],
+                &options,
+                Network::gradient_descent(4.0)
+            )
+            .is_err()
+        );
+        assert!(
+            ClothSim::new_tet(
+                &rest,
+                &[[0, 2, 1, 3]],
+                &options,
+                Network::gradient_descent(4.0)
+            )
+            .is_err()
+        );
+        assert!(
+            ClothSim::new_tet(&rest[..3], &tets, &options, Network::gradient_descent(4.0)).is_err()
+        );
     }
 }
