@@ -96,11 +96,44 @@ pub struct AutoRigResult {
 }
 
 /// Runs automatic skeleton extraction and skinning on a static triangle mesh.
+///
+/// Equivalent to [`auto_rig_with_min_joints`] with `min_joints = 2`.
 pub fn auto_rig(mesh: &Mesh, options: &AutoRigOptions) -> Result<AutoRigResult, RigError> {
+    auto_rig_with_min_joints(mesh, options, 2)
+}
+
+/// Runs automatic rigging and guarantees at least `min_joints` joints when
+/// the mesh has enough distinct bone midpoints.
+///
+/// After medial-axis extraction the longest bones are split at their midpoint
+/// until `min_joints` is reached (never above [`AutoRigOptions::max_joints`]
+/// and [`MAX_JOINTS`]), then teacher skinning and the local neural refiner run
+/// against the subdivided skeleton. Straight tube/bar meshes that otherwise
+/// contract to two endpoint joints receive intermediate bend joints this way.
+pub fn auto_rig_with_min_joints(
+    mesh: &Mesh,
+    options: &AutoRigOptions,
+    min_joints: u16,
+) -> Result<AutoRigResult, RigError> {
     mesh.validate()?;
     options.skin.validate()?;
+    if !(2..=MAX_JOINTS as u16).contains(&options.max_joints) {
+        return Err(RigError::InvalidOption {
+            name: "max_joints",
+            reason: "must be between 2 and MAX_JOINTS",
+        });
+    }
+    if !(2..=options.max_joints).contains(&min_joints) {
+        return Err(RigError::InvalidOption {
+            name: "min_joints",
+            reason: "must be between 2 and max_joints",
+        });
+    }
     let grid = voxel::voxelize(mesh, options.voxel_resolution)?;
-    let skeleton = skeleton::extract_skeleton(&grid, options.max_joints)?;
+    let mut skeleton = skeleton::extract_skeleton(&grid, options.max_joints)?;
+    if skeleton.joint_count() < usize::from(min_joints) {
+        skeleton.subdivide_long_bones(min_joints)?;
+    }
     let surface_voxels = grid.surface.iter().filter(|&&value| value).count();
     let solid_voxels = grid.solid.iter().filter(|&&value| value).count();
     let interior_voxels = grid.interior.iter().filter(|&&value| value).count();

@@ -131,6 +131,10 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("trit-l10n", &[]),
     ("trit-rig", &[]),
     ("nedo-trit", &["trit-rig"]),
+    (
+        "trit-cloth",
+        &["trit-scene", "trit-scene-runtime", "trit-replay", "nedo-trit"],
+    ),
 ];
 
 /// Names that must not appear in a crate's sources, with the reason.

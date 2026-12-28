@@ -3,7 +3,8 @@
 纯 Rust 的 NeDO 神经布料推理/物理 rollout（`trit-engine` workspace 成员 `crates/nedo-trit`），只依赖本地 `trit-rig`，不调用 Python / PyTorch / Warp / CUDA。
 
 - 不再依赖旧仓 `C:\Users\lbx13\trit\crates\trit-core`：NTP 线格式所需的 5-trit/byte 打包/严格解码已内置于 `src/pack.rs`（行为与原 `trit-core::pack` 一致，并带独立单测）。
-- 蒙皮体 `SkinnedBody` 已改为消费 `trit-rig`：自动生成骨架、测地教师权重 + 本地神经细化，每顶点最多 4 个影响、Q16 权重转 f32；`trit-rig` 拒绝退化网格时才回退旧的按轴均匀绑骨。
+- 蒙皮体 `SkinnedBody` 已改为消费 `trit-rig`：自动生成骨架、测地教师权重 + 本地神经细化，每顶点最多 4 个影响、Q16 权重转 f32；`auto_rig_with_min_joints` 保证直管/长骨也有中间弯曲关节；`trit-rig` 拒绝退化网格时才回退旧的按轴均匀绑骨。`pose` 已从 LBS 换成双四元数蒙皮（DQS），大扭转下保持骨长刚性。
+- 已库化：`src/lib.rs` 为库入口、`main.rs` 仅调用 `run_cli()`；`api.rs` 提供 `Network` / `ClothOptions` / `ClothSim` / `grid_cloth_mesh` / `grid_pin_row`，并支持 `snapshot_text` / `restore_snapshot_text` 供场景检查点精确恢复。无 NTP 权重时可用 `Network::gradient_descent(gain)` 作为确定性解析负梯度优化器。场景/回放适配见 `crates/trit-cloth`。
 
 ## 能力
 
@@ -27,7 +28,7 @@
   - 可变形体（deformable body）：布料下落压在软体上，软体带 target spring + membrane/laplacian 规则化，由网络求解更新
   - 关节/动画体（joint body）：body 按动画目标运动并推动布料，无 body 弹性能，clamp 到目标
   - tet 可变形体 / tet 关节体组合：`CoupledScene::new_tet` 将 tet 弹性并入组合能量（terms[10]），body 由四面体网格驱动
-  - 骨骼蒙皮体（`rollout_bodies.rs`）：`SkinnedBody` 支持程序化闭合管 `tube_x`、任意网格 `auto_rig(axis, bone_count)` 自动分配至多两根骨骼权重，`pose` 按局部旋转 / 平移做 LBS
+  - 骨骼蒙皮体（`rollout_bodies.rs`）：`SkinnedBody` 支持程序化闭合管 `tube_x`、任意网格 `auto_rig(axis, bone_count)` 经 `trit-rig` 自动绑骨（每顶点最多 4 影响、`min_joints` 长骨细分）；`pose` 按局部旋转 / 平移做双四元数蒙皮（DQS）
   - 表面动态 attachment：`SurfaceAttachment` 将顶点绑定到 body 三角形的重心坐标 + 局部帧偏移，每次迭代用当前 body 顶点重新求目标
   - 合并 cloth+body 网格做跨体 VT/EE 检测并剔除 body 自接触；支持布料 pins（含动态 `Control` 目标与 `prescribe_pins`）、stitches 与动态 attachment 目标；闭合网格的穿透指标用射线奇偶判符号，避免弯曲 LBS 网格上的假阳性
 
@@ -36,7 +37,7 @@
 ```powershell
 Set-Location 'C:\Users\lbx13\Doubao\chats\2026-12-01\new-chat-12\30-engine\code'
 $env:CARGO_TARGET_DIR = 'D:\cargo-target\trit-engine-133'
-cargo test -p nedo-trit --offline   # 21 passed（含 trit-rig 蒙皮体测试与 pack 单测）
+cargo test -p nedo-trit --offline   # 24 passed（含 trit-rig 蒙皮体、DQS、snapshot 与 pack 单测）
 cargo build --release -p nedo-trit --offline
 
 $exe = 'D:\cargo-target\trit-engine-133\release\nedo-trit.exe'

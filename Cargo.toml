@@ -45,6 +45,7 @@ members = [
     "crates/trit-bridge",
     "crates/trit-rig",
     "crates/nedo-trit",
+    "crates/trit-cloth",
 ]
 
 [workspace.package]

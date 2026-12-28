@@ -1,0 +1,15 @@
+[package]
+name = "trit-cloth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+description = "NeDO cloth adapter: scene components, deterministic scene runtime system and replay integration"
+
+[dependencies]
+trit-scene = { path = "../trit-scene" }
+trit-scene-runtime = { path = "../trit-scene-runtime" }
+trit-replay = { path = "../trit-replay" }
+nedo-trit = { path = "../nedo-trit" }

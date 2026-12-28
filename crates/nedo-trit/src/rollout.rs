@@ -60,7 +60,7 @@ impl V3 {
     fn dot(self, o: V3) -> f32 {
         self.0[0] * o.0[0] + self.0[1] * o.0[1] + self.0[2] * o.0[2]
     }
-    fn cross(self, o: V3) -> V3 {
+    pub(crate) fn cross(self, o: V3) -> V3 {
         V3([
             self.0[1] * o.0[2] - self.0[2] * o.0[1],
             self.0[2] * o.0[0] - self.0[0] * o.0[2],
@@ -70,7 +70,7 @@ impl V3 {
     fn len_sq(self) -> f32 {
         self.dot(self)
     }
-    fn len(self) -> f32 {
+    pub(crate) fn len(self) -> f32 {
         self.len_sq().sqrt()
     }
     fn normalized(self) -> V3 {
@@ -297,7 +297,7 @@ pub(crate) struct ClothModel {
 }
 
 impl ClothModel {
-    fn build(rest: Vec<V3>, faces: Vec<[usize; 3]>, cfg: &Config) -> Self {
+    pub(crate) fn build(rest: Vec<V3>, faces: Vec<[usize; 3]>, cfg: &Config) -> Self {
         let nv = rest.len();
         let nf = faces.len();
         assert!(nv > 0 && nf > 0);
@@ -618,11 +618,22 @@ impl ClothModel {
         }
     }
 
-    fn vertex_count(&self) -> usize {
+    pub(crate) fn vertex_count(&self) -> usize {
         self.rest.len()
     }
-    fn face_count(&self) -> usize {
+    pub(crate) fn face_count(&self) -> usize {
         self.faces.len()
+    }
+    pub(crate) fn set_pinned(&mut self, vertex: usize, pinned: bool) -> Result<(), String> {
+        let slot = self
+            .pinned
+            .get_mut(vertex)
+            .ok_or_else(|| format!("cloth vertex {vertex} out of range"))?;
+        *slot = pinned;
+        Ok(())
+    }
+    pub(crate) fn rest_positions(&self) -> &[V3] {
+        &self.rest
     }
     fn edge_count(&self) -> usize {
         self.edges.len()
@@ -1117,7 +1128,7 @@ impl BodyComponent {
     }
 }
 
-struct Body {
+pub(crate) struct Body {
     components: Vec<BodyComponent>,
 }
 
@@ -2124,6 +2135,12 @@ fn dat_project(
 // Config / solver
 // ---------------------------------------------------------------------------
 
+pub(crate) fn empty_body() -> Body {
+    Body {
+        components: Vec::new(),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Config {
     pub dt: f32,
@@ -2207,11 +2224,11 @@ impl Config {
 }
 
 #[derive(Clone, Default)]
-struct Control {
+pub(crate) struct Control {
     /// Dynamic pin targets, parallel to `Solver::pin_targets`.
-    pin_targets: Vec<V3>,
+    pub(crate) pin_targets: Vec<V3>,
     /// Dynamic attachment targets, parallel to `StitchData::attachment_ids`.
-    attachment_targets: Vec<V3>,
+    pub(crate) attachment_targets: Vec<V3>,
 }
 
 #[derive(Clone)]
@@ -2222,13 +2239,211 @@ struct History {
     log_scale: Vec<[f32; 3]>,
 }
 
-struct State {
+pub(crate) struct State {
     positions: Vec<V3>,
     velocity: Vec<V3>,
     previous_velocity: Option<Vec<V3>>,
     history: Option<History>,
     collision_snapshot: Option<Snapshot>,
     frame: usize,
+}
+
+impl State {
+    pub(crate) fn positions(&self) -> &[V3] {
+        &self.positions
+    }
+
+    pub(crate) fn frame(&self) -> usize {
+        self.frame
+    }
+
+    pub(crate) fn apply_velocity_impulse(
+        &mut self,
+        vertex: usize,
+        delta: V3,
+    ) -> Result<(), String> {
+        let slot = self
+            .velocity
+            .get_mut(vertex)
+            .ok_or_else(|| format!("cloth vertex {vertex} out of range"))?;
+        *slot += delta;
+        Ok(())
+    }
+}
+
+fn push_state_vec(out: &mut String, vec: &[V3]) {
+    for p in vec {
+        for c in p.0 {
+            out.push_str(&format!("{:08x} ", c.to_bits()));
+        }
+    }
+}
+
+fn parse_state_vec<'a>(
+    tokens: &mut impl Iterator<Item = &'a str>,
+    nv: usize,
+    label: &str,
+) -> Result<Vec<V3>, String> {
+    let mut out = Vec::with_capacity(nv);
+    for v in 0..nv {
+        let mut p = [0.0f32; 3];
+        for slot in &mut p {
+            let token = tokens
+                .next()
+                .ok_or_else(|| format!("state {label}: missing vertex {v}"))?;
+            let bits = u32::from_str_radix(token, 16)
+                .map_err(|_| format!("state {label}: bad hex word {token}"))?;
+            *slot = f32::from_bits(bits);
+            if !slot.is_finite() {
+                return Err(format!("state {label}: non-finite value at vertex {v}"));
+            }
+        }
+        out.push(V3(p));
+    }
+    Ok(out)
+}
+
+/// Deterministic text snapshot of a cloth solver state (history, velocities,
+/// frame counter; collision snapshots are rebuilt lazily on the next step).
+pub(crate) fn state_snapshot_text(state: &State) -> String {
+    let nv = state.positions.len();
+    let mut out = format!("trit-cloth-state 1\nframe {}\nnv {}\n", state.frame, nv);
+    out.push_str("positions ");
+    push_state_vec(&mut out, &state.positions);
+    out.push('\n');
+    out.push_str("velocity ");
+    push_state_vec(&mut out, &state.velocity);
+    out.push('\n');
+    match &state.previous_velocity {
+        Some(prev) => {
+            out.push_str("previous 1 ");
+            push_state_vec(&mut out, prev);
+        }
+        None => out.push_str("previous 0 "),
+    }
+    out.push('\n');
+    match &state.history {
+        Some(history) => {
+            out.push_str(&format!("history 1 {} ", history.log_scale.len()));
+            for scale in &history.log_scale {
+                for value in scale {
+                    out.push_str(&format!("{:08x} ", value.to_bits()));
+                }
+            }
+            out.push('\n');
+            out.push_str("last_gradient ");
+            push_state_vec(&mut out, &history.last_gradient);
+            out.push('\n');
+            out.push_str("last_update ");
+            push_state_vec(&mut out, &history.last_update);
+        }
+        None => out.push_str("history 0 "),
+    }
+    out.push('\n');
+    out
+}
+
+pub(crate) fn state_from_snapshot_text(text: &str) -> Result<State, String> {
+    let mut tokens = text.split_whitespace();
+    if tokens.next() != Some("trit-cloth-state") || tokens.next() != Some("1") {
+        return Err("bad cloth state header".to_owned());
+    }
+    let next_usize =
+        |tokens: &mut std::str::SplitWhitespace<'_>, label: &str| -> Result<usize, String> {
+            tokens
+                .next()
+                .ok_or_else(|| format!("state missing {label}"))?
+                .parse::<usize>()
+                .map_err(|_| format!("state bad {label}"))
+        };
+    if tokens.next() != Some("frame") {
+        return Err("state missing frame".to_owned());
+    }
+    let frame = next_usize(&mut tokens, "frame")?;
+    if tokens.next() != Some("nv") {
+        return Err("state missing nv".to_owned());
+    }
+    let nv = next_usize(&mut tokens, "nv")?;
+    if nv == 0 {
+        return Err("state nv must be positive".to_owned());
+    }
+    if tokens.next() != Some("positions") {
+        return Err("state missing positions".to_owned());
+    }
+    let positions = parse_state_vec(&mut tokens, nv, "positions")?;
+    if tokens.next() != Some("velocity") {
+        return Err("state missing velocity".to_owned());
+    }
+    let velocity = parse_state_vec(&mut tokens, nv, "velocity")?;
+    if tokens.next() != Some("previous") {
+        return Err("state missing previous".to_owned());
+    }
+    let has_previous = match tokens.next() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => return Err("state bad previous flag".to_owned()),
+    };
+    let previous_velocity = if has_previous {
+        Some(parse_state_vec(&mut tokens, nv, "previous")?)
+    } else {
+        None
+    };
+    if tokens.next() != Some("history") {
+        return Err("state missing history".to_owned());
+    }
+    let has_history = match tokens.next() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => return Err("state bad history flag".to_owned()),
+    };
+    let history = if has_history {
+        let comps = next_usize(&mut tokens, "history components")?;
+        if comps == 0 {
+            return Err("state history needs at least one scale".to_owned());
+        }
+        let mut log_scale = Vec::with_capacity(comps);
+        for _ in 0..comps {
+            let mut scale = [0.0f32; 3];
+            for slot in &mut scale {
+                let token = tokens
+                    .next()
+                    .ok_or_else(|| "state missing log_scale".to_owned())?;
+                let bits = u32::from_str_radix(token, 16)
+                    .map_err(|_| format!("state bad log_scale word {token}"))?;
+                *slot = f32::from_bits(bits);
+                if !slot.is_finite() {
+                    return Err("state log_scale is not finite".to_owned());
+                }
+            }
+            log_scale.push(scale);
+        }
+        if tokens.next() != Some("last_gradient") {
+            return Err("state missing last_gradient".to_owned());
+        }
+        let last_gradient = parse_state_vec(&mut tokens, nv, "last_gradient")?;
+        if tokens.next() != Some("last_update") {
+            return Err("state missing last_update".to_owned());
+        }
+        let last_update = parse_state_vec(&mut tokens, nv, "last_update")?;
+        Some(History {
+            last_gradient,
+            last_update,
+            log_scale,
+        })
+    } else {
+        None
+    };
+    if tokens.next().is_some() {
+        return Err("state has trailing tokens".to_owned());
+    }
+    Ok(State {
+        positions,
+        velocity,
+        previous_velocity,
+        history,
+        collision_snapshot: None,
+        frame,
+    })
 }
 
 /// NeDO `node_features`: per-component or global gradient RMS normalization
@@ -2360,7 +2575,7 @@ fn update_log_scales(
         .collect()
 }
 
-struct Solver<'a> {
+pub(crate) struct Solver<'a> {
     model: &'a ClothModel,
     body: &'a Body,
     net: &'a Network,
@@ -2369,6 +2584,38 @@ struct Solver<'a> {
     pin_targets: Vec<(usize, V3)>,
     prescribe_pins: bool,
     attachment_bindings: Vec<SurfaceAttachment>,
+}
+
+pub(crate) fn new_solver<'a>(
+    model: &'a ClothModel,
+    body: &'a Body,
+    net: &'a Network,
+    cfg: &'a Config,
+    stitches: StitchData,
+    pin_targets: Vec<(usize, V3)>,
+    prescribe_pins: bool,
+) -> Solver<'a> {
+    Solver {
+        model,
+        body,
+        net,
+        cfg,
+        stitches,
+        pin_targets,
+        prescribe_pins,
+        attachment_bindings: Vec::new(),
+    }
+}
+
+pub(crate) fn initial_state(positions: Vec<V3>) -> State {
+    State {
+        velocity: vec![V3::ZERO; positions.len()],
+        positions,
+        previous_velocity: None,
+        history: None,
+        collision_snapshot: None,
+        frame: 0,
+    }
 }
 
 impl<'a> Solver<'a> {
@@ -2445,7 +2692,7 @@ impl<'a> Solver<'a> {
         self.step_control(state, compute_energy, &Control::default())
     }
 
-    fn step_control(
+    pub(crate) fn step_control(
         &self,
         state: &mut State,
         compute_energy: bool,

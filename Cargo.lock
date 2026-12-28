@@ -1776,6 +1776,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "trit-cloth"
+version = "0.1.0"
+dependencies = [
+ "nedo-trit",
+ "trit-replay",
+ "trit-scene",
+ "trit-scene-runtime",
+]
+
+[[package]]
 name = "trit-config"
 version = "0.1.0"
 

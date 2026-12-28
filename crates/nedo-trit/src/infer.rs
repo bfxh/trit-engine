@@ -13,6 +13,7 @@ const WIDTH: usize = 96;
 const GELU_INV_SQRT_2: f32 = 0.707_106_77;
 const LAYERNORM_EPS: f32 = 1e-5;
 
+#[derive(Clone)]
 struct Linear {
     out: usize,
     inp: usize,
@@ -58,6 +59,7 @@ impl Linear {
     }
 }
 
+#[derive(Clone)]
 struct Norm {
     weight: Vec<f32>,
     bias: Vec<f32>,
@@ -92,7 +94,8 @@ impl Norm {
     }
 }
 
-pub(crate) struct Network {
+#[derive(Clone)]
+pub struct Network {
     input0: Linear,
     input2: Linear,
     norm1: Norm,
@@ -105,6 +108,10 @@ pub(crate) struct Network {
     direction2: Linear,
     scale0: Linear,
     scale2: Linear,
+    /// Analytic fallback: when set, the forward pass returns normalized
+    /// negative-gradient directions with this gain instead of running the MLP.
+    /// Used by deterministic scene/replay cloth playback without a checkpoint.
+    gradient_gain: Option<f32>,
 }
 
 fn silu(x: f32) -> f32 {
@@ -167,7 +174,35 @@ impl Network {
             direction2: Linear::new(&map, "direction_head.2"),
             scale0: Linear::new(&map, "scale_head.0"),
             scale2: Linear::new(&map, "scale_head.2"),
+            gradient_gain: None,
         }
+    }
+
+    /// Loads a learned optimizer from NTP v1 bytes.
+    #[must_use]
+    pub fn from_ntp_bytes(bytes: &[u8]) -> Self {
+        let tensors = super::unpack_ntp(bytes);
+        Self::from_tensors(&tensors)
+    }
+
+    /// Loads a learned optimizer from an NTP v1 file.
+    pub fn from_ntp_file(path: &Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|error| format!("read NTP: {error}"))?;
+        Ok(Self::from_ntp_bytes(&bytes))
+    }
+
+    /// Analytic negative-gradient optimizer with fixed step scale.
+    ///
+    /// This is a deterministic fallback for tools, tests and scene playback
+    /// when no packed NeDO checkpoint is present. It consumes the same node
+    /// features as the learned optimizer (`features[v][0..3]` is the clipped
+    /// RMS-normalized gradient) and returns `-tanh(gain * feature / 10)`,
+    /// leaving the adaptive log scale unchanged.
+    #[must_use]
+    pub fn gradient_descent(gain: f32) -> Self {
+        let mut network = Self::zero();
+        network.gradient_gain = Some(gain.max(0.0));
+        network
     }
 
     fn scale_from_pooled(&self, pooled: &[f32]) -> [f32; 3] {
@@ -198,6 +233,15 @@ impl Network {
         assert_eq!(neighbors.len(), vertices);
         assert_eq!(component_ids.len(), vertices);
         assert!(num_components >= 1 && component_ids.iter().all(|&c| c < num_components));
+        if let Some(gain) = self.gradient_gain {
+            let mut direction = Vec::with_capacity(vertices * 3);
+            for row in features {
+                for value in &row[..3] {
+                    direction.push((-(*value) / 10.0 * gain).tanh());
+                }
+            }
+            return (direction, vec![[0.0f32; 3]; num_components]);
+        }
         assert_eq!(self.input0.inp, 9);
         assert_eq!(self.input0.out, WIDTH);
 
@@ -291,8 +335,8 @@ impl Network {
 
     /// Zero-weight network for solver unit tests: valid shapes for every
     /// layer, deterministic zero directions and zero hidden states.
-    #[cfg(test)]
-    pub(crate) fn zeros_for_test() -> Self {
+    #[must_use]
+    pub fn zero() -> Self {
         fn lin(out: usize, inp: usize) -> Linear {
             Linear {
                 out,
@@ -320,7 +364,13 @@ impl Network {
             direction2: lin(3, 16),
             scale0: lin(16, WIDTH),
             scale2: lin(3, 16),
+            gradient_gain: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn zeros_for_test() -> Self {
+        Self::zero()
     }
 }
 

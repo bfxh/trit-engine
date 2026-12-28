@@ -1,0 +1,408 @@
+//! Public library facade for the pure-Rust NeDO cloth rollout.
+//!
+//! `nedo-trit` started as a command-line packer/rollout tool; this module
+//! exposes a small, non-panicking, engine-friendly API that scene/runtime crates
+//! can drive:
+//!
+//! - [`Network`] loads packed NTP v1 checkpoints or builds a deterministic
+//!   analytic negative-gradient optimizer via [`Network::gradient_descent`].
+//! - [`ClothOptions`] configures substeps, iterations, gravity and solver
+//!   parameters with defaults mirroring NeDO's `config.yaml`.
+//! - [`ClothSim`] owns a triangle cloth mesh, pinned vertices, solver history
+//!   and positions; [`ClothSim::step`] advances it one fixed step.
+//! - [`grid_cloth_mesh`] builds the standard pinned-row square grid used by
+//!   scene components, tests and demos.
+
+pub use crate::infer::Network;
+use crate::rollout::{
+    ClothModel, Config, Control, StitchData, V3, empty_body, initial_state, new_solver,
+    state_from_snapshot_text, state_snapshot_text,
+};
+
+/// Configuration for one cloth simulation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClothOptions {
+    /// Fixed time step in seconds (`> 0`).
+    pub dt: f32,
+    /// Learned-optimizer iterations per step (`>= 1`).
+    pub iterations: usize,
+    /// Downward acceleration magnitude in m/s².
+    pub gravity: f32,
+    /// Linear velocity damping rate in 1/s (`0` disables damping).
+    pub damping_rate: f32,
+    /// Material density.
+    pub density: f32,
+    /// Triangle stretch stiffness.
+    pub tri_ke: f32,
+    /// Triangle area stiffness.
+    pub tri_ka: f32,
+    /// Bending stiffness.
+    pub edge_ke: f32,
+    /// Enable DAT intersection-free projection.
+    pub dat: bool,
+    /// Use the uniform-grid self-contact broad phase.
+    pub broad_phase: bool,
+    /// Initial learned step scale.
+    pub initial_scale: f32,
+    /// Topology contact filter rings.
+    pub filter_rings: usize,
+}
+
+impl Default for ClothOptions {
+    fn default() -> Self {
+        let cfg = Config::default();
+        Self {
+            dt: cfg.dt,
+            iterations: 8,
+            gravity: cfg.gravity,
+            damping_rate: cfg.damping_rate,
+            density: cfg.density,
+            tri_ke: cfg.tri_ke,
+            tri_ka: cfg.tri_ka,
+            edge_ke: cfg.edge_ke,
+            dat: cfg.dat,
+            broad_phase: cfg.broad_phase,
+            initial_scale: cfg.initial_scale,
+            filter_rings: cfg.filter_rings,
+        }
+    }
+}
+
+impl ClothOptions {
+    fn validate(&self) -> Result<(), String> {
+        if !self.dt.is_finite() || self.dt <= 0.0 {
+            return Err("cloth dt must be finite and positive".to_owned());
+        }
+        if self.iterations == 0 {
+            return Err("cloth iterations must be at least 1".to_owned());
+        }
+        if !self.gravity.is_finite() || self.gravity < 0.0 {
+            return Err("cloth gravity must be finite and non-negative".to_owned());
+        }
+        for (name, value) in [
+            ("damping_rate", self.damping_rate),
+            ("density", self.density),
+            ("tri_ke", self.tri_ke),
+            ("tri_ka", self.tri_ka),
+            ("edge_ke", self.edge_ke),
+            ("initial_scale", self.initial_scale),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(format!("cloth {name} must be finite and non-negative"));
+            }
+        }
+        if self.initial_scale <= 0.0 {
+            return Err("cloth initial_scale must be positive".to_owned());
+        }
+        if self.filter_rings == 0 || self.filter_rings > 16 {
+            return Err("cloth filter_rings must be in 1..=16".to_owned());
+        }
+        Ok(())
+    }
+
+    fn to_config(&self) -> Config {
+        let defaults = Config::default();
+        Config {
+            dt: self.dt,
+            gravity: self.gravity,
+            damping_rate: self.damping_rate,
+            density: self.density,
+            tri_ke: self.tri_ke,
+            tri_ka: self.tri_ka,
+            edge_ke: self.edge_ke,
+            iterations: self.iterations,
+            dat: self.dat,
+            broad_phase: self.broad_phase,
+            initial_scale: self.initial_scale,
+            filter_rings: self.filter_rings,
+            ..defaults
+        }
+    }
+}
+
+/// Owns one deterministic triangle cloth simulation.
+pub struct ClothSim {
+    model: ClothModel,
+    body: crate::rollout::Body,
+    net: Network,
+    cfg: Config,
+    stitches: StitchData,
+    pin_indices: Vec<usize>,
+    pin_targets: Vec<V3>,
+    prescribe_pins: bool,
+    state: crate::rollout::State,
+}
+
+impl ClothSim {
+    /// Builds a simulation from rest vertices (metres), triangle faces and
+    /// options. Returns an error instead of panicking on invalid topology.
+    pub fn new(
+        rest: &[[f32; 3]],
+        faces: &[[usize; 3]],
+        options: &ClothOptions,
+        network: Network,
+    ) -> Result<Self, String> {
+        options.validate()?;
+        validate_topology(rest, faces)?;
+        let cfg = options.to_config();
+        let rest_v3: Vec<V3> = rest.iter().map(|p| V3(*p)).collect();
+        let faces: Vec<[usize; 3]> = faces.to_vec();
+        let model = ClothModel::build(rest_v3.clone(), faces, &cfg);
+        let state = initial_state(rest_v3);
+        Ok(Self {
+            model,
+            body: empty_body(),
+            net: network,
+            cfg,
+            stitches: StitchData::default(),
+            pin_indices: Vec::new(),
+            pin_targets: Vec::new(),
+            prescribe_pins: true,
+            state,
+        })
+    }
+
+    /// Number of cloth vertices.
+    #[must_use]
+    pub fn vertex_count(&self) -> usize {
+        self.model.vertex_count()
+    }
+
+    /// Current vertex positions in metres.
+    #[must_use]
+    pub fn positions(&self) -> Vec<[f32; 3]> {
+        self.state.positions().iter().map(|p| p.0).collect()
+    }
+
+    /// Completed simulation steps.
+    #[must_use]
+    pub fn frame(&self) -> usize {
+        self.state.frame()
+    }
+
+    /// Sets the pinned vertex set and their target positions (metres).
+    ///
+    /// Every entry of `indices` is marked pinned; pins from a previous call
+    /// that are not listed are released. Targets default to rest positions
+    /// when `targets` is shorter than `indices`.
+    pub fn set_pins(&mut self, indices: &[usize], targets: &[[f32; 3]]) -> Result<(), String> {
+        let n = self.model.vertex_count();
+        for &index in indices {
+            if index >= n {
+                return Err(format!("cloth pin vertex {index} out of range ({n})"));
+            }
+        }
+        let rest = self.rest_positions();
+        let mut new_targets = Vec::with_capacity(indices.len());
+        for (slot, &index) in indices.iter().enumerate() {
+            let target = targets.get(slot).copied().unwrap_or(rest[index]);
+            if !target.iter().all(|v| v.is_finite()) {
+                return Err("cloth pin target must be finite".to_owned());
+            }
+            new_targets.push(V3(target));
+        }
+        for &old in &self.pin_indices {
+            self.model.set_pinned(old, false)?;
+        }
+        for &index in indices {
+            self.model.set_pinned(index, true)?;
+        }
+        self.pin_indices = indices.to_vec();
+        self.pin_targets = new_targets;
+        Ok(())
+    }
+
+    /// Whether pinned vertices are hard-prescribed before each step.
+    pub fn set_prescribe_pins(&mut self, prescribe: bool) {
+        self.prescribe_pins = prescribe;
+    }
+
+    /// Adds a velocity impulse (m/s) to one vertex.
+    pub fn apply_velocity_impulse(
+        &mut self,
+        vertex: usize,
+        delta_m_s: [f32; 3],
+    ) -> Result<(), String> {
+        if !delta_m_s.iter().all(|v| v.is_finite()) {
+            return Err("cloth impulse must be finite".to_owned());
+        }
+        self.state.apply_velocity_impulse(vertex, V3(delta_m_s))
+    }
+
+    /// Advances the cloth by one fixed step.
+    pub fn step(&mut self) -> Result<(), String> {
+        let pin_targets: Vec<(usize, V3)> = self
+            .pin_indices
+            .iter()
+            .zip(&self.pin_targets)
+            .map(|(&index, &target)| (index, target))
+            .collect();
+        let solver = new_solver(
+            &self.model,
+            &self.body,
+            &self.net,
+            &self.cfg,
+            self.stitches.clone(),
+            pin_targets,
+            self.prescribe_pins,
+        );
+        let control = Control {
+            pin_targets: self.pin_targets.clone(),
+            ..Control::default()
+        };
+        let _ = solver.step_control(&mut self.state, false, &control);
+        Ok(())
+    }
+
+    /// Rest positions in metres.
+    #[must_use]
+    pub fn rest_positions(&self) -> Vec<[f32; 3]> {
+        self.model.rest_positions().iter().map(|p| p.0).collect()
+    }
+
+    /// Deterministic text snapshot of solver state for scene checkpoints.
+    #[must_use]
+    pub fn snapshot_text(&self) -> String {
+        state_snapshot_text(&self.state)
+    }
+
+    /// Restores solver state from [`ClothSim::snapshot_text`].
+    ///
+    /// The vertex count must match this simulation; pins and topology are not
+    /// part of the snapshot and stay owned by the caller.
+    pub fn restore_snapshot_text(&mut self, text: &str) -> Result<(), String> {
+        let state = state_from_snapshot_text(text)?;
+        if state.positions().len() != self.model.vertex_count() {
+            return Err(format!(
+                "cloth snapshot has {} vertices, simulation has {}",
+                state.positions().len(),
+                self.model.vertex_count()
+            ));
+        }
+        self.state = state;
+        Ok(())
+    }
+}
+
+fn validate_topology(rest: &[[f32; 3]], faces: &[[usize; 3]]) -> Result<(), String> {
+    let n = rest.len();
+    if n == 0 {
+        return Err("cloth mesh has no vertices".to_owned());
+    }
+    if faces.is_empty() {
+        return Err("cloth mesh has no triangles".to_owned());
+    }
+    for (vi, p) in rest.iter().enumerate() {
+        if !p.iter().all(|v| v.is_finite()) {
+            return Err(format!("cloth vertex {vi} is not finite"));
+        }
+    }
+    let mut edge_faces = std::collections::BTreeMap::<(usize, usize), usize>::new();
+    for (fi, face) in faces.iter().enumerate() {
+        if face.iter().any(|&index| index >= n) {
+            return Err(format!("cloth face {fi} references a missing vertex"));
+        }
+        if face[0] == face[1] || face[1] == face[2] || face[0] == face[2] {
+            return Err(format!("cloth face {fi} repeats a vertex"));
+        }
+        let a = V3(rest[face[0]]);
+        let b = V3(rest[face[1]]);
+        let c = V3(rest[face[2]]);
+        let area2 = (b - a).cross(c - a).len();
+        if area2 <= 1e-12 {
+            return Err(format!("cloth face {fi} has zero rest area"));
+        }
+        for (u, v) in [(face[0], face[1]), (face[1], face[2]), (face[2], face[0])] {
+            let key = if u < v { (u, v) } else { (v, u) };
+            let count = edge_faces.entry(key).or_insert(0);
+            *count += 1;
+            if *count > 2 {
+                return Err(format!("cloth edge ({u},{v}) is non-manifold"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `(rest_vertices_m, triangle_faces)` tuple returned by [`grid_cloth_mesh`].
+pub type ClothGridMesh = (Vec<[f32; 3]>, Vec<[usize; 3]>);
+
+/// Builds the standard `res × res` triangulated cloth grid in the XZ plane at
+/// `height_m`, centred at the origin, with side length `side_m` metres.
+pub fn grid_cloth_mesh(res: usize, side_m: f32, height_m: f32) -> Result<ClothGridMesh, String> {
+    if !(2..=32).contains(&res) {
+        return Err("cloth grid resolution must be in 2..=32".to_owned());
+    }
+    if !side_m.is_finite() || side_m <= 0.0 || !height_m.is_finite() {
+        return Err("cloth grid side/height must be finite with side > 0".to_owned());
+    }
+    let mut rest = Vec::with_capacity(res * res);
+    for i in 0..res {
+        let x = -0.5 * side_m + side_m * i as f32 / (res - 1) as f32;
+        for j in 0..res {
+            let z = -0.5 * side_m + side_m * j as f32 / (res - 1) as f32;
+            rest.push([x, height_m, z]);
+        }
+    }
+    let mut faces = Vec::with_capacity((res - 1) * (res - 1) * 2);
+    for i in 0..(res - 1) {
+        for j in 0..(res - 1) {
+            let a = i * res + j;
+            let b = a + res;
+            faces.push([a, b + 1, b]);
+            faces.push([a, a + 1, b + 1]);
+        }
+    }
+    Ok((rest, faces))
+}
+
+/// Vertex indices of the `j == 0` pinned row of a [`grid_cloth_mesh`].
+#[must_use]
+pub fn grid_pin_row(res: usize) -> Vec<usize> {
+    (0..res).map(|i| i * res).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tiny_sim() -> ClothSim {
+        let options = ClothOptions {
+            iterations: 2,
+            ..ClothOptions::default()
+        };
+        let (rest, faces) = grid_cloth_mesh(3, 0.1, 0.1).expect("grid");
+        let mut sim = ClothSim::new(&rest, &faces, &options, Network::gradient_descent(4.0))
+            .expect("cloth sim");
+        let pins = grid_pin_row(3);
+        sim.set_pins(&pins, &[]).expect("pins");
+        sim
+    }
+
+    #[test]
+    fn snapshot_roundtrip_continues_bit_identically() {
+        let mut original = tiny_sim();
+        original.step().expect("step 1");
+        original.step().expect("step 2");
+        let snapshot = original.snapshot_text();
+        let mut restored = tiny_sim();
+        restored.restore_snapshot_text(&snapshot).expect("restore");
+        assert_eq!(original.frame(), restored.frame());
+        assert_eq!(original.positions(), restored.positions());
+
+        original.step().expect("step 3");
+        restored.step().expect("step 3 restored");
+        original.step().expect("step 4");
+        restored.step().expect("step 4 restored");
+        assert_eq!(original.positions(), restored.positions());
+    }
+
+    #[test]
+    fn snapshot_rejects_malformed_or_wrong_size_state() {
+        let mut sim = tiny_sim();
+        assert!(sim.restore_snapshot_text("not a snapshot").is_err());
+        let snapshot = sim.snapshot_text().replace("nv 9", "nv 8");
+        assert!(sim.restore_snapshot_text(&snapshot).is_err());
+        assert_eq!(sim.frame(), 0);
+    }
+}

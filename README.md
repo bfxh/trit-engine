@@ -231,6 +231,20 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/quality.ps1
 
 **仍未做**：`nedo-trit` 还是独立二进制/库形态，没有接入 `trit-scene` / 场景文本 / 回放格式，也不能被编辑器或 `trit-runtime` 直接调度；LBS 仍是线性混合（非双四元数）；原 `C:\Users\lbx13\tmp\nedo-trit` 副本保留未删，后续以 workspace 版本为准。
 
+### 神经布料场景/回放接入、DQS 与长骨细分（第 134 轮，2026-12-28）
+
+| 项 | 实现 |
+| --- | --- |
+| `trit-cloth` 适配 crate | 新增第 44 个 workspace 成员 `crates/trit-cloth`（依赖 `trit-scene` / `trit-scene-runtime` / `trit-replay` / `nedo-trit`）：`ClothSpec` 映射为 `cloth` 组件、`cloth.positions`（mm `Vec3i` 列表）、可选 `cloth.pins` 与一次性 `cloth.impulse`；`spawn_cloth` / `read_cloth_positions` / `pins_component` / `impulse_component` |
+| 场景运行时与回放 | `ClothSystem` 实现 `System`，`step_scene` 先全量校验再步进（失败不改场景/状态），`save_state` / `load_state` 把浮点状态与历史写入 `SceneRuntime` 检查点；`add_cloth_system(runtime, ...)` 注册到 `Update` 阶段；`record_cloth_replay` / `play_cloth_replay` 复用 `SceneReplayRecorder` / `SceneReplay::play_with`，可用 `SetComponent` 命令改 `cloth.pins` 或注入 `cloth.impulse`，回放 digest 逐帧一致 |
+| `nedo-trit` 库接口 | `main.rs` 拆为薄 CLI + `lib.rs` / `api.rs`：公开 `ClothOptions`、`ClothSim`（`new`/`set_pins`/`apply_velocity_impulse`/`step`/`snapshot_text`/`restore_snapshot_text`）、`grid_cloth_mesh` / `grid_pin_row`；`Network` 可 `from_ntp_bytes`/`from_ntp_file` 加载 NTP v1，也可 `zero()` / `gradient_descent(gain)` 生成确定性解析负梯度优化器（无 NTP 时场景/回放可直接跑） |
+| DQS 蒙皮 | `SkinnedBody::pose` 从 LBS 改为双四元数蒙皮：逐骨刚性变换转单位对偶四元数，按 4 影响做反极性混合后归一化应用到顶点；170° 扭转下共权重线段长度保持刚性（旧 LBS 会塌缩到约 8.7%） |
+| 长骨细分 | `Skeleton::subdivide_long_bones(min_joints)` 在父先子序下反复把最长骨在中点插入新关节并重命名；新增 `auto_rig_with_min_joints(mesh, options, min_joints)`，`auto_rig` 仍等价于 `min_joints=2`；`SkinnedBody::auto_rig` 以 `min_joints=max_joints=bone_count.clamp(2,32)` 调它，直管拓扑不再只剩 2 个端点关节 |
+
+**验证**：`cargo test -p trit-rig --offline` **10 passed**；`cargo test -p nedo-trit --offline` **24 passed**（新增 DQS、snapshot 往返/拒绝、`tube_x >=3` 关节断言）；`cargo test -p trit-cloth --offline` **4 passed**（场景文本往返等价、`SceneRuntime` 步进与检查点恢复逐位一致、含 pin/impulse 命令的回放二进制往返与 digest 一致、非法输入不改场景）；三个 crate `cargo clippy --all-targets -- -D warnings` 通过；`cargo fmt` 已执行；`trit-runtime --test layers` 2 passed（`ALLOWED` 加入 `("trit-cloth", &["trit-scene","trit-scene-runtime","trit-replay","nedo-trit"])`）。
+
+**边界**：接入的是通用场景栈（`trit-scene` / `trit-scene-runtime` / `trit-replay`），`trit-runtime::Runtime` 的整数 `WorldSet` 尚未直接持有布料；游戏循环可在固定步 `simulate` 回调中推进独立的 `SceneRuntime`。场景文本中的 `cloth.positions` 是 mm 量化观测/存档输出，浮点权威状态与求解历史保存在 `ClothSystem` 检查点中；当前只支持 `res × res` 方形网格与 `j == 0` 钉住行，尚未接入三角网格资产导入、体碰撞/SDF 与 tet 可变形体。
+
 ## 分支、标签与换行
 
 - 主线只有 `main`：一个里程碑一次提交，直接落主干（125 次提交、零长期分支）。要并行实验就开

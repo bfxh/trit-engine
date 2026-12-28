@@ -86,6 +86,127 @@ impl Skeleton {
             .collect()
     }
 
+    /// Splits the longest bones at their midpoint until the skeleton has at
+    /// least `min_joints` joints (capped at [`MAX_JOINTS`] and at the number of
+    /// distinct millimetre midpoints available).
+    ///
+    /// This is intended for simple tube/bar topologies where the medial-axis
+    /// extractor contracts to two endpoint joints but a deforming rig needs
+    /// intermediate bend joints. Insertion preserves parent-before-child order;
+    /// joint names are renumbered `joint_0`, `joint_1`, ... and the result is
+    /// validated before returning.
+    pub fn subdivide_long_bones(&mut self, min_joints: u16) -> Result<(), RigError> {
+        if !(2..=MAX_JOINTS as u16).contains(&min_joints) {
+            return Err(RigError::InvalidOption {
+                name: "min_joints",
+                reason: "must be between 2 and MAX_JOINTS",
+            });
+        }
+        self.validate()?;
+        self.reorder_parent_first();
+        while self.joints.len() < usize::from(min_joints) {
+            let mut best: Option<(f32, usize, usize, [i64; 3])> = None;
+            for (child, joint) in self.joints.iter().enumerate() {
+                let Some(parent) = joint.parent else {
+                    continue;
+                };
+                let parent = usize::from(parent);
+                let bone = Bone {
+                    parent_joint: parent as u16,
+                    child_joint: child as u16,
+                };
+                let length = bone_length_mm(self, &bone);
+                if length <= 0.0
+                    || best.as_ref().is_some_and(|(best_len, best_child, ..)| {
+                        length < *best_len || (length == *best_len && child >= *best_child)
+                    })
+                {
+                    continue;
+                }
+                let a = self.joints[parent].position_mm;
+                let b = joint.position_mm;
+                let mid = [
+                    ((a[0] as f64 + b[0] as f64) * 0.5).round() as i64,
+                    ((a[1] as f64 + b[1] as f64) * 0.5).round() as i64,
+                    ((a[2] as f64 + b[2] as f64) * 0.5).round() as i64,
+                ];
+                if mid == a || mid == b {
+                    continue;
+                }
+                best = Some((length, child, parent, mid));
+            }
+            let Some((_, child, parent, mid)) = best else {
+                break;
+            };
+            // Shift every reference at or after `child`, then insert the new
+            // joint immediately before the old child.
+            for (index, joint) in self.joints.iter_mut().enumerate() {
+                if index == child {
+                    continue;
+                }
+                if let Some(p) = joint.parent {
+                    let p = usize::from(p);
+                    if p >= child {
+                        joint.parent = Some((p + 1) as u16);
+                    }
+                }
+            }
+            self.joints.insert(
+                child,
+                Joint {
+                    name: String::new(),
+                    position_mm: mid,
+                    parent: Some(parent as u16),
+                },
+            );
+            self.joints[child + 1].parent = Some(child as u16);
+        }
+        for (index, joint) in self.joints.iter_mut().enumerate() {
+            joint.name = format!("joint_{index}");
+        }
+        self.validate()
+    }
+
+    /// Reorders joints into breadth-first parent-before-child order.
+    fn reorder_parent_first(&mut self) {
+        let Some(root) = self.root() else {
+            return;
+        };
+        let count = self.joints.len();
+        let mut children = vec![Vec::new(); count];
+        for (index, joint) in self.joints.iter().enumerate() {
+            if let Some(parent) = joint.parent {
+                children[usize::from(parent)].push(index);
+            }
+        }
+        let mut order = Vec::with_capacity(count);
+        let mut queue = std::collections::VecDeque::from([root]);
+        while let Some(index) = queue.pop_front() {
+            order.push(index);
+            for &child in &children[index] {
+                queue.push_back(child);
+            }
+        }
+        if order.len() != count {
+            return;
+        }
+        let mut remap = vec![u16::MAX; count];
+        for (new_index, &old_index) in order.iter().enumerate() {
+            remap[old_index] = new_index as u16;
+        }
+        let old = std::mem::take(&mut self.joints);
+        self.joints = order
+            .iter()
+            .enumerate()
+            .map(|(new_index, &old_index)| {
+                let mut joint = old[old_index].clone();
+                joint.name = format!("joint_{new_index}");
+                joint.parent = joint.parent.map(|parent| remap[usize::from(parent)]);
+                joint
+            })
+            .collect();
+    }
+
     /// Validates joint count, parent references, single root and acyclicity.
     pub fn validate(&self) -> Result<(), RigError> {
         let count = self.joints.len();

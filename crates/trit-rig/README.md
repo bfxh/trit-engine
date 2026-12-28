@@ -13,7 +13,7 @@ println!("{} joints / {} bones", result.skeleton.joint_count(), result.skeleton.
 println!("loss {:.4} -> {:.4}", result.report.skin.loss_before, result.report.skin.loss_after);
 ```
 
-也可以直接对已有骨架调 `skin_mesh`，或单独使用 `LocalSkinNet`。
+也可以直接对已有骨架调 `skin_mesh`，或单独使用 `LocalSkinNet`。需要简单直管/长条至少得到若干弯曲关节时调用 `auto_rig_with_min_joints(&mesh, &options, min_joints)`（或对现有骨架调 `Skeleton::subdivide_long_bones(min_joints)`）；`auto_rig` 等价于 `min_joints = 2`，不改变既有调用方。
 
 ## 管线
 
@@ -31,7 +31,7 @@ cargo run -p trit-rig --example auto_rig_demo --offline
 cargo test -p trit-rig --offline
 ```
 
-集成测试 `tests/auto_rig.rs` 9 项：立方体自动绑骨与权重归一化、T 形分支骨架、左右臂权重分离与平滑、四点影响上限、开放曲面体素回退、退化输入/选项错误、非法骨架拒绝、玩具网络训练降 loss、神经细化降 loss 且确定性。
+集成测试 `tests/auto_rig.rs` 10 项：立方体自动绑骨与权重归一化、T 形分支骨架、左右臂权重分离与平滑、四点影响上限、开放曲面体素回退、退化输入/选项错误、非法骨架拒绝、玩具网络训练降 loss、神经细化降 loss 且确定性、直链/长条盒长骨细分到指定关节数。
 
 ## 已知限制
 

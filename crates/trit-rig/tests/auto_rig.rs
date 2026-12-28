@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use trit_rig::{
-    auto_rig, bone_length_mm, skin_mesh, AutoRigOptions, Joint, LocalSkinNet, Mesh, RigError,
-    Skeleton, SkinOptions, WEIGHT_SUM_Q16,
+    auto_rig, auto_rig_with_min_joints, bone_length_mm, skin_mesh, AutoRigOptions, Joint,
+    LocalSkinNet, Mesh, RigError, Skeleton, SkinOptions, WEIGHT_SUM_Q16,
 };
 
 type VoxelFace = ([(usize, usize, usize); 4], [isize; 3]);
@@ -465,5 +465,63 @@ fn skeleton_rejects_cycles_and_two_roots() {
     assert!(matches!(
         two_roots.validate().unwrap_err(),
         RigError::InvalidParent { .. }
+    ));
+}
+
+#[test]
+fn straight_chain_subdivides_to_requested_bend_joints() {
+    let mut skeleton = Skeleton {
+        joints: vec![
+            Joint {
+                name: "a".to_owned(),
+                position_mm: [0, 0, 0],
+                parent: None,
+            },
+            Joint {
+                name: "b".to_owned(),
+                position_mm: [800, 0, 0],
+                parent: Some(0),
+            },
+        ],
+    };
+    skeleton.subdivide_long_bones(4).expect("subdivide");
+    assert_eq!(skeleton.joint_count(), 4);
+    assert_eq!(skeleton.bone_count(), 3);
+    let xs: Vec<i64> = skeleton.joints.iter().map(|j| j.position_mm[0]).collect();
+    assert_eq!(xs, vec![0, 200, 400, 800]);
+    for (index, joint) in skeleton.joints.iter().enumerate() {
+        assert_eq!(joint.name, format!("joint_{index}"));
+        if index > 0 {
+            assert!(usize::from(joint.parent.unwrap()) < index);
+        }
+    }
+
+    // End-to-end: a long thin bar must still receive at least the requested
+    // four joints after extraction, then skin against the subdivided skeleton.
+    let mesh = Mesh::box_mesh([0.0, 0.0, 0.0], [20.0, 20.0, 800.0]);
+    let options = AutoRigOptions {
+        voxel_resolution: 16,
+        max_joints: 4,
+        skin: SkinOptions {
+            use_neural: false,
+            smooth_iterations: 1,
+            ..SkinOptions::default()
+        },
+    };
+    let result = auto_rig_with_min_joints(&mesh, &options, 4).expect("bar rig");
+    assert_eq!(result.skeleton.joint_count(), 4);
+    assert_eq!(result.report.joints, 4);
+    assert_eq!(result.weights.vertices.len(), mesh.vertices.len());
+    assert!(result
+        .weights
+        .vertices
+        .iter()
+        .all(|w| w.total_q16() == WEIGHT_SUM_Q16));
+    assert!(matches!(
+        auto_rig_with_min_joints(&mesh, &options, 5).unwrap_err(),
+        RigError::InvalidOption {
+            name: "min_joints",
+            ..
+        }
     ));
 }

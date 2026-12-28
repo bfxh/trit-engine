@@ -242,6 +242,7 @@ impl Affine {
             t: V3::ZERO,
         }
     }
+    #[allow(dead_code)]
     pub(crate) fn apply(&self, p: V3) -> V3 {
         self.r.apply(p) + self.t
     }
@@ -254,7 +255,7 @@ impl Affine {
     }
 }
 
-/// Linearly-blended-skinned (LBS) body mesh driven by a small skeleton.
+/// Body mesh driven by a small skeleton with dual-quaternion skinning (DQS).
 #[derive(Clone, Debug)]
 pub(crate) struct SkinnedBody {
     pub rest: Vec<V3>,
@@ -345,12 +346,13 @@ impl SkinnedBody {
                 .map(|face| [face[0] as u32, face[1] as u32, face[2] as u32])
                 .collect(),
         };
+        let max_joints = bone_count.clamp(2, 32) as u16;
         let options = trit_rig::AutoRigOptions {
             voxel_resolution: 20,
-            max_joints: bone_count.clamp(2, 32) as u16,
+            max_joints,
             skin: trit_rig::SkinOptions::default(),
         };
-        if let Ok(result) = trit_rig::auto_rig(&mesh, &options) {
+        if let Ok(result) = trit_rig::auto_rig_with_min_joints(&mesh, &options, max_joints) {
             let joints: Vec<V3> = result
                 .skeleton
                 .joints
@@ -485,8 +487,14 @@ impl SkinnedBody {
         }
     }
 
-    /// LBS pose from per-bone local rotations (about each joint) and local
-    /// translations. Returns skinned vertex positions.
+    /// Dual-quaternion-skinning (DQS) pose from per-bone local rotations
+    /// (about each joint) and local translations. Returns skinned vertices.
+    ///
+    /// Every world bone transform is converted to a unit dual quaternion;
+    /// vertex influences are blended with antipodality correction and the
+    /// blended rigid transform is applied to the rest point. Unlike LBS this
+    /// keeps bone lengths rigid under large twists (no candy-wrapper
+    /// collapse).
     pub(crate) fn pose(&self, rotations: &[Mat3], translations: &[V3]) -> Vec<V3> {
         let n = self.joints.len();
         assert_eq!(rotations.len(), n);
@@ -507,21 +515,158 @@ impl SkinnedBody {
                 None => local,
             };
         }
+        let dual: Vec<DualQuat> = world.iter().map(DualQuat::from_affine).collect();
         self.rest
             .iter()
             .enumerate()
             .map(|(vi, &p)| {
                 let ids = self.bone_ids[vi];
                 let ws = self.weights[vi];
-                let mut out = V3::ZERO;
+                let mut reference: Option<[f32; 4]> = None;
+                let mut blended_re = [0.0f32; 4];
+                let mut blended_dual = [0.0f32; 4];
                 for slot in 0..4 {
-                    if ws[slot] > 0.0 {
-                        out += world[ids[slot]].apply(p) * ws[slot];
+                    let weight = ws[slot];
+                    if weight <= 0.0 {
+                        continue;
+                    }
+                    let dq = dual[ids[slot]];
+                    let sign = match reference {
+                        None => {
+                            reference = Some(dq.r);
+                            1.0
+                        }
+                        Some(reference) => {
+                            if quat_dot(dq.r, reference) < 0.0 {
+                                -1.0
+                            } else {
+                                1.0
+                            }
+                        }
+                    };
+                    let scaled = weight * sign;
+                    for k in 0..4 {
+                        blended_re[k] += dq.r[k] * scaled;
+                        blended_dual[k] += dq.d[k] * scaled;
                     }
                 }
-                out
+                let norm = quat_len(blended_re);
+                if norm <= 1e-8 {
+                    return p;
+                }
+                for k in 0..4 {
+                    blended_re[k] /= norm;
+                    blended_dual[k] /= norm;
+                }
+                transform_by_dual_quat(p, blended_re, blended_dual)
             })
             .collect()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DualQuat {
+    r: [f32; 4],
+    d: [f32; 4],
+}
+
+impl DualQuat {
+    fn from_affine(affine: &Affine) -> Self {
+        let r = quat_from_mat3(affine.r);
+        let t = [0.0, affine.t.x(), affine.t.y(), affine.t.z()];
+        // d = 0.5 * (0, t) * r
+        let product = quat_mul(t, r);
+        let d = [
+            product[0] * 0.5,
+            product[1] * 0.5,
+            product[2] * 0.5,
+            product[3] * 0.5,
+        ];
+        Self { r, d }
+    }
+}
+
+fn quat_dot(a: [f32; 4], b: [f32; 4]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+}
+
+fn quat_len(q: [f32; 4]) -> f32 {
+    quat_dot(q, q).sqrt()
+}
+
+fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let (aw, ax, ay, az) = (a[0], a[1], a[2], a[3]);
+    let (bw, bx, by, bz) = (b[0], b[1], b[2], b[3]);
+    [
+        aw * bw - ax * bx - ay * by - az * bz,
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+    ]
+}
+
+fn quat_conj(q: [f32; 4]) -> [f32; 4] {
+    [q[0], -q[1], -q[2], -q[3]]
+}
+
+fn quat_rotate(p: V3, q: [f32; 4]) -> V3 {
+    let pure = [0.0, p.x(), p.y(), p.z()];
+    let rotated = quat_mul(quat_mul(q, pure), quat_conj(q));
+    V3([rotated[1], rotated[2], rotated[3]])
+}
+
+fn transform_by_dual_quat(p: V3, r: [f32; 4], d: [f32; 4]) -> V3 {
+    let rotated = quat_rotate(p, r);
+    let translation = quat_mul(d, quat_conj(r));
+    rotated
+        + V3([
+            translation[1] * 2.0,
+            translation[2] * 2.0,
+            translation[3] * 2.0,
+        ])
+}
+
+fn quat_from_mat3(m: Mat3) -> [f32; 4] {
+    let a = m.a;
+    let trace = a[0][0] + a[1][1] + a[2][2];
+    let q = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        [
+            0.25 * s,
+            (a[2][1] - a[1][2]) / s,
+            (a[0][2] - a[2][0]) / s,
+            (a[1][0] - a[0][1]) / s,
+        ]
+    } else if a[0][0] > a[1][1] && a[0][0] > a[2][2] {
+        let s = (1.0 + a[0][0] - a[1][1] - a[2][2]).sqrt() * 2.0;
+        [
+            (a[2][1] - a[1][2]) / s,
+            0.25 * s,
+            (a[0][1] + a[1][0]) / s,
+            (a[0][2] + a[2][0]) / s,
+        ]
+    } else if a[1][1] > a[2][2] {
+        let s = (1.0 + a[1][1] - a[0][0] - a[2][2]).sqrt() * 2.0;
+        [
+            (a[0][2] - a[2][0]) / s,
+            (a[0][1] + a[1][0]) / s,
+            0.25 * s,
+            (a[1][2] + a[2][1]) / s,
+        ]
+    } else {
+        let s = (1.0 + a[2][2] - a[0][0] - a[1][1]).sqrt() * 2.0;
+        [
+            (a[1][0] - a[0][1]) / s,
+            (a[0][2] + a[2][0]) / s,
+            (a[1][2] + a[2][1]) / s,
+            0.25 * s,
+        ]
+    };
+    let norm = quat_len(q);
+    if norm > 0.0 {
+        [q[0] / norm, q[1] / norm, q[2] / norm, q[3] / norm]
+    } else {
+        [1.0, 0.0, 0.0, 0.0]
     }
 }
 
@@ -612,7 +757,11 @@ mod tests {
     #[test]
     fn skinned_body_consumes_trit_rig_and_keeps_q16_weights() {
         let body = SkinnedBody::tube_x(0.05, 0.3, 8, 4);
-        assert!(body.joints.len() >= 2 && body.joints.len() <= 4);
+        assert!(
+            body.joints.len() >= 3 && body.joints.len() <= 4,
+            "tube_x should request intermediate bend joints, got {}",
+            body.joints.len()
+        );
         assert_eq!(body.parents.len(), body.joints.len());
         for (i, parent) in body.parents.iter().enumerate() {
             if let Some(p) = parent {
@@ -629,5 +778,26 @@ mod tests {
         for (a, b) in body.rest.iter().zip(&posed) {
             assert!((*a - *b).len() < 1.0e-3);
         }
+    }
+
+    #[test]
+    fn dual_quaternion_skinning_keeps_distance_under_large_twist() {
+        let body = SkinnedBody {
+            rest: vec![V3([0.1, 0.0, 0.0]), V3([0.1, 0.1, 0.0])],
+            faces: Vec::new(),
+            joints: vec![V3([0.0, 0.0, 0.0]), V3([0.1, 0.0, 0.0])],
+            parents: vec![None, Some(0)],
+            bone_ids: vec![[0, 1, 0, 0], [0, 1, 0, 0]],
+            weights: vec![[0.5, 0.5, 0.0, 0.0], [0.5, 0.5, 0.0, 0.0]],
+        };
+        let rotations = vec![Mat3::IDENTITY, Mat3::rot_x(170.0_f32.to_radians())];
+        let posed = body.pose(&rotations, &[V3::ZERO, V3::ZERO]);
+        let distance = (posed[1] - posed[0]).len();
+        // A linear blend would collapse this 0.1 m segment to ~0.0087 m
+        // (2 * 0.05 * cos(85°)); dual quaternions keep it rigid.
+        assert!(
+            (distance - 0.1).abs() < 1.0e-4,
+            "DQS should preserve distance, got {distance}"
+        );
     }
 }
