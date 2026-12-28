@@ -62,7 +62,11 @@ pub enum ClothCollider {
 }
 
 impl ClothCollider {
-    fn validate(&self) -> Result<(), String> {
+    /// Checks that every coordinate is finite and every size is positive.
+    ///
+    /// [`ClothSim::set_colliders`] runs this automatically; callers that keep
+    /// collider lists of their own can validate before applying them.
+    pub fn validate(&self) -> Result<(), String> {
         let point = |name: &str, p: &[f32; 3]| -> Result<(), String> {
             if p.iter().all(|v| v.is_finite()) {
                 Ok(())

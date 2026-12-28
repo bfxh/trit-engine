@@ -4,7 +4,7 @@
 
 - 不再依赖旧仓 `C:\Users\lbx13\trit\crates\trit-core`：NTP 线格式所需的 5-trit/byte 打包/严格解码已内置于 `src/pack.rs`（行为与原 `trit-core::pack` 一致，并带独立单测）。
 - 蒙皮体 `SkinnedBody` 已改为消费 `trit-rig`：自动生成骨架、测地教师权重 + 本地神经细化，每顶点最多 4 个影响、Q16 权重转 f32；`auto_rig_with_min_joints` 保证直管/长骨也有中间弯曲关节；`trit-rig` 拒绝退化网格时才回退旧的按轴均匀绑骨。`pose` 已从 LBS 换成双四元数蒙皮（DQS），大扭转下保持骨长刚性。
-- 已库化：`src/lib.rs` 为库入口、`main.rs` 仅调用 `run_cli()`；`api.rs` 提供 `Network` / `ClothOptions` / `ClothSim` / `ClothCollider` / `grid_cloth_mesh` / `grid_pin_row`，并支持 `set_colliders`（静态解析 SDF：`Sphere` / `Box` / `Capsule` / `Torus`，空切片清除）与 `snapshot_text` / `restore_snapshot_text` 供场景检查点精确恢复。无 NTP 权重时可用 `Network::gradient_descent(gain)` 作为确定性解析负梯度优化器。场景/回放适配见 `crates/trit-cloth`，`trit-runtime` 已可直接挂载并步进布料层。
+- 已库化：`src/lib.rs` 为库入口、`main.rs` 仅调用 `run_cli()`；`api.rs` 提供 `Network` / `ClothOptions` / `ClothSim` / `ClothCollider` / `grid_cloth_mesh` / `grid_pin_row`，并支持 `set_colliders`（静态解析 SDF：`Sphere` / `Box` / `Capsule` / `Torus`，空切片清除）、公开的 `ClothCollider::validate`（供场景适配层在改状态前校验）与 `snapshot_text` / `restore_snapshot_text` 供场景检查点精确恢复。无 NTP 权重时可用 `Network::gradient_descent(gain)` 作为确定性解析负梯度优化器。场景/回放适配见 `crates/trit-cloth`，`trit-runtime` 已可直接挂载并步进布料层。
 
 ## 能力
 

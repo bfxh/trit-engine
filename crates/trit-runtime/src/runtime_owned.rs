@@ -69,6 +69,7 @@ impl Runtime {
         let follow = self
             .camera_follow
             .and_then(|follow| self.scene_index(follow.scene).map(|index| (index, follow)));
+        let scene_ids = self.scene_ids.clone();
         let mut scenes = std::mem::take(&mut self.scenes);
         let mut cloth = std::mem::take(&mut self.cloth);
         let mut cloth_error = None;
@@ -76,7 +77,9 @@ impl Runtime {
             before_tick(&mut scenes, step);
             scenes.tick(step.dt_ns);
             if cloth_error.is_none() {
-                if let Err(error) = Self::step_cloth_layers(&mut cloth) {
+                if let Err(error) =
+                    Self::step_cloth_layers(&mut cloth, &scenes, &scene_ids, step.dt_ns)
+                {
                     cloth_error = Some(error.to_string());
                 }
             }
@@ -127,13 +130,16 @@ impl Runtime {
         let follow = self
             .camera_follow
             .and_then(|follow| self.scene_index(follow.scene).map(|index| (index, follow)));
+        let scene_ids = self.scene_ids.clone();
         let mut scenes = std::mem::take(&mut self.scenes);
         let mut cloth = std::mem::take(&mut self.cloth);
         let mut cloth_error = None;
         let outcome = self.advance_with_dt(backend, dt_ns, |camera, step| {
             scenes.tick(step.dt_ns);
             if cloth_error.is_none() {
-                if let Err(error) = Self::step_cloth_layers(&mut cloth) {
+                if let Err(error) =
+                    Self::step_cloth_layers(&mut cloth, &scenes, &scene_ids, step.dt_ns)
+                {
                     cloth_error = Some(error.to_string());
                 }
             }

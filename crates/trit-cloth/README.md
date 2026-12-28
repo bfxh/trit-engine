@@ -39,23 +39,24 @@ let mut scene = Scene::new();
 let entity = spawn_cloth_mesh(&mut scene, &spec, &vertices_mm, &faces)?;
 ```
 
-- `ClothSystem` 实现 `trit_scene_runtime::System`，可注册到 `Update` 阶段；`step_scene` 先全量校验 spec / mesh / pins / impulse / colliders 与待重建模拟，失败不改场景或 sim。
-- 系统 `save_state` / `load_state`（以及公开的 `state_text` / `load_state_text` / `validate_state_text`）保存每个实体的 spec、mesh 拓扑（`trit-cloth-system 2`）与 `ClothSim` 浮点状态、历史、速度、帧号，因此 `SceneRuntime::checkpoint` / `restore_checkpoint` 可逐位恢复后续轨迹；旧 `trit-cloth-system 1` 网格状态仍可解析。
+- `ClothSystem` 实现 `trit_scene_runtime::System`，可注册到 `Update` 阶段，由 `SceneRuntime` 固定步按 `ctx.time.delta_ns` 驱动。`step_scene_elapsed` 按每个 `ClothSpec::dt_ns` 累计时间、执行 `floor((pending + elapsed) / dt_ns)` 次求解并保留余数；单次最多 `MAX_CLOTH_SUBSTEPS = 64` 步，超出即报错且不改场景或状态。`step_scene_elapsed_with_colliders` 在每步把临时碰撞体追加到场景碰撞体之后（不写入场景/快照）；`step_scene` 是强制步进一次并清空余数的入口。所有入口都先全量校验 spec / mesh / pins / impulse / colliders 与额外碰撞体，失败原子回滚。
+- 系统 `save_state` / `load_state`（以及公开的 `state_text` / `load_state_text` / `validate_state_text`）保存每个实体的 spec、mesh 拓扑、`pending_ns` 未满一步的余数与 `ClothSim` 浮点状态、历史、速度、帧号（格式 `trit-cloth-system 3`，既有 `trit-cloth-system 2` / `1` 状态仍可解析），因此 `SceneRuntime::checkpoint` / `restore_checkpoint` 可逐位恢复后续轨迹。
 - 默认使用 `Network::gradient_descent(4.0)` 确定性解析负梯度优化器（不需要 NTP 权重）；需要学习优化器时用 `ClothSystem::new(Network::from_ntp_file(path)?)`。
-- `record_cloth_replay` / `play_cloth_replay` 复用 `trit_replay::SceneReplayRecorder` 与 `SceneReplay::play_with`；回放命令可用 `SetComponent` 编辑 `cloth.pins`、`cloth.colliders` 或注入 `cloth.impulse`，二进制回放文件与 digest 逐帧一致。
-- `trit-runtime::Runtime` 直接拥有布料：`attach_cloth(id)` / `attach_cloth_with(id, scene, system)` / `remove_cloth(id)` / `cloth_ids()` / `cloth_scene(_mut)(id)` / `cloth_system(_mut)(id)`。每个 owned 固定步在 `WorldSet::tick` 之后按 `SceneId` 升序步进全部布料层；`RuntimeCheckpoint` v2 会在 `#trit-runtime-cloth` 段保存布料场景与求解器状态，恢复后逐位续跑（`RuntimeError::Cloth` 上报失败）。布料层按场景 id 而非活跃场景步进，`remove_scene` / `with_scenes` 会清理对应布料。
+- `record_cloth_replay` / `play_cloth_replay` 复用 `trit_replay::SceneReplayRecorder` 与 `SceneReplay::play_with`，按回放帧固定 `dt_ns` 子步；回放命令可用 `SetComponent` 编辑 `cloth.pins`、`cloth.colliders` 或注入 `cloth.impulse`，二进制回放文件与 digest 逐帧一致。
+- `trit-runtime::Runtime` 直接拥有布料：`attach_cloth(id)` / `attach_cloth_with(id, scene, system)` / `remove_cloth(id)` / `cloth_ids()` / `cloth_scene(_mut)(id)` / `cloth_system(_mut)(id)`。owned 固定步在 `WorldSet::tick` 之后按 `SceneId` 升序步进全部布料层：每层先按 `step.dt_ns` 自动子步，并把对应 `World` 中全部 `Body` 与 `StaticBody` 经 `cloth_world_colliders` 派生为临时 SDF 碰撞体（竖直胶囊按中心 ± 半高拆成线段端点，零半高退化为球；`Box` 用 `broad_aabb` 包络；退化尺寸跳过）。耦合是单向的：世界刚体/静态体影响布料，布料不会回推力。`Runtime` 不直接步进布料的 `frame_with_dt` 非 owned 路径保持原样；`RuntimeCheckpoint` v2 的 `#trit-runtime-cloth` 段保存含 `pending_ns` 的 v3 求解器状态，恢复后余数与碰撞体继续生效（`RuntimeError::Cloth` 上报失败）。布料层按场景 id 而非活跃场景步进，`remove_scene` / `with_scenes` 会清理对应布料。
 
 ## 限制
 
-- 网格布料最多 512 顶点 / 1024 三角形；`dt_ns` 与 `Runtime` 固定步长应保持一致，Runtime 每固定步只调用一次 `step_scene`，不会按 `dt_ns` 自动细分。
-- 碰撞体仅四种静态解析 SDF，且不进入 `ClothSystem` 状态快照（由场景组件持有并在每步重建）；尚未接动态刚体、OBJ 网格碰撞、tet 可变形体、多层缝线/attachment 到场景组件，也没有布料渲染实例输出。
+- 网格布料最多 512 顶点 / 1024 三角形；`ClothSpec::validate` 限制 `res` 2..=16、`iterations` 1..=64、`dt_ns` 1..=1e9。
+- 碰撞体是四种解析 SDF（scene 组件静态列表 + Runtime 从世界派生的临时列表），不支持 OBJ 网格碰撞或任意 SDF/tet 碰撞体；`World` 刚体/静态体对布料的碰撞是单向的，旋转盒仅用 `broad_aabb` 轴对齐包络近似；未接 tet 可变形体、多层缝线/attachment 到场景组件，也没有布料渲染实例输出。
+- 布料未进入 `WorldSet` 的整数 body 表；auto-collider 耦合没有每层开关；Runtime 只有 owned 固定步会步进布料，非 owned `frame_with_dt` 不推进。
 - `cloth.positions` 是毫米量化观测/存档输出，不是浮点权威状态；精确续跑依赖 `ClothSystem` 检查点状态或确定性回放。
 - 非 NTP 的解析优化器只保证可复现，不等价于训练好的 NeDO 权重质量。
 
 ## 测试
 
-```powershell
-cargo test -p trit-cloth --offline   # 8 passed (2 unit + 6 integration)
+```bash
+cargo test -p trit-cloth --offline   # 12 passed (5 unit + 7 integration)
 ```
 
-覆盖：方形/网格布料场景文本往返与步进一致、网格 + SDF 碰撞体检查点逐位续跑、`SceneRuntime` 调度与失败原子回滚、含 pin 提升与冲量命令的回放二进制/digest 一致、非法 mesh/collider/spec/impulse 被拒绝且不修改场景、四种解析碰撞体解析与未知字段拒绝。
+覆盖：方形/网格布料场景文本往返与步进一致、网格 + SDF 碰撞体检查点逐位续跑、`SceneRuntime` 固定步按 `dt_ns` 自动子步且检查点携带 `pending` 余数、子步上限与非法额外碰撞体原子拒绝、v2 无 pending 状态兼容载入、含 pin/impulse 命令的回放二进制与 digest 一致、非法 mesh/collider/spec/impulse 被拒绝且不修改场景、四种解析碰撞体解析与未知字段拒绝。

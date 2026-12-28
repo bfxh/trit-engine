@@ -33,9 +33,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use nedo_trit::api::{
-    grid_cloth_mesh, grid_pin_row, ClothCollider, ClothOptions, ClothSim, Network,
-};
+pub use nedo_trit::api::ClothCollider;
+use nedo_trit::api::{grid_cloth_mesh, grid_pin_row, ClothOptions, ClothSim, Network};
 use trit_replay::{
     SceneReplay, SceneReplayCommand, SceneReplayError, SceneReplayRecorder, SceneReplayReport,
 };
@@ -76,6 +75,9 @@ pub const MAX_CLOTH_RES: u32 = 16;
 pub const MAX_CLOTH_VERTICES: usize = 512;
 /// Largest supported arbitrary mesh triangle count (bounded by scene list limits).
 pub const MAX_CLOTH_FACES: usize = 1024;
+/// Most solver substeps one [`ClothSystem::step_scene_elapsed`] call may run per
+/// cloth entity. A larger elapsed time is rejected before any state changes.
+pub const MAX_CLOTH_SUBSTEPS: u64 = 64;
 
 /// Errors returned by cloth scene adapters.
 #[derive(Debug)]
@@ -577,6 +579,9 @@ struct SimEntry {
     spec: ClothSpec,
     mesh: Option<MeshTopology>,
     sim: ClothSim,
+    /// Nanoseconds accumulated by [`ClothSystem::step_scene_elapsed`] that did
+    /// not yet add up to one solver step for this entity.
+    pending_ns: u64,
 }
 
 struct PreparedCloth {
@@ -586,6 +591,13 @@ struct PreparedCloth {
     pin_targets: Option<Vec<[f32; 3]>>,
     impulse: Option<(usize, [f32; 3])>,
     colliders: Vec<ClothCollider>,
+}
+
+enum Advance {
+    /// One forced solver step, used by [`ClothSystem::step_scene`].
+    Once,
+    /// Advance by this much simulation time, keeping the remainder.
+    Elapsed(u64),
 }
 
 /// Deterministic fixed-step cloth runtime for all `cloth` entities in a scene.
@@ -616,13 +628,66 @@ impl ClothSystem {
         self.sims.len()
     }
 
-    /// Advances every cloth entity in `scene` by one step and rewrites
-    /// `cloth.positions`.
+    /// Advances every cloth entity in `scene` by exactly one solver step and
+    /// rewrites `cloth.positions`.
+    ///
+    /// This is the manual single-step entry; it clears any fractional elapsed
+    /// time previously kept by [`ClothSystem::step_scene_elapsed`]. For a
+    /// fixed-rate scene loop use `step_scene_elapsed` (or the [`System`] impl,
+    /// which passes the scene clock's `delta_ns`).
     ///
     /// All specs, optional pin targets, and optional impulse directives are
     /// validated before any solver or scene state changes. Returns the number
     /// of stepped cloth entities.
     pub fn step_scene(&mut self, scene: &mut Scene) -> Result<usize, ClothError> {
+        self.step_scene_inner(scene, Advance::Once, &[])
+    }
+
+    /// Advances every cloth entity by `elapsed_ns` of simulation time.
+    ///
+    /// Each entity owns a fixed solver step (`ClothSpec::dt_ns`). Elapsed time
+    /// is accumulated per entity; one call runs `floor((pending + elapsed) /
+    /// dt_ns)` solver steps and keeps the remainder for the next call. Time
+    /// before a full step performs validation and may build a new simulation,
+    /// but does not touch positions or consume a queued impulse.
+    ///
+    /// More than [`MAX_CLOTH_SUBSTEPS`] required steps for any entity is an
+    /// error and leaves both the system and the scene unchanged.
+    pub fn step_scene_elapsed(
+        &mut self,
+        scene: &mut Scene,
+        elapsed_ns: u64,
+    ) -> Result<usize, ClothError> {
+        self.step_scene_inner(scene, Advance::Elapsed(elapsed_ns), &[])
+    }
+
+    /// Like [`ClothSystem::step_scene_elapsed`], appending caller-supplied SDF
+    /// colliders to every cloth entity for this call.
+    ///
+    /// Extra colliders are validated up front, added after the entity's
+    /// `cloth.colliders` component, and are not persisted: the caller recomputes
+    /// them each step (for example from moving world bodies). They do not enter
+    /// `state_text` snapshots.
+    pub fn step_scene_elapsed_with_colliders(
+        &mut self,
+        scene: &mut Scene,
+        elapsed_ns: u64,
+        extra_colliders: &[ClothCollider],
+    ) -> Result<usize, ClothError> {
+        self.step_scene_inner(scene, Advance::Elapsed(elapsed_ns), extra_colliders)
+    }
+
+    fn step_scene_inner(
+        &mut self,
+        scene: &mut Scene,
+        advance: Advance,
+        extra_colliders: &[ClothCollider],
+    ) -> Result<usize, ClothError> {
+        for collider in extra_colliders {
+            collider
+                .validate()
+                .map_err(|error| ClothError::Invalid(format!("extra collider: {error}")))?;
+        }
         let ids = scene.entities_with_component(CLOTH_COMPONENT)?;
         if ids.is_empty() {
             self.sims.clear();
@@ -667,30 +732,78 @@ impl ClothSystem {
                 },
             );
         }
-        // Prebuild every new/changed simulation before touching live state.
-        let mut pending = Vec::new();
+        // Plan every entity's step count before mutating live state: an
+        // over-budget elapsed time or a rebuild failure must be atomic.
+        let mut plans: BTreeMap<EntityId, (usize, u64, bool)> = BTreeMap::new();
         for (&id, cloth) in &prepared {
-            let needs_build = self
-                .sims
-                .get(&id)
-                .is_none_or(|entry| entry.spec != cloth.spec || entry.mesh != cloth.mesh);
+            let existing = self.sims.get(&id);
+            let needs_build =
+                existing.is_none_or(|entry| entry.spec != cloth.spec || entry.mesh != cloth.mesh);
+            let prior_pending = if needs_build {
+                0
+            } else {
+                existing.map_or(0, |entry| entry.pending_ns)
+            };
+            let (steps, pending_ns) = match advance {
+                Advance::Once => (1, 0),
+                Advance::Elapsed(elapsed_ns) => {
+                    let total = prior_pending.checked_add(elapsed_ns).ok_or_else(|| {
+                        ClothError::Invalid("cloth elapsed_ns overflowed accumulator".to_owned())
+                    })?;
+                    let steps = total / cloth.spec.dt_ns;
+                    if steps > MAX_CLOTH_SUBSTEPS {
+                        return Err(ClothError::Invalid(format!(
+                            "cloth elapsed_ns requires {steps} substeps (max {MAX_CLOTH_SUBSTEPS})"
+                        )));
+                    }
+                    (steps as usize, total % cloth.spec.dt_ns)
+                }
+            };
+            plans.insert(id, (steps, pending_ns, needs_build));
+        }
+        // Prebuild every new/changed simulation before touching live state.
+        let mut pending_sims = Vec::new();
+        for (&id, cloth) in &prepared {
+            let needs_build = plans.get(&id).is_some_and(|plan| plan.2);
             if needs_build {
                 let sim = match &cloth.mesh {
                     Some(mesh) => mesh.build_sim(&cloth.spec, &self.network)?,
                     None => cloth.spec.build_grid_sim(&self.network)?,
                 };
-                pending.push((id, cloth.spec.clone(), cloth.mesh.clone(), sim));
+                let pending_ns = plans.get(&id).map_or(0, |plan| plan.1);
+                pending_sims.push((id, cloth.spec.clone(), cloth.mesh.clone(), sim, pending_ns));
             }
         }
         self.sims.retain(|id, _| prepared.contains_key(id));
-        for (id, spec, mesh, sim) in pending {
-            self.sims.insert(id, SimEntry { spec, mesh, sim });
+        for (id, spec, mesh, sim, pending_ns) in pending_sims {
+            self.sims.insert(
+                id,
+                SimEntry {
+                    spec,
+                    mesh,
+                    sim,
+                    pending_ns,
+                },
+            );
         }
         let mut consumed_impulses = Vec::new();
+        let mut stepped_entities = 0;
         for &id in &ids {
             let cloth = prepared
                 .get(&id)
                 .ok_or_else(|| ClothError::Invalid(format!("missing prepared cloth for {id}")))?;
+            let (steps, pending_ns) = plans
+                .get(&id)
+                .map(|plan| (plan.0, plan.1))
+                .ok_or_else(|| ClothError::Invalid(format!("missing cloth plan for {id}")))?;
+            let entry = self
+                .sims
+                .get_mut(&id)
+                .ok_or_else(|| ClothError::Invalid(format!("missing sim for {id}")))?;
+            entry.pending_ns = pending_ns;
+            if steps == 0 {
+                continue;
+            }
             let rest_mm = match &cloth.mesh {
                 Some(mesh) => mesh.vertices_mm.clone(),
                 None => cloth.spec.rest_positions_mm()?,
@@ -703,17 +816,15 @@ impl ClothSystem {
                     .map(|&index| mm_to_m(rest_mm[index]))
                     .collect(),
             };
-            let entry = self
-                .sims
-                .get_mut(&id)
-                .ok_or_else(|| ClothError::Invalid(format!("missing sim for {id}")))?;
             entry
                 .sim
                 .set_pins(&cloth.pins, &targets)
                 .map_err(ClothError::Solver)?;
+            let mut combined = cloth.colliders.clone();
+            combined.extend_from_slice(extra_colliders);
             entry
                 .sim
-                .set_colliders(&cloth.colliders)
+                .set_colliders(&combined)
                 .map_err(ClothError::Solver)?;
             if let Some((vertex, delta)) = cloth.impulse {
                 entry
@@ -722,14 +833,17 @@ impl ClothSystem {
                     .map_err(ClothError::Solver)?;
                 consumed_impulses.push(id);
             }
-            entry.sim.step().map_err(ClothError::Solver)?;
+            for _ in 0..steps {
+                entry.sim.step().map_err(ClothError::Solver)?;
+            }
             let component = positions_component(&entry.sim.positions());
             scene.set_component(id, CLOTH_POSITIONS_COMPONENT, component)?;
+            stepped_entities += 1;
         }
         for id in consumed_impulses {
             scene.remove_component(id, CLOTH_IMPULSE_COMPONENT)?;
         }
-        Ok(ids.len())
+        Ok(stepped_entities)
     }
 
     /// Deterministic text snapshot of all cloth solver states.
@@ -757,7 +871,12 @@ impl ClothSystem {
     }
 
     fn encode_state(&self) -> String {
-        let mut out = String::from("trit-cloth-system 2\n");
+        let mut out = String::from("trit-cloth-system 3\n");
+        for (id, entry) in &self.sims {
+            if entry.pending_ns != 0 {
+                out.push_str(&format!("pending {} {}\n", id, entry.pending_ns));
+            }
+        }
         for (id, entry) in &self.sims {
             match &entry.mesh {
                 Some(mesh) => {
@@ -806,11 +925,13 @@ impl ClothSystem {
         let version = match lines.next() {
             Some("trit-cloth-system 1") => 1,
             Some("trit-cloth-system 2") => 2,
+            Some("trit-cloth-system 3") => 3,
             _ => return Err("bad cloth system state header".to_owned()),
         };
         let all: Vec<&str> = lines.collect();
         let mut index = 0;
         let mut sims = BTreeMap::new();
+        let mut pending_by_entity: BTreeMap<EntityId, u64> = BTreeMap::new();
         while index < all.len() {
             let line = all[index].trim_end();
             if line.is_empty() {
@@ -818,6 +939,28 @@ impl ClothSystem {
                 continue;
             }
             let tokens: Vec<&str> = line.split_whitespace().collect();
+            if tokens.first() == Some(&"pending") {
+                if version < 3 {
+                    return Err("cloth pending_ns line requires state version 3".to_owned());
+                }
+                if tokens.len() != 3 {
+                    return Err(format!("bad cloth pending line: {line}"));
+                }
+                let pending_id = EntityId::new(
+                    tokens[1]
+                        .parse::<u64>()
+                        .map_err(|_| "bad cloth pending entity id".to_owned())?,
+                )
+                .ok_or_else(|| "cloth pending entity id must be non-zero".to_owned())?;
+                let pending_ns = tokens[2]
+                    .parse::<u64>()
+                    .map_err(|_| "bad cloth pending ns".to_owned())?;
+                if pending_by_entity.insert(pending_id, pending_ns).is_some() {
+                    return Err("duplicate cloth pending entry".to_owned());
+                }
+                index += 1;
+                continue;
+            }
             if tokens.first() != Some(&"sim") {
                 return Err(format!("bad cloth system sim header: {line}"));
             }
@@ -965,9 +1108,30 @@ impl ClothSystem {
                     .map_err(|error| error.to_string())?,
             };
             sim.restore_snapshot_text(&snapshot)?;
-            if sims.insert(id, SimEntry { spec, mesh, sim }).is_some() {
+            let pending_ns = pending_by_entity.remove(&id).unwrap_or(0);
+            if pending_ns >= spec.dt_ns {
+                return Err(format!(
+                    "cloth pending ns {pending_ns} must be below dt_ns {}",
+                    spec.dt_ns
+                ));
+            }
+            if sims
+                .insert(
+                    id,
+                    SimEntry {
+                        spec,
+                        mesh,
+                        sim,
+                        pending_ns,
+                    },
+                )
+                .is_some()
+            {
                 return Err("duplicate cloth entity in system state".to_owned());
             }
+        }
+        if !pending_by_entity.is_empty() {
+            return Err("cloth pending entry references unknown entity".to_owned());
         }
         Ok(sims)
     }
@@ -975,7 +1139,7 @@ impl ClothSystem {
 
 impl System for ClothSystem {
     fn run(&mut self, ctx: &mut SystemContext<'_>) -> Result<(), SystemError> {
-        self.step_scene(ctx.scene)
+        self.step_scene_elapsed(ctx.scene, ctx.time.delta_ns)
             .map(|_| ())
             .map_err(|error| SystemError::new(error.to_string()))
     }
@@ -1016,9 +1180,9 @@ where
     let mut step_error = None;
     for frame in 0..frames {
         let commands = commands_for(frame, scene);
-        recorder.step_with(scene, &commands, |scene, _dt| {
+        recorder.step_with(scene, &commands, |scene, dt_ns| {
             if step_error.is_none() {
-                if let Err(error) = system.step_scene(scene) {
+                if let Err(error) = system.step_scene_elapsed(scene, dt_ns) {
                     step_error = Some(error);
                 }
             }
@@ -1040,9 +1204,9 @@ pub fn play_cloth_replay(
     system: &mut ClothSystem,
 ) -> Result<SceneReplayReport, ClothError> {
     let mut step_error = None;
-    let report = replay.play_with(|scene, _dt| {
+    let report = replay.play_with(|scene, dt_ns| {
         if step_error.is_none() {
-            if let Err(error) = system.step_scene(scene) {
+            if let Err(error) = system.step_scene_elapsed(scene, dt_ns) {
                 step_error = Some(error);
             }
         }
@@ -1437,5 +1601,150 @@ mod tests {
             ("extra", ComponentValue::Int(1)),
         ])]);
         assert!(parse_colliders(&extra_key).is_err());
+    }
+
+    fn small_spec(dt_ns: u64) -> ClothSpec {
+        ClothSpec {
+            res: 2,
+            side_mm: 100,
+            height_mm: 100,
+            iterations: 2,
+            dt_ns,
+            pin_row: false,
+            ..ClothSpec::default()
+        }
+    }
+
+    #[test]
+    fn elapsed_substeps_accumulate_and_roundtrip_state() {
+        let spec = small_spec(10_000_000);
+        let mut scene = Scene::new();
+        let id = spawn_cloth(&mut scene, &spec).expect("spawn");
+        let mut system = ClothSystem::default();
+        assert_eq!(
+            system
+                .step_scene_elapsed(&mut scene, 25_000_000)
+                .expect("elapsed"),
+            1
+        );
+        let after_two = read_cloth_positions(&scene, id).expect("positions");
+        let mid_state = system.state_text();
+        assert!(mid_state.starts_with("trit-cloth-system 3\n"));
+        assert!(
+            mid_state.contains(&format!("pending {id} 5000000")),
+            "{mid_state}"
+        );
+
+        // Two 10 ms substeps from the 25 ms call must match two forced steps.
+        let mut reference_scene = Scene::new();
+        let reference_id = spawn_cloth(&mut reference_scene, &spec).expect("reference spawn");
+        let mut reference = ClothSystem::default();
+        reference.step_scene(&mut reference_scene).expect("step 1");
+        reference.step_scene(&mut reference_scene).expect("step 2");
+        assert_eq!(
+            after_two,
+            read_cloth_positions(&reference_scene, reference_id).expect("reference positions")
+        );
+
+        // The 5 ms remainder is part of the checkpointed state.
+        let mut restored_scene = Scene::new();
+        let restored_id = spawn_cloth(&mut restored_scene, &spec).expect("restored spawn");
+        let mut restored = ClothSystem::default();
+        restored.load_state_text(&mid_state).expect("load mid");
+        assert_eq!(
+            restored
+                .step_scene_elapsed(&mut restored_scene, 5_000_000)
+                .expect("restored elapsed"),
+            1
+        );
+        assert_eq!(
+            system
+                .step_scene_elapsed(&mut scene, 5_000_000)
+                .expect("original elapsed"),
+            1
+        );
+        assert_eq!(
+            read_cloth_positions(&scene, id).expect("original positions"),
+            read_cloth_positions(&restored_scene, restored_id).expect("restored positions")
+        );
+        reference.step_scene(&mut reference_scene).expect("step 3");
+        assert_eq!(
+            read_cloth_positions(&scene, id).expect("original positions"),
+            read_cloth_positions(&reference_scene, reference_id).expect("reference positions")
+        );
+        assert_eq!(restored.state_text(), system.state_text());
+    }
+
+    #[test]
+    fn elapsed_substep_overflow_and_bad_extra_collider_are_atomic() {
+        let spec = small_spec(1_000_000);
+        let mut scene = Scene::new();
+        let id = spawn_cloth(&mut scene, &spec).expect("spawn");
+        let mut system = ClothSystem::default();
+        assert_eq!(
+            system
+                .step_scene_elapsed(&mut scene, 5_000_000)
+                .expect("five steps"),
+            1
+        );
+        let before_scene = scene.to_text();
+        let before_state = system.state_text();
+        let error = system
+            .step_scene_elapsed(&mut scene, 100_000_000)
+            .expect_err("100 substeps exceed the cap");
+        assert!(error.to_string().contains("substeps"), "{error}");
+        assert_eq!(scene.to_text(), before_scene);
+        assert_eq!(system.state_text(), before_state);
+
+        let error = system
+            .step_scene_elapsed_with_colliders(
+                &mut scene,
+                1_000_000,
+                &[ClothCollider::Sphere {
+                    center: [0.0; 3],
+                    radius: 0.0,
+                }],
+            )
+            .expect_err("invalid extra collider");
+        assert!(matches!(error, ClothError::Invalid(_)), "{error}");
+        assert_eq!(scene.to_text(), before_scene);
+        assert_eq!(system.state_text(), before_state);
+
+        let before_positions = read_cloth_positions(&scene, id).expect("positions");
+        assert_eq!(
+            system
+                .step_scene_elapsed(&mut scene, 0)
+                .expect("zero elapsed"),
+            0
+        );
+        assert_eq!(
+            read_cloth_positions(&scene, id).expect("positions"),
+            before_positions
+        );
+        assert_eq!(system.state_text(), before_state);
+    }
+
+    #[test]
+    fn version_two_state_without_pending_still_loads() {
+        let spec = small_spec(10_000_000);
+        let mut scene = Scene::new();
+        spawn_cloth(&mut scene, &spec).expect("spawn");
+        let mut system = ClothSystem::default();
+        system
+            .step_scene_elapsed(&mut scene, 10_000_000)
+            .expect("step");
+        let v2 = system
+            .state_text()
+            .replacen("trit-cloth-system 3", "trit-cloth-system 2", 1);
+        ClothSystem::validate_state_text(&v2).expect("v2 state still accepted");
+        let mut loaded = ClothSystem::default();
+        loaded.load_state_text(&v2).expect("load v2");
+        assert_eq!(
+            loaded
+                .step_scene_elapsed(&mut scene, 25_000_000)
+                .expect("v2 continues"),
+            1
+        );
+        assert!(loaded.state_text().contains("pending "));
     }
 }

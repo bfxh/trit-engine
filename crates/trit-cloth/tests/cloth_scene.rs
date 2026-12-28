@@ -113,6 +113,59 @@ fn runtime_schedules_cloth_and_checkpoint_restores_state() {
 }
 
 #[test]
+fn scene_runtime_substeps_fixed_dt_and_checkpoint_carries_remainder() {
+    let spec = ClothSpec {
+        res: 2,
+        side_mm: 100,
+        height_mm: 100,
+        iterations: 2,
+        dt_ns: 10_000_000,
+        pin_row: false,
+        ..ClothSpec::default()
+    };
+    let mut scene = Scene::new();
+    let entity = spawn_cloth(&mut scene, &spec).expect("spawn");
+    let mut runtime = SceneRuntime::new(scene, 25_000_000).expect("25 ms scene runtime");
+    add_cloth_system(&mut runtime, ClothSystem::default()).expect("add cloth system");
+
+    runtime.step().expect("first 25 ms step");
+    let checkpoint = runtime.checkpoint().expect("checkpoint");
+    assert!(
+        checkpoint
+            .system_states()
+            .values()
+            .any(|state| state.contains("pending ") && state.contains(" 5000000\n")),
+        "25 ms against a 10 ms cloth step must carry 5 ms: {:?}",
+        checkpoint.system_states()
+    );
+    runtime.step().expect("second 25 ms step");
+    let after_five_substeps = read_cloth_positions(runtime.scene(), entity).expect("positions");
+
+    runtime
+        .restore_checkpoint(&checkpoint)
+        .expect("restore mid-carry checkpoint");
+    runtime.step().expect("replayed 25 ms step");
+    assert_eq!(
+        read_cloth_positions(runtime.scene(), entity).expect("replayed positions"),
+        after_five_substeps,
+        "checkpoint must preserve the fractional cloth accumulator"
+    );
+
+    let mut reference_scene = Scene::new();
+    let reference_id = spawn_cloth(&mut reference_scene, &spec).expect("reference spawn");
+    let mut reference = ClothSystem::default();
+    for _ in 0..5 {
+        reference
+            .step_scene(&mut reference_scene)
+            .expect("reference step");
+    }
+    assert_eq!(
+        after_five_substeps,
+        read_cloth_positions(&reference_scene, reference_id).expect("reference positions")
+    );
+}
+
+#[test]
 fn scene_replay_reproduces_pin_and_impulse_commands() {
     let spec = test_spec();
     let mut scene = Scene::new();

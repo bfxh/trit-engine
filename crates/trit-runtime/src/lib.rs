@@ -64,7 +64,7 @@ pub use resources::ResourceCache;
 pub use state::{GameState, StateMachine, TransitionError};
 use timers::Timers;
 pub use timers::{TimerError, TimerId};
-pub use trit_cloth::{self as cloth, ClothSpec, ClothSystem};
+pub use trit_cloth::{self as cloth, ClothCollider, ClothSpec, ClothSystem};
 pub use trit_input::{InputFrame as FrameInput, InputSource as FrameInputSource};
 pub use trit_scene::Scene;
 pub use trit_world::{Body, LevelPack, PackError, PackMeta, SceneError, Shape, World, WorldSet};
@@ -75,6 +75,7 @@ use trit_view_adapter::{
     PointerSample, SceneFrame, ShapeSpec, ViewAdapter, ViewBackend,
 };
 
+pub use self::runtime_cloth::cloth_world_colliders;
 use self::runtime_cloth::RuntimeCloth;
 pub use self::runtime_helpers::coalesce_pointer;
 use self::runtime_helpers::*;

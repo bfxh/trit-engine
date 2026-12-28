@@ -1,18 +1,126 @@
 //! Cloth state owned directly by [`Runtime`].
 //!
 //! A cloth layer is a `trit_scene::Scene` plus its [`ClothSystem`] attached to
-//! one runtime [`SceneId`]. The runtime steps every attached cloth layer once
-//! after each owned fixed step (the same place `WorldSet::tick` runs), keeps
-//! its state in [`Runtime::checkpoint`], and exposes the scene for spawning
-//! entities, reading positions and queuing impulses between frames.
+//! one runtime [`SceneId`]. The runtime steps every attached cloth layer after
+//! each owned fixed step (the same place `WorldSet::tick` runs), advancing it by
+//! that step's `dt_ns` (the cloth solver substeps to its own `ClothSpec::dt_ns`)
+//! and appending analytic SDF colliders derived from the matching world's
+//! bodies and statics. Its state is kept in [`Runtime::checkpoint`], and the
+//! scene is exposed for spawning entities, reading positions and queuing
+//! impulses between frames.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
-use trit_cloth::{ClothError, ClothSystem};
+use trit_cloth::{ClothCollider, ClothError, ClothSystem};
 use trit_scene::Scene;
+use trit_world::{Shape, World, WorldSet};
 
 use crate::{Runtime, SceneId};
+
+/// Converts millimetres to the metre-space collider representation.
+fn mm_to_m(p: [i64; 3]) -> [f32; 3] {
+    [
+        p[0] as f32 / 1000.0,
+        p[1] as f32 / 1000.0,
+        p[2] as f32 / 1000.0,
+    ]
+}
+
+fn box_collider(center_mm: [i64; 3], half_mm: [i64; 3]) -> Option<ClothCollider> {
+    if half_mm.iter().any(|&half| half <= 0) {
+        return None;
+    }
+    Some(ClothCollider::Box {
+        center: mm_to_m(center_mm),
+        half: mm_to_m(half_mm),
+    })
+}
+
+fn capsule_collider(
+    center_mm: [i64; 3],
+    radius_mm: i64,
+    half_height_mm: i64,
+) -> Option<ClothCollider> {
+    if radius_mm <= 0 || half_height_mm < 0 {
+        return None;
+    }
+    let radius = radius_mm as f32 / 1000.0;
+    if half_height_mm == 0 {
+        return Some(ClothCollider::Sphere {
+            center: mm_to_m(center_mm),
+            radius,
+        });
+    }
+    let half = half_height_mm;
+    Some(ClothCollider::Capsule {
+        a: mm_to_m([
+            center_mm[0],
+            center_mm[1].saturating_sub(half),
+            center_mm[2],
+        ]),
+        b: mm_to_m([
+            center_mm[0],
+            center_mm[1].saturating_add(half),
+            center_mm[2],
+        ]),
+        radius,
+    })
+}
+
+fn body_collider(body: &crate::Body) -> Option<ClothCollider> {
+    match body.shape {
+        Shape::Capsule(capsule) => {
+            capsule_collider(body.center_mm, capsule.radius_mm, capsule.half_height_mm)
+        }
+        Shape::Box => {
+            let aabb = body.broad_aabb();
+            box_collider(aabb.center(), [aabb.half(0), aabb.half(1), aabb.half(2)])
+        }
+    }
+}
+
+/// Derives static analytic SDF colliders from every body and static solid of a
+/// [`World`].
+///
+/// - Capsules and zero-length capsules (spheres) map exactly: vertical capsules
+///   keep their segment endpoints and radius, spheres use their centre/radius.
+/// - Boxes use the axis-aligned envelope of their real shape (`broad_aabb`), so
+///   a rotated box conservatively covers its rotated volume instead of its
+///   unrotated half extents.
+/// - Degenerate solids (a zero half extent or non-positive radius) are skipped.
+///
+/// Output order is deterministic: all bodies in zone/body order, then all
+/// statics in zone/static order. The list is not stored in cloth checkpoints;
+/// runtime coupling recomputes it after each world tick.
+#[must_use]
+pub fn cloth_world_colliders(world: &World) -> Vec<ClothCollider> {
+    let mut out = Vec::new();
+    for body in world.bodies() {
+        if let Some(collider) = body_collider(body) {
+            out.push(collider);
+        }
+    }
+    for zone in world.zones() {
+        for solid in zone.statics() {
+            let collider = match solid.shape() {
+                Shape::Capsule(capsule) => capsule_collider(
+                    solid.aabb().center(),
+                    capsule.radius_mm,
+                    capsule.half_height_mm,
+                ),
+                Shape::Box => {
+                    let aabb = solid.aabb();
+                    box_collider(aabb.center(), [aabb.half(0), aabb.half(1), aabb.half(2)])
+                }
+            };
+            if let Some(collider) = collider {
+                out.push(collider);
+            }
+        }
+    }
+    out
+}
 
 /// A cloth scene and solver owned by the runtime.
 pub(crate) struct RuntimeCloth {
@@ -99,15 +207,33 @@ impl Runtime {
         self.cloth.keys().copied().collect()
     }
 
-    /// Steps every attached cloth layer once.
+    /// Steps every attached cloth layer by one owned fixed step.
+    ///
+    /// Each layer advances by `dt_ns` of simulation time (the cloth system
+    /// substeps against each entity's `ClothSpec::dt_ns` and keeps the
+    /// remainder in its checkpointed state). Before stepping, colliders are
+    /// derived from the runtime world that owns the layer's `SceneId` and added
+    /// after the entity's own `cloth.colliders`; layer order is ascending
+    /// [`SceneId`].
     ///
     /// Called automatically inside owned fixed steps; exposed to the crate so
     /// frame paths share one implementation.
     pub(crate) fn step_cloth_layers(
         cloth: &mut BTreeMap<SceneId, RuntimeCloth>,
+        scenes: &WorldSet,
+        scene_ids: &[SceneId],
+        dt_ns: u64,
     ) -> Result<(), ClothError> {
-        for layer in cloth.values_mut() {
-            layer.system.step_scene(&mut layer.scene)?;
+        for (&id, layer) in cloth.iter_mut() {
+            let extra = scene_ids
+                .iter()
+                .position(|scene_id| *scene_id == id)
+                .and_then(|index| scenes.get(index))
+                .map(cloth_world_colliders)
+                .unwrap_or_default();
+            layer
+                .system
+                .step_scene_elapsed_with_colliders(&mut layer.scene, dt_ns, &extra)?;
         }
         Ok(())
     }

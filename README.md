@@ -258,6 +258,18 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/quality.ps1
 
 **边界**：布料仍通过 `Runtime` 自有的独立 `trit_scene::Scene` 存储，不塞进 `WorldSet` 的整数物理 body 表；每个 runtime 固定步只调用一次 `step_scene`（`ClothSpec::dt_ns` 应与固定步一致，不自动子步）；碰撞体是静态 SDF，不跟随 `World` 刚体；尚未接 OBJ 网格碰撞体、tet 可变形体、多层 stitches/attachment 组件化或布料网格渲染实例；全仓 `cargo test --workspace` 与 Lean 本轮未跑。
 
+### 布料多速率子步与 Runtime 世界刚体碰撞耦合（第 136 轮，2026-12-28）
+
+| 项 | 实现 |
+| --- | --- |
+| 多速率子步 | `trit-cloth::ClothSystem` 新增 `step_scene_elapsed` / `step_scene_elapsed_with_colliders`：按每个 `ClothSpec::dt_ns` 累计 `elapsed_ns`、执行整数子步并保留余数（`MAX_CLOTH_SUBSTEPS = 64`，超限或非法额外碰撞体在任何状态/场景修改前拒绝）；`System::run` 改用 `ctx.time.delta_ns`，`SceneRuntime` 与回放按固定步/帧 `dt_ns` 自动子步；系统状态升级 `trit-cloth-system 3`（新增可选 `pending <entity> <ns>` 行，仍解析 v2/v1） |
+| 外部 SDF 碰撞体 | `nedo_trit::api::ClothCollider::validate` 改公开（供 `trit-cloth` 在改状态前校验）；`step_scene_elapsed_with_colliders` 每子步把额外碰撞体追加到场景 `cloth.colliders` 之后，不写入场景组件或求解器快照；`trit_cloth` 重导出 `ClothCollider` 与 `MAX_CLOTH_SUBSTEPS` |
+| Runtime 世界耦合 | `trit-runtime` 新增公开 `cloth_world_colliders(&World)`：按 zone/body 再 zone/static 顺序把 `Body` / `StaticBody` 转为 `Sphere` / `Capsule` / `Box` 解析 SDF（竖直胶囊拆段、零半高退化球、盒用 `broad_aabb` 包络含旋转盒、退化尺寸跳过）；owned 固定步在 `WorldSet::tick` 后按 `Step.dt_ns` 自动子步所有布料层，并把对应场景世界派生的碰撞体作为额外 SDF 追加；`RuntimeCheckpoint` v2 格式不变，`#trit-runtime-cloth` 段随 `state_text` 保存/恢复 pending 余数 |
+
+**验证**：`cargo test -p nedo-trit -p trit-cloth -p trit-runtime --offline`：`nedo-trit` **25 passed**、`trit-cloth` **12 passed**（5 unit + 7 integration）、`trit-runtime` **111 passed**（40 unit + 71 integration，其中 `runtime_cloth` 5 项、`checkpoint` 13 项、`layers` 2 项）；三 crate `cargo clippy --all-targets --offline -- -D warnings` 与 `cargo fmt -- --check` 通过；VM 无 `pwsh`，用等价 Bash 扫描 46 manifests + Cargo.lock 无 OpenGL/wgpu 禁用依赖。
+
+**边界**：布料耦合是单向的（世界刚体/静态体影响布料，布料不回推世界刚体），没有每层开关；旋转盒用 `broad_aabb` 轴对齐包络近似而不是精确 OBB SDF；布料仍不进入 `WorldSet` 整数 body 表，非 owned `frame_with_dt` 路径不步进布料；尚未接 OBJ 网格碰撞体、tet 可变形体、多层 stitches/attachment 组件化或布料渲染实例；全仓 `cargo test --workspace` 与 Lean 本轮未跑。
+
 ## 分支、标签与换行
 
 - 主线只有 `main`：一个里程碑一次提交，直接落主干（125 次提交、零长期分支）。要并行实验就开
