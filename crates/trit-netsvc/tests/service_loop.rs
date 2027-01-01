@@ -4,7 +4,7 @@
 
 mod common;
 
-use std::io::Write as _;
+use std::io::{ErrorKind, Write as _};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,7 @@ use trit_netsvc::{
     ClientService, ClientServiceConfig, ClientState, NetServiceError, ServerService,
     ServerServiceConfig,
 };
-use trit_secure::{AuthCredentials, SecureConfig, SecureConnector};
+use trit_secure::{AuthCredentials, SecureConfig, SecureConnector, SecureError};
 
 #[test]
 fn psk_connect_joins_and_receives_welcome_and_snapshot() {
@@ -668,15 +668,23 @@ fn max_connections_rejects_excess_authenticated_connections() {
     let blocked = run_while_driving_server(&mut server, || {
         connect_client(&id, addr, "bob", psk_auth("bob", SECRET_B))
     });
-    assert!(
-        matches!(blocked, Err(NetServiceError::Protocol(_))),
-        "unexpected: {:?}",
-        blocked.err()
-    );
+    // The close can reach the client while it writes Hello/Join or reads Welcome.
+    match blocked {
+        Err(NetServiceError::Protocol(reason)) => {
+            assert_eq!(reason, "server closed the connection during join");
+        }
+        Err(NetServiceError::Secure(SecureError::Io(error))) => {
+            assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+        }
+        Err(error) => panic!("unexpected connection error: {error}"),
+        Ok(_) => panic!("the excess connection joined"),
+    }
     assert!(drive_until(|| {
         server.poll(Duration::from_millis(2)).unwrap();
         server.stats().connections_rejected == 1
     }));
+    assert_eq!(server.stats().accepted, 2);
+    assert_eq!(server.stats().auth_failures, 0);
     assert_eq!(server.stats().joins, 0);
     assert_eq!(server.connection_count(), 1);
     assert!(server.online_clients().is_empty());
@@ -1211,7 +1219,7 @@ fn slow_consumer_is_disconnected_while_other_clients_keep_playing() {
     let id = test_identity();
     let server_config = test_server_config();
     let service_config = ServerServiceConfig {
-        outbox_capacity: 32,
+        outbox_capacity: trit_netsvc::MAX_FRAMES_PER_POLL,
         ..manual_service_config(300)
     };
     let (mut server, addr) = start_psk_server(
@@ -1248,30 +1256,25 @@ fn slow_consumer_is_disconnected_while_other_clients_keep_playing() {
         vec![ClientId::new(1), ClientId::new(2)]
     );
 
-    // Tick while keeping alice drained. The non-reading peer's socket buffers
-    // and outbox eventually back up and the service closes only that peer
-    // (backpressure or a write timeout), never alice.
+    // One snapshot per tick: a batch fits even if alice's worker hasn't run.
+    // Fill a whole poll so alice returns at the frame limit instead of waiting
+    // on an empty socket after each short burst. Only mallory falls behind.
     let deadline = Instant::now() + WAIT;
-    let mut round = 0u32;
-    let mut closed = false;
-    while Instant::now() < deadline {
-        let report = server.step_once().expect("tick");
-        assert_eq!(report.ticks, 1);
-        round += 1;
-        let _ = server.poll(Duration::ZERO).unwrap();
-        if round.is_multiple_of(8) {
-            let _ = alice.poll(Duration::from_millis(12)).unwrap();
+    while Instant::now() < deadline && server.connection_count() == 2 {
+        for _ in 0..trit_netsvc::MAX_FRAMES_PER_POLL {
+            assert_eq!(server.step_once().expect("tick").ticks, 1);
         }
-        let stats = server.stats();
-        if stats.backpressure_disconnects + stats.connection_errors >= 1 {
-            closed = true;
-            break;
-        }
+        let report = alice
+            .poll(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        assert!(!report.disconnected);
+        assert_eq!(alice.tick(), Some(server.current_tick()));
+        server.poll(Duration::ZERO).unwrap();
     }
+    let stats = server.stats();
     assert!(
-        closed,
-        "the non-reading peer was never disconnected: {:?}",
-        server.stats()
+        stats.backpressure_disconnects + stats.connection_errors >= 1,
+        "the non-reading peer was never disconnected: {stats:?}"
     );
     assert_eq!(server.stats().connections_rejected, 0);
     assert_eq!(server.stats().leaves, 0);
