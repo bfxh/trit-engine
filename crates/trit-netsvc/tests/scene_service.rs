@@ -135,6 +135,10 @@ fn psk_client_join_full_snapshot_and_delta_roundtrip() {
         Some(&ComponentValue::Int(7))
     );
     assert_eq!(client.last_ack_sent_tick(), Some(1));
+    // Tick 2 must use the baseline the client just applied, not tick 0.
+    assert!(drive_scene_server_until(&mut server, |s| {
+        s.client(welcome.client_id).unwrap().acked_tick == Some(1)
+    }));
 
     // Ticks 2 and 3 continue with deltas and round-trip every ack.
     for tick in 2..=3u64 {

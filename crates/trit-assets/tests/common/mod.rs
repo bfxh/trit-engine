@@ -8,7 +8,7 @@ use trit_cook::{
     AssetGuid, ContentHash, CookCache, CookEntry, CookManifest, CookedArtifact, ImporterId,
 };
 
-/// A uniquely named temporary directory under `D:/tmp`, removed on drop.
+/// A uniquely named temporary directory under the platform temporary directory, removed on drop.
 pub struct TempDir {
     path: PathBuf,
 }
@@ -17,8 +17,7 @@ impl TempDir {
     pub fn new(label: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
-        let base = PathBuf::from("D:/tmp");
-        fs::create_dir_all(&base).expect("create D:/tmp");
+        let base = std::path::absolute(std::env::temp_dir()).expect("resolve temp directory");
         let name = format!(
             "trit-assets-test-{}-{}-{}",
             std::process::id(),
